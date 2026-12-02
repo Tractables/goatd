@@ -1,5 +1,38 @@
 # Release notes
 
+## 0.3.1
+
+Nothing is removed or renamed; code written for 0.3.0 builds unchanged.
+
+### Additions
+
+- `elimination::trace` runs one order on the whole graph, with no reductions
+  and no split into components, and returns the elimination order, each
+  vertex's neighbours when it was eliminated, and a decomposition with one
+  bag per vertex. A caller that builds its own tree from an elimination no
+  longer needs its own min-fill.
+- `Order::MinFillWeighted { ranks, weights }`: min-fill where a missing edge
+  between two vertices costs the product of their weights.
+- The `deadline` module is public: `WallGuard` sets a wall-clock cutoff for
+  the searches inside it, and `wall_cutoff` reads the one in force. The
+  native FlowCutter now stops at it too, also when the work meter is armed.
+
+### Changes and fixes
+
+- An elimination with a width bound checks a vertex's bag against the bound
+  before eliminating it, so a run that exceeds the bound no longer first adds
+  the fill around a high-degree vertex. Results are unchanged; peak memory on
+  graphs with very high-degree vertices drops by up to an order of magnitude.
+- `Order::MinFillRanked` eliminates a final clique in rank order, so a ranked
+  order follows the ranks to the end. Widths are unchanged; the order of the
+  last vertices can differ from 0.3.0.
+- `CXX` and `CXX_<target>` now choose the C++ compiler for the vendored
+  FlowCutter on Linux, as for any crate built with `cc`; `GOATD_CXX` still
+  takes precedence. GCC 11 and Clang 14 are the oldest supported.
+- The command-line binaries are built with thin link-time optimisation and
+  one codegen unit: the same decompositions, about 2% faster overall and up
+  to 7% faster for nested dissection.
+
 ## 0.3.0
 
 ### Migrating from 0.2.1
