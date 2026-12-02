@@ -1388,8 +1388,8 @@ pub(super) fn initial_fill(
 ) -> Option<Vec<u64>> {
     let mut pacer = DeadlinePacer::new();
     let mut counts = Vec::with_capacity(graph.len());
-    for vertex in 0..graph.len() {
-        if !graph.active[vertex] {
+    for (vertex, &active) in graph.active.iter().enumerate() {
+        if !active {
             counts.push(0);
             continue;
         }
