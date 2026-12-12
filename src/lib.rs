@@ -21,8 +21,9 @@
 //! duration budgets advance by charged graph work instead of wall time when
 //! repeatable stopping points are needed; [`deadline::WallGuard`] still stops
 //! such a run at a wall-clock instant. [`stop_flag`] ends a running solve
-//! early and returns the best decomposition found so far; it is one flag for
-//! the whole process.
+//! early and returns the best decomposition found so far, or an error from
+//! FlowCutter run on its own before it has one; it is one flag for the whole
+//! process.
 //!
 //! ```
 //! use std::time::Duration;

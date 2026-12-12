@@ -140,7 +140,9 @@ upper line.
 
 **Stopping.** `stop_flag` ends a run from outside it: every deadline check
 answers as an expired hard deadline and the caller gets the best
-decomposition so far. The solver sets it from `SIGTERM`. The library is
+decomposition so far. FlowCutter run on its own and stopped before its first
+decomposition has none and returns an error. The solver sets it from
+`SIGTERM`. The library is
 single-threaded throughout.
 
 ## Improving the answer

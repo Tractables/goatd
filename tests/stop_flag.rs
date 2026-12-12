@@ -1,4 +1,5 @@
-//! The stop flag ends a running solve and leaves the caller a decomposition.
+//! The stop flag ends a running solve and leaves the caller a decomposition,
+//! except FlowCutter on its own stopped before it has one.
 //!
 //! The flag is process-wide, so this file holds exactly one test: a second one
 //! running beside it would see a flag it did not set.
@@ -6,12 +7,13 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use goatd::flowcutter::{self, Budget};
 use goatd::partition::{
     GraphBisectionConfig, Hypergraph, HypergraphBisectionConfig, multilevel_graph_bisect,
     multilevel_hypergraph_bisect,
 };
 use goatd::portfolio::{PortfolioConfig, decompose};
-use goatd::{Graph, stop_flag};
+use goatd::{Error, Graph, stop_flag};
 
 /// A grid large enough that a ten-second portfolio would keep going for
 /// seconds, so a run that returns at once returned because it was asked to.
@@ -63,7 +65,15 @@ fn a_set_stop_flag_returns_the_decomposition_found_so_far() {
     let bisection = multilevel_graph_bisect(&graph, GraphBisectionConfig::new(0.1, 7));
     let hypergraph_bisection =
         multilevel_hypergraph_bisect(&grid_hypergraph(60), HypergraphBisectionConfig::new(0.1, 7));
+    // FlowCutter alone has nothing to hand back before its first
+    // decomposition, and says so.
+    let flowcutter_result = flowcutter::decompose(&graph, Budget::steps(200, 3));
     stop_flag().store(false, Ordering::Relaxed);
+
+    assert!(
+        matches!(flowcutter_result, Err(Error::NoDecomposition)),
+        "a FlowCutter run stopped before its first decomposition is an error",
+    );
 
     for (what, bisection) in [("graph", bisection), ("hypergraph", hypergraph_bisection)] {
         let bisection = bisection.expect("a stopped bisection is not an error");

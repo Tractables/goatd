@@ -185,7 +185,9 @@ fn vendor_size_guard_counts(num_vertices: u32, num_edges: usize) -> Result<(), E
 ///
 /// Returns an error for zero or unrepresentable work limits, an input over the
 /// backend's allocation guards, no backend result, or an invalid backend
-/// result.
+/// result. A run that [`crate::stop_flag`] stops before its first
+/// decomposition has no result and returns [`Error::NoDecomposition`]; the
+/// deadline, by contrast, waits for a first decomposition.
 pub fn decompose(graph: &Graph, budget: Budget) -> Result<TreeDecomposition, Error> {
     vendor_size_guard(graph)?;
     validate_budget(budget)?;
