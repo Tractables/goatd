@@ -1064,8 +1064,9 @@ extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
 
 /// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
 /// that runs the tool under a wall clock still gets the decomposition found so
-/// far. Anything the handler cannot reach, such as reading the graph, keeps the
-/// default behaviour of ending the process.
+/// far. It is installed once the graph has been read, so a `SIGTERM` during
+/// argument parsing or the read keeps the default behaviour of ending the
+/// process.
 #[cfg(unix)]
 fn install_terminate_handler() {
     // SAFETY: `action` is fully initialized below, and the handler only stores
@@ -1084,13 +1085,15 @@ fn install_terminate_handler() {
 fn install_terminate_handler() {}
 
 fn main() {
-    install_terminate_handler();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv);
 
     let graph = Graph::from_gr(&read_input(&args.input))
         .unwrap_or_else(|e| fail(&format!("{}: {e}", args.input)));
 
+    // Not before the read: a SIGTERM there must end the process, not leave it
+    // blocked on its input with the stop flag set.
+    install_terminate_handler();
     let mut td = construct(&args, &graph);
     if args.refine {
         // The budget is a deadline per phase, as it is for every other phase
