@@ -101,6 +101,9 @@ fn every_order_writes_a_valid_decomposition_of_the_grid() {
             "750",
         ],
         &["--order", "minfill", "--refine"],
+        // Without a budget the portfolio runs no FlowCutter candidate of its
+        // own, so a refinement pass after it has work to do.
+        &["--order", "portfolio", "--refine"],
     ];
     for (i, order) in orders.iter().enumerate() {
         let td_path = dir.join(format!("{i}.td"));
@@ -249,8 +252,8 @@ fn an_unsupported_flag_is_refused_naming_the_flag_and_the_order() {
             &["--weights", "flowcutter", "minfill or mindegree"],
         ),
         (
-            &["--order", "portfolio", "--refine"],
-            &["--refine", "portfolio"],
+            &["--order", "portfolio", "--budget", "100", "--refine"],
+            &["--refine", "portfolio", "--budget"],
         ),
         (
             &["--order", "flowcutter", "--no-sampling-patience"],
