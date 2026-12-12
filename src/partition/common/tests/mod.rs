@@ -1,7 +1,7 @@
 use crate::partition::common::{
     FmBalance, GainBuckets, MoveLog, balance_bounds, fm_balance, index_split, lift_to_fine,
-    matching_order, max_vcycles, project_to_coarse, random_bisection, repair_bisection,
-    select_move, select_region_move, shrank_enough, tiny_bisection,
+    matching_order, max_side_weight, max_vcycles, project_to_coarse, random_bisection,
+    repair_bisection, select_move, select_region_move, shrank_enough, tiny_bisection,
 };
 use crate::rng::Xorshift64;
 
@@ -48,6 +48,21 @@ fn bisection_repair_moves_only_the_excess_assignments() {
         [0, 0, 0, 1, 1, 1],
     );
     assert_eq!(repair_bisection(vec![0, 1, 1, 1, 1], 0.1), [0, 1, 1, 1, 0],);
+}
+
+#[test]
+fn the_side_bound_is_exact_where_floating_point_rounds_up() {
+    // (0.5 + 0.05) * 100.0 is 55.000000000000007 in floating point.
+    assert_eq!(max_side_weight(100, 0.05), 55);
+    assert_eq!(max_side_weight(20, 0.05), 11);
+    assert_eq!(max_side_weight(101, 0.05), 56);
+    assert_eq!(max_side_weight(3, 0.0), 2);
+    assert_eq!(max_side_weight(10, 0.2), 7);
+    assert_eq!(
+        max_side_weight(u64::from(u32::MAX), 0.5),
+        u64::from(u32::MAX)
+    );
+    assert_eq!(balance_bounds(&[1; 100], 0.05), (45, 55));
 }
 
 #[test]

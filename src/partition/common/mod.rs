@@ -172,6 +172,16 @@ pub(super) fn lift_to_fine(coarse: &[u8], mapping: &[u32], fine: &mut Vec<u8>) {
     fine.extend(mapping.iter().map(|&vertex| coarse[vertex as usize]));
 }
 
+/// `ceil((0.5 + max_imbalance) * total)`, the most either side of a bisection
+/// may hold, with `max_imbalance` read to nine decimal places. In floating
+/// point `(0.5 + 0.05) * 100.0` is a little above 55 and its ceiling is 56, so
+/// the product is taken in integers. `max_imbalance` is in `0.0..=0.5`.
+pub(super) fn max_side_weight(total: u64, max_imbalance: f64) -> u64 {
+    const SCALE: u128 = 1_000_000_000;
+    let fraction = SCALE / 2 + (max_imbalance * SCALE as f64).round() as u128;
+    (u128::from(total) * fraction).div_ceil(SCALE) as u64
+}
+
 /// Enforce the public bisection contract after uncoarsening. At the finest
 /// level every vertex has unit weight, so moving the last assignments from an
 /// oversized side repairs the count while changing as few vertices as
@@ -182,9 +192,8 @@ pub(super) fn repair_bisection(mut part: Vec<u8>, max_imbalance: f64) -> Vec<u8>
         return part;
     }
 
-    let max_side_size = ((num_vertices as f64) * (0.5 + max_imbalance))
-        .ceil()
-        .min((num_vertices - 1) as f64) as usize;
+    let max_side_size =
+        (max_side_weight(num_vertices as u64, max_imbalance) as usize).min(num_vertices - 1);
     let side_zero_size = part.iter().filter(|&&side| side == 0).count();
     if side_zero_size > max_side_size {
         let mut to_move = side_zero_size - max_side_size;
@@ -214,7 +223,7 @@ pub(super) fn repair_bisection(mut part: Vec<u8>, max_imbalance: f64) -> Vec<u8>
 /// levels a single vertex can be too heavy to move anywhere.
 pub(super) fn balance_bounds(vertex_weights: &[u32], max_imbalance: f64) -> (u32, u32) {
     let total_weight: u32 = vertex_weights.iter().sum();
-    let max_part_weight = ((total_weight as f64) * (0.5 + max_imbalance)).ceil() as u32;
+    let max_part_weight = max_side_weight(u64::from(total_weight), max_imbalance) as u32;
     let min_part_weight = total_weight.saturating_sub(max_part_weight);
     (min_part_weight, max_part_weight)
 }
