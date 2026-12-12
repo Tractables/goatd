@@ -24,8 +24,9 @@ jobs:
       # Windows; nothing else has to be installed.
 
       # `--locked` builds against the committed `Cargo.lock` and fails rather
-      # than resolving something else. This job runs whatever toolchain the
-      # runner image ships; the `msrv` job below checks the declared minimum.
+      # than resolving something else. This job runs the toolchain
+      # rust-toolchain.toml pins; the `msrv` job below checks the declared
+      # minimum.
       - name: Build
         run: cargo build --release --locked
 
