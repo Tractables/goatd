@@ -54,8 +54,9 @@ of `minfill`, `mindegree`, `nested-dissection`, `flowcutter` and `portfolio`,
 the default;
 `seed` breaks ties; `ties="sample"` and `weights` control weighted sampling for
 the two greedy orders; `steps` gives flowcutter a repeatable step budget in
-place of a clock; `refine=True` re-cuts the result along FlowCutter separators.
-An argument the chosen order cannot act on raises `ValueError` naming both.
+place of a clock; `refine=True` re-cuts the result along FlowCutter separators,
+except after a portfolio with a `budget_ms`, which ends on a FlowCutter
+candidate of its own and refuses it. An argument the chosen order cannot act on raises `ValueError` naming both.
 Budgets are milliseconds, so the name is `budget_ms` rather than the command
 line's `--budget`. For the elimination orders and the portfolio `budget_ms` is
 a soft budget and a hard cutoff at twice it ends the construction, so such a
