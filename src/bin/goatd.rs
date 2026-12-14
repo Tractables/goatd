@@ -195,8 +195,9 @@ options:
   --steps <n>           flowcutter only: a step budget in place of a clock,
                         for a run that repeats exactly
   --refine              re-cut the decomposition along FlowCutter separators
-                        before writing it. Not with --order portfolio, whose
-                        trailing candidate is FlowCutter already
+                        before writing it. Not with --order portfolio and
+                        --budget, whose trailing candidate is FlowCutter
+                        already
   -h, --help            this text
 ";
 
@@ -595,17 +596,24 @@ impl RawArgs {
         }
     }
 
-    fn validate_stage_gates_and_budgets(&self, order: Method) {
+    fn validate_stage_gates_and_budgets(&self) {
         self.validate_hedge_and_sampling_gates();
         self.validate_stage_gate_conflicts();
         self.validate_budget_required_stage_flags();
-        // The portfolio's trailing candidate is FlowCutter, so the winner has
-        // already been cut along FlowCutter separators when the run ends.
-        if self.refine && order == Method::Portfolio {
+    }
+
+    /// Refuse `--refine` after a portfolio that ends on its own FlowCutter
+    /// candidate, which is the same cut the refinement pass looks for. Without
+    /// a budget the portfolio runs no such candidate and the pass has work to
+    /// do, so the bindings accept it there and so does the tool.
+    fn validate_refine(&self, order: Method, portfolio: &PortfolioConfig) {
+        // What settles it is whether the schedule ends on that candidate, so
+        // ask the configuration that will run rather than read the budget here.
+        if self.refine && order == Method::Portfolio && portfolio.runs_flowcutter_candidate() {
             usage_error(
-                "--refine is not valid with --order portfolio: the portfolio's own trailing \
-                 FlowCutter candidate runs inside the budget, and there is nothing left for a \
-                 refinement pass to do afterwards",
+                "--refine is not valid with --order portfolio and --budget: the portfolio ends \
+                 on a FlowCutter candidate of its own, so the pass would spend another --budget \
+                 without narrowing the result",
             );
         }
     }
@@ -882,8 +890,9 @@ fn parse_args(argv: &[String]) -> Args {
     };
     let order = raw.order.unwrap_or(Method::Portfolio);
     raw.validate_order_and_hedge(order);
-    raw.validate_stage_gates_and_budgets(order);
+    raw.validate_stage_gates_and_budgets();
     let portfolio = raw.build_portfolio_config();
+    raw.validate_refine(order, &portfolio);
 
     Args {
         input,
@@ -1064,8 +1073,9 @@ extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
 
 /// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
 /// that runs the tool under a wall clock still gets the decomposition found so
-/// far. Anything the handler cannot reach, such as reading the graph, keeps the
-/// default behaviour of ending the process.
+/// far. It is installed once the graph has been read, so a `SIGTERM` during
+/// argument parsing or the read keeps the default behaviour of ending the
+/// process.
 #[cfg(unix)]
 fn install_terminate_handler() {
     // SAFETY: `action` is fully initialized below, and the handler only stores
@@ -1084,13 +1094,15 @@ fn install_terminate_handler() {
 fn install_terminate_handler() {}
 
 fn main() {
-    install_terminate_handler();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv);
 
     let graph = Graph::from_gr(&read_input(&args.input))
         .unwrap_or_else(|e| fail(&format!("{}: {e}", args.input)));
 
+    // Not before the read: a SIGTERM there must end the process, not leave it
+    // blocked on its input with the stop flag set.
+    install_terminate_handler();
     let mut td = construct(&args, &graph);
     if args.refine {
         // The budget is a deadline per phase, as it is for every other phase

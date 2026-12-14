@@ -2,9 +2,11 @@
 //!
 //! Setting [`stop_flag`] makes every deadline check in the library answer as
 //! though the hard deadline had passed, so the construction under way stops and
-//! the caller gets the best decomposition found so far. It is read with
-//! [`Ordering::Relaxed`], which is what a signal handler can set, and the
-//! caller clears it before the next solve.
+//! the caller gets the best decomposition found so far. The one exception is
+//! [`crate::flowcutter::decompose`] stopped before its first decomposition,
+//! which has none to give and returns [`crate::Error::NoDecomposition`]. The
+//! flag is read with [`Ordering::Relaxed`], which is what a signal handler can
+//! set, and the caller clears it before the next solve.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,6 +19,8 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 /// `true` to stop; store `false` before starting the next one. A handler that
 /// only stores into this flag is async-signal-safe, which is how the
 /// command-line tool answers `SIGTERM` with the decomposition it already has.
+/// FlowCutter run on its own and stopped before its first decomposition
+/// returns [`crate::Error::NoDecomposition`] instead.
 pub fn stop_flag() -> &'static AtomicBool {
     &STOPPED
 }

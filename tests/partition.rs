@@ -281,3 +281,31 @@ fn a_hyperedge_of_maximum_weight_still_yields_two_sides() {
         assert_two_nonempty_sides(bisection.parts(), 4);
     }
 }
+
+fn two_cliques(big: u32, small: u32) -> Graph {
+    let clique = |first: u32, size: u32| {
+        (first..first + size).flat_map(move |u| (u + 1..first + size).map(move |v| (u, v)))
+    };
+    Graph::new(big + small, clique(0, big).chain(clique(big, small)))
+}
+
+fn largest_side(parts: &[u8]) -> usize {
+    let ones = parts.iter().filter(|&&side| side == 1).count();
+    ones.max(parts.len() - ones)
+}
+
+/// In floating point `(0.5 + 0.05) * 100.0` is a little above 55, so a bound
+/// taken there allowed 56. On a 56-clique beside a 44-clique a side of 56 cuts
+/// nothing, so both bisectors would take it.
+#[test]
+fn both_public_bisectors_keep_the_side_bound_where_floating_point_rounds_up() {
+    let graph = two_cliques(56, 44);
+    let bisection = multilevel_graph_bisect(&graph, GraphBisectionConfig::new(0.05, 0)).unwrap();
+    assert!(largest_side(bisection.parts()) <= 55);
+
+    let hyperedges: Vec<Vec<u32>> = graph.edges().iter().map(|&(u, v)| vec![u, v]).collect();
+    let hypergraph = Hypergraph::new(100, &hyperedges, None).unwrap();
+    let bisection =
+        multilevel_hypergraph_bisect(&hypergraph, HypergraphBisectionConfig::new(0.05, 0)).unwrap();
+    assert!(largest_side(bisection.parts()) <= 55);
+}

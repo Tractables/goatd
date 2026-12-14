@@ -1,0 +1,16 @@
+//! The sweep under a wall cutoff that has already passed: every entry point
+//! must still return a valid decomposition.
+
+use std::time::{Duration, Instant};
+
+#[path = "sweep/common.rs"]
+mod common;
+
+#[test]
+fn every_public_construction_is_valid_past_the_wall_cutoff() {
+    let past = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
+    let _guard = goatd::deadline::WallGuard::new(Some(past));
+    common::sweep(0x5eed_1212_000a, 200, 30);
+}
