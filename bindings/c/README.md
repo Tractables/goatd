@@ -63,11 +63,14 @@ The header is `bindings/c/include/goatd.h`.
 
 ## Linking
 
-Against the shared library nothing else is needed; the C++ runtime is already
-linked into it.
+The shared library needs no other library at link time; the C++ runtime is
+already linked into it. Link it by name, so the program records
+`libgoatd_c.so` rather than the path it was linked from, and tell the loader
+where to find it, with an rpath as here or with `LD_LIBRARY_PATH`:
 
 ```sh
-cc -Ibindings/c/include prog.c bindings/c/target/release/libgoatd_c.so -o prog
+cc -Ibindings/c/include prog.c -Lbindings/c/target/release -lgoatd_c \
+   -Wl,-rpath,"$PWD/bindings/c/target/release" -o prog
 ```
 
 A static link is different: FlowCutter is C++, so the final link has to pull
@@ -133,7 +136,8 @@ only writes into. Nothing else the API returns is owned by the caller:
 that thread.
 
 An option the chosen order cannot act on, such as a step budget with an
-elimination order, is an error naming both.
+elimination order, is an error naming both. `refine` is refused after a
+portfolio with a `budget_ms`, which ends on a FlowCutter candidate of its own.
 
 For the elimination orders and the portfolio `budget_ms` is a soft budget and a
 hard cutoff at twice it ends the construction, so such a call can take about
