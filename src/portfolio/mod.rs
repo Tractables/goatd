@@ -2382,8 +2382,7 @@ fn run_closing_stages(
     // never wider, and hands the result back as one more candidate so the set
     // compares it the way it compares every other.
     //
-    // The vertex gate is the cheap filter, for the two n × n bit matrices the
-    // pass holds, at about n²/4 bytes.
+    // The vertex gate is the cheap filter, asked before the winner is priced.
     // What it costs in time follows the bags rather than the vertices, so the
     // clock rule is the winner's own size against what is left of the hard
     // deadline, asked before the winner is copied.
@@ -2621,11 +2620,10 @@ fn less_reserve(
 }
 
 /// The share of the window the final vertex reinsertion is given: its share
-/// outright, where the graph is small enough for it to matter. A rebuild
-/// copies the rows of the completion, a word per 64 vertices per vertex, so a
-/// share that would not hold 64 such copies is not taken from the stages
-/// before it; on a tight window the reserve would reach the soft deadline
-/// and nothing moves.
+/// outright, where the graph is small enough for it to matter. A rebuild's
+/// search scans every vertex once per step, `n²` units, so a share that would
+/// not hold 64 such searches is not taken from the stages before it; on a
+/// tight window the reserve would reach the soft deadline and nothing moves.
 fn reinsertion_reserve(
     graph: &Graph,
     started: Instant,

@@ -16,6 +16,7 @@
 
 pub mod vertex_rebuild;
 
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 use super::TreeDecomposition;
@@ -28,98 +29,64 @@ use crate::{Error, Graph};
 #[cfg(test)]
 mod tests;
 
-/// A graph as one bitset row per vertex.
+/// A graph as one ascending neighbour list per vertex.
+///
+/// The passes charge reading a row as a word per 64 vertices of the graph,
+/// whatever the row holds: the unit their deadlines and projections are set in.
 #[derive(Default)]
-struct RowSet {
-    rows: Vec<u64>,
-    words: usize,
+struct Rows {
+    rows: Vec<Vec<u32>>,
 }
 
-impl RowSet {
+impl Rows {
     fn new(vertices: usize) -> Self {
-        let words = vertices.div_ceil(64);
         Self {
-            rows: vec![0; vertices * words],
-            words,
+            rows: vec![Vec::new(); vertices],
         }
     }
 
-    /// Give the set room for `vertices` vertices, for a caller that goes on to
-    /// write every word. What the rows held before is left where it is.
-    fn resize_rows(&mut self, vertices: usize) {
-        self.words = vertices.div_ceil(64);
-        self.rows.resize(vertices * self.words, 0);
+    /// The edges of `graph`, less its loops.
+    fn of(graph: &Graph) -> Self {
+        let mut rows = Self::new(graph.num_vertices() as usize);
+        for &(left, right) in graph.edges() {
+            if left != right {
+                rows.rows[left as usize].push(right);
+                rows.rows[right as usize].push(left);
+            }
+        }
+        for row in &mut rows.rows {
+            row.sort_unstable();
+            row.dedup();
+        }
+        rows
     }
 
-    fn row(&self, vertex: usize) -> &[u64] {
-        &self.rows[vertex * self.words..(vertex + 1) * self.words]
+    /// The words of 64 vertices a row is charged as.
+    fn words(&self) -> usize {
+        self.rows.len().div_ceil(64)
+    }
+
+    fn row(&self, vertex: usize) -> &[u32] {
+        &self.rows[vertex]
     }
 
     fn contains(&self, vertex: usize, other: usize) -> bool {
-        self.rows[vertex * self.words + other / 64] & (1u64 << (other % 64)) != 0
-    }
-
-    fn insert(&mut self, vertex: usize, other: usize) {
-        self.rows[vertex * self.words + other / 64] |= 1u64 << (other % 64);
-        self.rows[other * self.words + vertex / 64] |= 1u64 << (vertex % 64);
+        self.rows[vertex].binary_search(&(other as u32)).is_ok()
     }
 
     fn remove(&mut self, vertex: usize, other: usize) {
-        self.rows[vertex * self.words + other / 64] &= !(1u64 << (other % 64));
-        self.rows[other * self.words + vertex / 64] &= !(1u64 << (vertex % 64));
-    }
-
-    /// Add every pair of `bag` as an edge, which is what completing a bag of a
-    /// decomposition to a clique means.
-    ///
-    /// `mask` is scratch of one word per 64 vertices, all zero on entry and
-    /// zero again on return. A wide bag is turned into that mask once and the
-    /// mask is then merged into each member's row, which is a word per member
-    /// over the range the bag spans rather than an insert per pair. A bag with
-    /// few members for the range it covers has fewer pairs than that comes to,
-    /// and takes them one at a time. Either way the same edges go in.
-    fn insert_clique(&mut self, bag: &[u32], mask: &mut [u64]) {
-        let (Some(&low), Some(&high)) = (bag.iter().min(), bag.iter().max()) else {
-            return;
-        };
-        let (low, high) = (low as usize / 64, high as usize / 64);
-        if bag.len() < 2 * (high + 1 - low) {
-            for (position, &left) in bag.iter().enumerate() {
-                for &right in &bag[position + 1..] {
-                    self.insert(left as usize, right as usize);
-                }
+        for (row, gone) in [(vertex, other), (other, vertex)] {
+            let row = &mut self.rows[row];
+            if let Ok(position) = row.binary_search(&(gone as u32)) {
+                row.remove(position);
             }
-            return;
-        }
-        for &member in bag {
-            mask[member as usize / 64] |= 1u64 << (member % 64);
-        }
-        for &member in bag {
-            let member = member as usize;
-            let bit = 1u64 << (member % 64);
-            // A vertex is not its own neighbour, so its bit comes out of the
-            // mask while its own row is merged.
-            mask[member / 64] &= !bit;
-            let start = member * self.words;
-            let row = &mut self.rows[start + low..=start + high];
-            for (word, &source) in row.iter_mut().zip(&mask[low..=high]) {
-                *word |= source;
-            }
-            mask[member / 64] |= bit;
-        }
-        for &member in bag {
-            mask[member as usize / 64] = 0;
         }
     }
 
     /// How many edges the set holds.
     fn edges(&self) -> u64 {
-        crate::meter::charge(self.rows.len() as u64);
-        self.rows
-            .iter()
-            .map(|word| u64::from(word.count_ones()))
-            .sum::<u64>()
-            / 2
+        crate::meter::charge((self.rows.len() * self.words()) as u64);
+        self.rows.iter().map(|row| row.len() as u64).sum::<u64>() / 2
     }
 
     /// Write into `into` this set restricted to the vertices other than
@@ -128,55 +95,59 @@ impl RowSet {
     /// `vertex` gives, since a pair shares a bag of the projection exactly
     /// when it shared one before.
     ///
-    /// Every word of `into` is written, so a caller that rebuilds one vertex
-    /// after another hands the same buffer back each time.
-    fn write_without_vertex(&self, vertex: usize, into: &mut RowSet) {
-        let vertices = self.rows.len() / self.words.max(1);
-        into.resize_rows(vertices.saturating_sub(1));
-        for (row, target) in (0..vertices)
-            .filter(|&row| row != vertex)
-            .zip(into.rows.chunks_mut(into.words.max(1)))
-        {
-            let row = self.row(row);
-            // The words below the dropped vertex's own word hold no bit that
-            // moves, so they are copied rather than shifted one at a time.
-            let unchanged = (vertex / 64).min(target.len());
-            target[..unchanged].copy_from_slice(&row[..unchanged]);
-            for (index, word) in target.iter_mut().enumerate().skip(unchanged) {
-                *word = word_without(row, index, vertex);
-            }
-        }
-    }
-
-    /// The vertices of `row`, in ascending order.
-    fn members(row: &[u64], into: &mut Vec<u32>) {
-        into.clear();
-        for (index, &word) in row.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                into.push((index * 64 + bits.trailing_zeros() as usize) as u32);
-                bits &= bits - 1;
-            }
+    /// Every row of `into` is written, so a caller that rebuilds one vertex
+    /// after another hands the same rows back each time and their allocations
+    /// are reused.
+    fn write_without_vertex(&self, vertex: usize, into: &mut Rows) {
+        let lower = |other: u32| other - u32::from(other as usize > vertex);
+        into.rows
+            .resize_with(self.rows.len().saturating_sub(1), Vec::new);
+        let kept = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|&(row, _)| row != vertex)
+            .map(|(_, row)| row);
+        for (row, target) in kept.zip(&mut into.rows) {
+            target.clear();
+            target.extend(
+                row.iter()
+                    .filter(|&&other| other as usize != vertex)
+                    .map(|&other| lower(other)),
+            );
         }
     }
 }
 
-/// Word `index` of `row` as it reads with `vertex` taken out and the ids
-/// above it lowered by one: bits above `vertex` move down one place, and the
-/// bit that enters at the top comes from the next word.
-fn word_without(row: &[u64], index: usize, vertex: usize) -> u64 {
-    let source = |index: usize| row.get(index).copied().unwrap_or(0);
-    let word_v = vertex / 64;
-    if index < word_v {
-        return source(index);
+/// The first position at or after `from` whose entry in the ascending `row` is
+/// not below `target`, found by doubling steps and then a binary search, so a
+/// walk over a short list against a long row reads little of the row.
+fn seek(row: &[u32], from: usize, target: u32) -> usize {
+    let rest = &row[from..];
+    let mut bound = 1;
+    while bound < rest.len() && rest[bound] < target {
+        bound *= 2;
     }
-    let here = source(index);
-    let shifted = (here >> 1) | (source(index + 1) << 63);
-    if index == word_v {
-        let below = (1u64 << (vertex % 64)) - 1;
-        (here & below) | (shifted & !below)
+    let start = bound / 2;
+    from + start + rest[start..bound.min(rest.len())].partition_point(|&entry| entry < target)
+}
+
+/// The members both ascending rows hold, ascending, into `into`.
+fn intersect(left: &[u32], right: &[u32], into: &mut Vec<u32>) {
+    into.clear();
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
     } else {
-        shifted
+        (right, left)
+    };
+    let mut cursor = 0;
+    for &member in short {
+        cursor = seek(long, cursor, member);
+        match long.get(cursor) {
+            None => break,
+            Some(&found) if found == member => into.push(member),
+            Some(_) => {}
+        }
     }
 }
 
@@ -187,80 +158,62 @@ fn word_without(row: &[u64], index: usize, vertex: usize) -> u64 {
 ///
 /// `hint` is such a pair from an earlier test of the same edge: when both
 /// are still in the neighbourhood and still not adjacent the answer is known
-/// without walking the members. The test reads the same rows either way and
-/// charges the same; only the order it looks in changes, and every order
-/// gives the same answer.
+/// without walking the members. The test charges the same either way; only
+/// the order it looks in changes, and every order gives the same answer.
 fn common_neighbourhood_is_clique(
-    graph: &RowSet,
+    graph: &Rows,
     left: usize,
     right: usize,
-    common: &mut [u64],
+    common: &mut Vec<u32>,
     hint: Option<(usize, usize)>,
 ) -> (u64, Option<(usize, usize)>) {
-    let mut size = 0u64;
-    for (word, (&in_left, &in_right)) in graph
-        .row(left)
-        .iter()
-        .zip(graph.row(right).iter())
-        .enumerate()
-    {
-        common[word] = in_left & in_right;
-        size += u64::from((in_left & in_right).count_ones());
-    }
-    crate::meter::charge(size.saturating_mul(graph.words as u64));
+    intersect(graph.row(left), graph.row(right), common);
+    let common: &[u32] = common;
+    let size = common.len() as u64;
+    crate::meter::charge(size.saturating_mul(graph.words() as u64));
+    let holds = |vertex: usize| common.binary_search(&(vertex as u32)).is_ok();
     if let Some((a, b)) = hint
-        && common[a / 64] & (1u64 << (a % 64)) != 0
-        && common[b / 64] & (1u64 << (b % 64)) != 0
+        && holds(a)
+        && holds(b)
         && !graph.contains(a, b)
     {
         return (size, Some((a, b)));
     }
-    // Walk the words and bits of `common` rather than listing its vertices
-    // first: this test runs once per candidate edge, and the list was the
-    // largest single source of writes in the minimalizer.
-    for member_word in 0..graph.words {
-        let mut bits = common[member_word];
-        while bits != 0 {
-            let index = member_word * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let row = graph.row(index);
-            if let Some(other) = first_missing_common_neighbour(common, row, index, member_word) {
-                return (size, Some((index, other)));
-            }
+    for &member in common {
+        let index = member as usize;
+        if let Some(other) = first_missing_common_neighbour(common, graph.row(index), index) {
+            return (size, Some((index, other)));
         }
     }
     (size, None)
 }
 
-fn first_missing_common_neighbour(
-    common: &[u64],
-    row: &[u64],
-    index: usize,
-    member_word: usize,
-) -> Option<usize> {
-    // A vertex is in its own common-neighbourhood word but not in its
-    // own row, so that word is compared apart from the rest.
-    let own = common[member_word] & !(1u64 << (index % 64));
-    let absent = own & !row[member_word];
-    if absent != 0 {
-        return Some(member_word * 64 + absent.trailing_zeros() as usize);
+/// A member of `common` other than `index` that `row`, the row of `index`,
+/// lacks. Which one comes back does not change the answer, only the pair the
+/// witnesses keep; it is the lowest in the block of 64 ids `index` is in, else
+/// the lowest below that block, else the lowest above it.
+fn first_missing_common_neighbour(common: &[u32], row: &[u32], index: usize) -> Option<usize> {
+    let block = index / 64;
+    let mut below = None;
+    let mut cursor = 0;
+    for &member in common {
+        let other = member as usize;
+        if other == index {
+            continue;
+        }
+        cursor = seek(row, cursor, member);
+        if row.get(cursor) == Some(&member) {
+            continue;
+        }
+        match (other / 64).cmp(&block) {
+            Ordering::Less => {
+                below.get_or_insert(other);
+            }
+            Ordering::Equal => return Some(other),
+            Ordering::Greater => return below.or(Some(other)),
+        }
     }
-    let missing = |(word, (&wanted, &present)): (usize, (&u64, &u64))| {
-        let absent = wanted & !present;
-        (absent != 0).then(|| word * 64 + absent.trailing_zeros() as usize)
-    };
-    common[..member_word]
-        .iter()
-        .zip(&row[..member_word])
-        .enumerate()
-        .find_map(missing)
-        .or_else(|| {
-            common[member_word + 1..]
-                .iter()
-                .zip(&row[member_word + 1..])
-                .enumerate()
-                .find_map(|(word, pair)| missing((member_word + 1 + word, pair)))
-        })
+    below
 }
 
 /// What a sweep knows about an edge before testing it.
@@ -328,23 +281,18 @@ struct FillWitnesses {
 
 impl FillWitnesses {
     /// Start over for the fill edges of `completion` over `original`.
-    fn rebuild(&mut self, completion: &RowSet, original: &RowSet) {
-        let vertices = completion.rows.len() / completion.words.max(1);
+    fn rebuild(&mut self, completion: &Rows, original: &Rows) {
         self.starts.clear();
         self.others.clear();
-        for vertex in 0..vertices {
+        for (vertex, row) in completion.rows.iter().enumerate() {
             self.starts.push(self.others.len());
-            let first = vertex / 64;
-            let fill = completion.row(vertex).iter().zip(original.row(vertex));
-            for (word, (&filled, &given)) in fill.enumerate().skip(first) {
-                let mut bits = filled & !given;
-                if word == first {
-                    bits &= (!1u64) << (vertex % 64);
-                }
-                while bits != 0 {
-                    self.others
-                        .push((word * 64 + bits.trailing_zeros() as usize) as u32);
-                    bits &= bits - 1;
+            let given = original.row(vertex);
+            let above = row.partition_point(|&other| other as usize <= vertex);
+            let mut cursor = 0;
+            for &other in &row[above..] {
+                cursor = seek(given, cursor, other);
+                if given.get(cursor) != Some(&other) {
+                    self.others.push(other);
                 }
             }
         }
@@ -361,7 +309,7 @@ impl FillWitnesses {
 struct RebuildWitnesses<'a> {
     store: &'a mut FillWitnesses,
     /// The dropped vertex's row of the round's completion.
-    dropped: &'a [u64],
+    dropped: &'a [u32],
     vertex: usize,
     /// The row being swept, in the graph's ids, and the cursor over its
     /// entries.
@@ -380,7 +328,8 @@ impl RebuildWitnesses<'_> {
     /// Whether the dropped vertex is a common neighbour of `left` and
     /// `right` in the round's completion, in the graph's ids.
     fn drops_member(&self, left: usize, right: usize) -> u64 {
-        (self.dropped[left / 64] >> (left % 64)) & (self.dropped[right / 64] >> (right % 64)) & 1
+        let holds = |vertex: usize| self.dropped.binary_search(&(vertex as u32)).is_ok();
+        u64::from(holds(left) && holds(right))
     }
 }
 
@@ -427,12 +376,11 @@ impl Witnesses for RebuildWitnesses<'_> {
 
 /// Where a minimalization keeps its completion and the buffers the pass works
 /// in. The vertex reinsertion pass hands the same workspace to every rebuild,
-/// so a rebuild allocates none of this again: the completion alone is a word
-/// per 64 vertices per vertex, and each rebuild overwrites all of it.
+/// so a rebuild writes its rows into the allocations the one before it left.
 #[derive(Default)]
 struct Workspace {
     /// The completion the sweeps take edges out of.
-    completion: RowSet,
+    completion: Rows,
     scratch: Scratch,
 }
 
@@ -441,12 +389,10 @@ struct Workspace {
 #[derive(Default)]
 struct Scratch {
     /// The common neighbourhood a clique test fills in.
-    common: Vec<u64>,
+    common: Vec<u32>,
     /// The sweep in which a removal last took an edge off each vertex, 0 for a
     /// vertex no removal has touched.
     touched: Vec<u32>,
-    /// The minimalized completion as one neighbour list per vertex.
-    adjacency: Vec<Vec<u32>>,
     /// Each vertex's position in the search's numbering.
     rank: Vec<u32>,
 }
@@ -460,20 +406,71 @@ fn completion(
     decomposition: &TreeDecomposition,
     vertices: usize,
     deadline: Option<Instant>,
-) -> Option<RowSet> {
+) -> Option<Rows> {
     charge_completion(decomposition, deadline)?;
-    let mut completion = RowSet::new(vertices);
-    let mut mask = vec![0u64; completion.words];
-    insert_bags(&mut completion, decomposition, &mut mask);
+    let mut completion = Rows::new(vertices);
+    insert_bags(&mut completion, decomposition, &mut BagIndex::default());
     Some(completion)
 }
 
-/// Make a clique of every bag of `decomposition` in `completion`. `mask` is
-/// the scratch [`RowSet::insert_clique`] reads: one word per 64 vertices, zero
-/// on entry and zero again on return.
-fn insert_bags(completion: &mut RowSet, decomposition: &TreeDecomposition, mask: &mut [u64]) {
+/// The bags each vertex is in, and a mark per vertex, which completing the
+/// bags reads.
+#[derive(Default)]
+struct BagIndex {
+    /// Row starts into `bags`, one per vertex and a sentinel.
+    starts: Vec<usize>,
+    bags: Vec<usize>,
+    /// The vertex whose row last took each vertex in.
+    mark: Vec<u32>,
+}
+
+/// Make `completion`, over as many vertices as it has rows, the completion of
+/// `decomposition`: each vertex's row becomes the union of the bags it is in,
+/// less itself, in place of what the row held. Taking the union a vertex at a
+/// time keeps the work at the bags' squares and the memory at the completion's
+/// edges, where adding every pair of every bag would hold a pair once per bag
+/// sharing it.
+fn insert_bags(completion: &mut Rows, decomposition: &TreeDecomposition, index: &mut BagIndex) {
+    let vertices = completion.rows.len();
+    let BagIndex { starts, bags, mark } = index;
+    starts.clear();
+    starts.resize(vertices + 1, 0);
     for bag in decomposition.bags() {
-        completion.insert_clique(bag.vertices(), mask);
+        for &member in bag.vertices() {
+            starts[member as usize + 1] += 1;
+        }
+    }
+    for vertex in 0..vertices {
+        starts[vertex + 1] += starts[vertex];
+    }
+    bags.clear();
+    bags.resize(starts[vertices], 0);
+    // Each start serves as its row's cursor and ends at the next row's start,
+    // so the starts are moved up one place afterwards.
+    for (position, bag) in decomposition.bags().iter().enumerate() {
+        for &member in bag.vertices() {
+            bags[starts[member as usize]] = position;
+            starts[member as usize] += 1;
+        }
+    }
+    starts.copy_within(0..vertices, 1);
+    starts[0] = 0;
+    mark.clear();
+    mark.resize(vertices, u32::MAX);
+    let all = decomposition.bags();
+    for (vertex, row) in completion.rows.iter_mut().enumerate() {
+        let stamp = vertex as u32;
+        row.clear();
+        mark[vertex] = stamp;
+        for &bag in &bags[starts[vertex]..starts[vertex + 1]] {
+            for &member in all[bag].vertices() {
+                if mark[member as usize] != stamp {
+                    mark[member as usize] = stamp;
+                    row.push(member);
+                }
+            }
+        }
+        row.sort_unstable();
     }
 }
 
@@ -495,23 +492,21 @@ fn insert_bags(completion: &mut RowSet, decomposition: &TreeDecomposition, mask:
 /// it. The last sweep, which by construction removes nothing, is the one that
 /// gains most from this.
 ///
-/// `original_word` gives a word of a row of the graph's own edges, which the
+/// `is_original` says whether an edge is one of the graph's own, which the
 /// sweep never drops; `edge_count` is how many such edges there are, the
 /// work reading them is charged as.
 fn minimalize(
-    completion: &mut RowSet,
+    completion: &mut Rows,
     vertices: usize,
     edge_count: usize,
-    original_word: impl Fn(usize, usize) -> u64,
+    is_original: impl Fn(usize, usize) -> bool,
     witnesses: &mut impl Witnesses,
     scratch: &mut Scratch,
     deadline: Option<Instant>,
 ) -> usize {
-    let words = completion.words;
+    let words = completion.words();
     crate::meter::charge(edge_count as u64);
     let common = &mut scratch.common;
-    common.clear();
-    common.resize(words, 0);
     let touched = &mut scratch.touched;
     touched.clear();
     touched.resize(vertices, 0);
@@ -526,58 +521,48 @@ fn minimalize(
             if pacer.due() && expired(deadline) {
                 return removed + removed_this_pass;
             }
-            let base = vertex * words;
-            let first = vertex / 64;
             witnesses.start_row(vertex);
-            for word in first..words {
-                let mut bits = completion.rows[base + word] & !original_word(vertex, word);
-                if word == first {
-                    // `vertex` itself and everything below it: those pairs are
-                    // tested from their smaller endpoint instead.
-                    bits &= (!1u64) << (vertex % 64);
+            // `vertex` itself and everything below it: those pairs are tested
+            // from their smaller endpoint instead.
+            let mut position =
+                completion.rows[vertex].partition_point(|&other| other as usize <= vertex);
+            // A removal below takes only the entry being tested out of this
+            // row, so the walk stays where it is after one.
+            while let Some(&other) = completion.rows[vertex].get(position) {
+                let other = other as usize;
+                position += 1;
+                // An endpoint touched in pass p is retested in pass p and in
+                // pass p + 1: an edge tested earlier in pass p saw the
+                // neighbourhood as it was before that removal.
+                if (touched[vertex] + 2 <= pass && touched[other] + 2 <= pass)
+                    || is_original(vertex, other)
+                {
+                    continue;
                 }
-                // A removal below clears bits of this row, but only the bit of
-                // the member being tested, which this walk has already taken
-                // out of `bits`.
-                while bits != 0 {
-                    let other = word * 64 + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    // An endpoint touched in pass p is retested in pass p and
-                    // in pass p + 1: an edge tested earlier in pass p saw the
-                    // neighbourhood as it was before that removal.
-                    if touched[vertex] + 2 <= pass && touched[other] + 2 <= pass {
+                if pacer.due() && expired(deadline) {
+                    return removed + removed_this_pass;
+                }
+                let untouched = touched[vertex] == 0 && touched[other] == 0;
+                let hint = match witnesses.lookup(vertex, other, untouched) {
+                    Known::Fails(size) => {
+                        // What the test would have charged for its rows.
+                        crate::meter::charge(size.saturating_mul(words as u64));
                         continue;
                     }
-                    if pacer.due() && expired(deadline) {
-                        return removed + removed_this_pass;
+                    Known::Hint(pair) => Some(pair),
+                    Known::Nothing => None,
+                };
+                match common_neighbourhood_is_clique(completion, vertex, other, common, hint) {
+                    (_, None) => {
+                        completion.remove(vertex, other);
+                        position -= 1;
+                        touched[vertex] = pass;
+                        touched[other] = pass;
+                        removed_this_pass += 1;
                     }
-                    let untouched = touched[vertex] == 0 && touched[other] == 0;
-                    let hint = match witnesses.lookup(vertex, other, untouched) {
-                        Known::Fails(size) => {
-                            // What the test would have charged for its rows.
-                            crate::meter::charge(size.saturating_mul(words as u64));
-                            continue;
-                        }
-                        Known::Hint(pair) => Some(pair),
-                        Known::Nothing => None,
-                    };
-                    match common_neighbourhood_is_clique(
-                        completion,
-                        vertex,
-                        other,
-                        &mut common[..],
-                        hint,
-                    ) {
-                        (_, None) => {
-                            completion.remove(vertex, other);
-                            touched[vertex] = pass;
-                            touched[other] = pass;
-                            removed_this_pass += 1;
-                        }
-                        (size, Some((a, b))) => {
-                            if untouched && touched[a] == 0 && touched[b] == 0 {
-                                witnesses.record(size, (a, b));
-                            }
+                    (size, Some((a, b))) => {
+                        if untouched && touched[a] == 0 && touched[b] == 0 {
+                            witnesses.record(size, (a, b));
                         }
                     }
                 }
@@ -593,24 +578,23 @@ fn minimalize(
 /// The decomposition whose bags are the cliques a perfect elimination ordering
 /// of `completion` produces.
 fn decompose_completion(
-    completion: &RowSet,
+    completion: &Rows,
     vertices: usize,
     scratch: &mut Scratch,
     deadline: Option<Instant>,
 ) -> Option<TreeDecomposition> {
-    let adjacency = &mut scratch.adjacency;
-    // The rows are read into whatever each already holds, so a pass that
-    // rebuilds one vertex after another allocates a row once.
-    adjacency.resize(vertices, Vec::new());
+    // The search reads the rows where they are. Each is still charged, and the
+    // deadline read, as [`rebuild_units`] prices a row read, so the pass stops
+    // where its reserve says it will.
     let mut pacer = DeadlinePacer::new();
-    for (vertex, row) in adjacency.iter_mut().enumerate() {
-        crate::meter::charge(completion.words as u64);
+    for _ in 0..vertices {
+        crate::meter::charge(completion.words() as u64);
         if pacer.due() && expired(deadline) {
             return None;
         }
-        RowSet::members(completion.row(vertex), row);
     }
-    let selected = cardinality_search(&adjacency[..], Reach::Neighbours, deadline)?;
+    let adjacency = &completion.rows[..vertices];
+    let selected = cardinality_search(adjacency, Reach::Neighbours, deadline)?;
     let rank = &mut scratch.rank;
     rank.clear();
     rank.resize(vertices, 0);
@@ -661,10 +645,9 @@ fn decompose_completion(
 /// they had already dropped. So a run out of budget returns a decomposition
 /// either way, and never later than the budget.
 ///
-/// The pass holds two `n × n` bit matrices, one row per vertex, so it costs
-/// about `n²/4` bytes. Above a gibibyte a matrix — about 92,000 vertices — it
-/// declines and returns `decomposition` untouched, rather than asking for an
-/// allocation the machine cannot make.
+/// The pass holds the graph and the completion as one neighbour list per
+/// vertex, so its memory follows the edges the bags complete to. Above 92,672
+/// vertices it declines and returns `decomposition` untouched.
 ///
 /// # Errors
 ///
@@ -756,46 +739,32 @@ fn minimalization_candidate(
         completion: completion(decomposition, vertices, deadline)?,
         scratch: Scratch::default(),
     };
-    let original = original_edges(graph);
+    let original = Rows::of(graph);
     refine_completion(
         &mut work,
         vertices,
         graph.edges().len(),
-        |row, word| original.row(row)[word],
+        |row, other| original.contains(row, other),
         &mut NoWitnesses,
         deadline,
     )
 }
 
-/// The largest bit matrix over a graph's vertices the passes here will hold.
+/// The most vertices the passes here take on.
 ///
-/// A completion is a bit per ordered pair, so it costs `n²/8` bytes: at a
-/// million vertices that is a request for 125 GB, which a caller that gave no
-/// deadline to decline against would otherwise make unconditionally. A
-/// gibibyte stops at about 92,000 vertices, past everything the crate's own
-/// paths reach — the portfolio's closing stages gate at 2,000 vertices and the
-/// prime-separator search at about 23,000 — so the cap answers only a caller
-/// that comes to the public entry points with a graph this size.
-const MAX_COMPLETION_BYTES: usize = 1 << 30;
+/// Rebuilding the bags scans every vertex once per step of its search, `n²`
+/// work whatever the edges, which a caller that gave no deadline to decline
+/// against would otherwise start unconditionally. The figure is where a bit
+/// per ordered pair of vertices, which the passes held when it was set,
+/// reaches a gibibyte. It is past everything the crate's own paths reach — the
+/// portfolio's closing stages gate at 2,000 vertices and the prime-separator
+/// search at about 23,000 — so the cap answers only a caller that comes to the
+/// public entry points with a graph this size.
+const MAX_VERTICES: usize = 92_672;
 
-/// Whether a completion over `vertices` vertices fits in
-/// [`MAX_COMPLETION_BYTES`].
+/// Whether a graph of `vertices` vertices is within [`MAX_VERTICES`].
 fn completion_fits(vertices: usize) -> bool {
-    vertices
-        .checked_mul(vertices.div_ceil(64))
-        .and_then(|words| words.checked_mul(8))
-        .is_some_and(|bytes| bytes <= MAX_COMPLETION_BYTES)
-}
-
-/// The graph's own edges as a row set.
-fn original_edges(graph: &Graph) -> RowSet {
-    let mut original = RowSet::new(graph.num_vertices() as usize);
-    for &(left, right) in graph.edges() {
-        if left != right {
-            original.insert(left as usize, right as usize);
-        }
-    }
-    original
+    vertices <= MAX_VERTICES
 }
 
 /// What the vertex reinsertion pass shares across its rebuilds: the edges of
@@ -803,25 +772,22 @@ fn original_edges(graph: &Graph) -> RowSet {
 /// in the graph's own ids. Each rebuild derives its completion from the
 /// second by dropping one vertex instead of completing its bags again.
 pub(super) struct SharedCompletion {
-    original: RowSet,
-    completion: RowSet,
+    original: Rows,
+    completion: Rows,
     witnesses: FillWitnesses,
-    /// The bag mask the completion is written through, kept from one call to
-    /// the next rather than allocated per call. `insert_clique` leaves it
-    /// zeroed.
-    mask: Vec<u64>,
+    /// What the completion is written through, kept from one call to the next
+    /// rather than allocated per call.
+    bags: BagIndex,
     /// Where each rebuild minimalizes, kept from one rebuild to the next.
     work: Workspace,
 }
 
 impl SharedCompletion {
     pub(super) fn new(graph: &Graph) -> Self {
-        let vertices = graph.num_vertices() as usize;
-        let completion = RowSet::new(vertices);
         Self {
-            original: original_edges(graph),
-            mask: vec![0u64; completion.words],
-            completion,
+            original: Rows::of(graph),
+            completion: Rows::new(graph.num_vertices() as usize),
+            bags: BagIndex::default(),
             witnesses: FillWitnesses::default(),
             work: Workspace::default(),
         }
@@ -830,9 +796,7 @@ impl SharedCompletion {
     /// Complete the bags of `decomposition`, the tree the next rebuilds start
     /// from, in place of whatever was completed before.
     pub(super) fn complete(&mut self, decomposition: &TreeDecomposition) {
-        self.completion.rows.fill(0);
-        self.mask.fill(0);
-        insert_bags(&mut self.completion, decomposition, &mut self.mask);
+        insert_bags(&mut self.completion, decomposition, &mut self.bags);
         self.witnesses.rebuild(&self.completion, &self.original);
     }
 }
@@ -864,12 +828,12 @@ pub(super) fn rebuild_candidate(
         completion,
         witnesses,
         work,
-        // The bag mask belongs to `complete`, which has already run.
-        mask: _,
+        // The bag index belongs to `complete`, which has already run.
+        bags: _,
     } = shared;
     completion.write_without_vertex(vertex as usize, &mut work.completion);
     let raise = |v: usize| v + usize::from(v >= vertex as usize);
-    let original: &RowSet = original;
+    let original: &Rows = original;
     let mut witnesses = RebuildWitnesses {
         store: witnesses,
         dropped: completion.row(vertex as usize),
@@ -883,7 +847,7 @@ pub(super) fn rebuild_candidate(
         work,
         vertices,
         edge_count,
-        |row, word| word_without(original.row(raise(row)), word, vertex as usize),
+        |row, other| original.contains(raise(row), raise(other)),
         &mut witnesses,
         deadline,
     )
@@ -914,7 +878,7 @@ fn refine_completion(
     work: &mut Workspace,
     vertices: usize,
     edge_count: usize,
-    original_word: impl Fn(usize, usize) -> u64,
+    is_original: impl Fn(usize, usize) -> bool,
     witnesses: &mut impl Witnesses,
     deadline: Option<Instant>,
 ) -> Option<TreeDecomposition> {
@@ -938,7 +902,7 @@ fn refine_completion(
         completion,
         vertices,
         edge_count,
-        original_word,
+        is_original,
         witnesses,
         scratch,
         sweep_deadline,
@@ -950,9 +914,8 @@ fn refine_completion(
 }
 
 /// What rebuilding the bags from a completion of `vertices` vertices and
-/// `edges` edges costs, in the units the loops charge: the adjacency copy and
-/// the search each walk every edge, and the search scans every vertex once per
-/// step.
+/// `edges` edges costs, in the units the loops charge: the search scans every
+/// vertex once per step and walks the edges, counted at four units an edge.
 fn rebuild_units(vertices: u64, edges: u64) -> u64 {
     vertices
         .saturating_mul(vertices)
