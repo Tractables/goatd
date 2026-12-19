@@ -4,7 +4,9 @@
 #include <cstddef>  // goatd: size_t — not guaranteed transitively on all stdlibs
 #include <cstdint>  // goatd: int64_t
 #include <memory>
+#include <numeric>
 #include <utility>
+#include <vector>
 #include "ffi.h"
 #include "TreeDecomposition.hpp"
 #include "IFlowCutter.hpp"
@@ -15,14 +17,50 @@ struct TdResult {
     std::vector<std::vector<int>> adj;
 };
 
-static void add_edges(TWD::Graph& graph, int num_edges, const int* edges) {
+// Pairs oriented u < v and strictly increasing, which is what the Rust side
+// passes; such a list cannot repeat an edge.
+static bool is_canonical(int num_edges, const int* edges) {
     for (int i = 0; i < num_edges; i++) {
-        graph.addEdge(edges[2 * i], edges[2 * i + 1]);
+        const int u = edges[2 * i];
+        const int v = edges[2 * i + 1];
+        if (u >= v) return false;
+        if (i > 0) {
+            const int pu = edges[2 * i - 2];
+            const int pv = edges[2 * i - 1];
+            if (pu > u || (pu == u && pv >= v)) return false;
+        }
+    }
+    return true;
+}
+
+// TWD::Graph::addEdge appends unchecked, so a repeated edge, in either
+// orientation, is dropped here. Each unordered pair is added at its first
+// occurrence, so the adjacency lists, and the search, follow the input order.
+static void add_edges(TWD::Graph& graph, int num_edges, const int* edges) {
+    if (is_canonical(num_edges, edges)) {
+        for (int i = 0; i < num_edges; i++) {
+            graph.addEdge(edges[2 * i], edges[2 * i + 1]);
+        }
+        return;
+    }
+    auto key = [edges](int i) {
+        return std::minmax(edges[2 * i], edges[2 * i + 1]);
+    };
+    std::vector<int> by_pair(num_edges);
+    std::iota(by_pair.begin(), by_pair.end(), 0);
+    std::stable_sort(by_pair.begin(), by_pair.end(),
+                     [&](int a, int b) { return key(a) < key(b); });
+    std::vector<bool> first(num_edges, false);
+    for (int k = 0; k < num_edges; k++) {
+        first[by_pair[k]] = k == 0 || key(by_pair[k]) != key(by_pair[k - 1]);
+    }
+    for (int i = 0; i < num_edges; i++) {
+        if (first[i]) graph.addEdge(edges[2 * i], edges[2 * i + 1]);
     }
 }
 
 // The edges importGraph will write, which is what the arc arrays have to hold.
-// addEdge drops a repeated edge and importGraph skips a self-loop, so the
+// add_edges drops a repeated edge and importGraph skips a self-loop, so the
 // caller's count is an upper bound; sizing from it would leave the tail of the
 // arc arrays uninitialized for input that repeats an edge.
 static int imported_edge_count(const TWD::Graph& g) {
@@ -35,12 +73,8 @@ static int imported_edge_count(const TWD::Graph& g) {
     return count;
 }
 
-// Build the graph the backend imports from, and release it again.
-//
-// TWD::Graph holds one adjacency bitset per vertex — n * ceil(n/64) * 8 bytes,
-// over a gigabyte at the Rust side's 100,000-vertex guard. importGraph copies
-// the whole graph into its own arc arrays and keeps no reference to it, so
-// scoping it here keeps that matrix off the peak the search runs at.
+// Build the graph the backend imports from, and release it again: importGraph
+// copies it into its own arc arrays and keeps no reference to it.
 static std::unique_ptr<TWD::IFlowCutter> import_graph(int num_nodes, int num_edges,
                                                       const int* edges) {
     TWD::Graph g(num_nodes);

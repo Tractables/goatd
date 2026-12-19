@@ -47,52 +47,21 @@ void Graph::init(int n)
 
   adj_list.clear();
   adj_list.resize(nodes, {});
-
-  adj_mat.clear();
-  adj_mat.resize(n);
-  for(int i=0; i<n; i++) {
-    adj_mat[i] = sspp::Bitset(n);
-    adj_mat[i].SetFalse(i);
-  }
 }
 void Graph::clear()
 {
   nodes = 0;
   edges = 0;
   adj_list.clear();
-  adj_mat.clear();
 }
 
 void Graph::addEdge(int v1, int v2)
 {
   SLOW_DEBUG_DO(assert(v1 >= 0 && v1 < nodes));
   SLOW_DEBUG_DO(assert(v2 >= 0 && v2 < nodes));
-  if(adj_mat[v1].Get(v2)) return;
   adj_list[v1].push_back(v2);
   adj_list[v2].push_back(v1);
-  adj_mat[v1].SetTrue(v2);
-  adj_mat[v2].SetTrue(v1);
   edges++;
-}
-
-void Graph::contract(int v, int max_edges)
-{
-  for(const auto&a :adj_list[v]) {
-    if(a == v) continue;
-    for(const auto&b : adj_list[v]) {
-      if (b == v) continue;
-      if (a == b) continue;
-      addEdge(a, b);
-      if (numEdges() > max_edges) return;
-    }
-  }
-  for(const auto&a :adj_list[v]) {
-    if(a == v) continue;
-    adj_mat[a].SetFalse(v);
-    adj_list[a].erase(std::find(adj_list[a].begin(), adj_list[a].end(), v));
-    edges--;
-  }
-  adj_list[v].clear();
 }
 
 const vector<vector<int>>& Graph::get_adj_list() const {

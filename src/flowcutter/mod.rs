@@ -153,8 +153,9 @@ pub(super) fn duration_ms(duration: Duration) -> i64 {
     duration.as_millis().max(1) as i64
 }
 
-/// Largest graph the vendored backend is handed. Its graph representation
-/// allocates a quadratic adjacency bitset.
+/// Largest graph the vendored backend is handed. The backend no longer holds a
+/// quadratic adjacency matrix, but lifting the limit changes which backend the
+/// portfolio uses on larger graphs.
 const MAX_VERTICES: u32 = 100_000;
 
 /// Largest edge list the vendored backend is handed before allocation failure
@@ -168,7 +169,7 @@ fn vendor_size_guard(graph: &Graph) -> Result<(), Error> {
 fn vendor_size_guard_counts(num_vertices: u32, num_edges: usize) -> Result<(), Error> {
     if num_vertices > MAX_VERTICES {
         return Err(Error::TooLarge(format!(
-            "graph too large for FlowCutter ({num_vertices} vertices; its quadratic adjacency matrix would exceed memory)"
+            "graph too large for FlowCutter ({num_vertices} vertices; the limit is {MAX_VERTICES})"
         )));
     }
     if num_edges > MAX_EDGES {
