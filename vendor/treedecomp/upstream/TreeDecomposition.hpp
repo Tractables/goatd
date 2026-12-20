@@ -24,7 +24,6 @@ THE SOFTWARE.
 
 #include <vector>
 #include <algorithm>
-#include "bitset.hpp"
 using std::vector;
 
 namespace TWD {
@@ -41,9 +40,10 @@ public:
   int numEdges() const { return edges; }
 
   const vector<vector<int>>& get_adj_list() const;
+  // goatd: no duplicate test, so a caller adds each edge once. Upstream kept a
+  // V x V adjacency bit matrix (V^2/8 bytes) for that test and for `contract`
+  // and `hasEdge`, which goatd never calls; all three are removed.
   void addEdge(int v1, int v2);
-  void contract(int v, int max_edges);
-  bool hasEdge(int v1, int v2) { return adj_mat[v1].Get(v2); }
   const vector<int>& Neighbors(int v) const { return adj_list[v]; }
   bool isConnected() const {
     if (nodes == 0) return true;
@@ -64,7 +64,6 @@ protected:
   int nodes;
   int edges;
   vector<vector<int>> adj_list;
-  vector<sspp::Bitset> adj_mat;
 };
 
 class TreeDecomposition : public Graph {

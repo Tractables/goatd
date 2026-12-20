@@ -9,7 +9,7 @@ fn the_vendor_size_guard_accepts_both_exact_limits() {
 #[test]
 fn the_vendor_size_guard_names_an_excess_vertex_count() {
     let error = vendor_size_guard_counts(MAX_VERTICES + 1, 0)
-        .expect_err("the adjacency matrix would be too large");
+        .expect_err("the vertex count is over the limit");
 
     assert!(matches!(error, Error::TooLarge(_)));
     assert!(error.to_string().contains(&(MAX_VERTICES + 1).to_string()));

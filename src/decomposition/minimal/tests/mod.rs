@@ -195,8 +195,9 @@ fn a_budget_bounds_the_pass_and_still_returns_a_decomposition() {
     }
 }
 
-/// The shared completion keeps its bag mask from one call to the next, so a
-/// second decomposition has to complete to what a fresh holder would give it.
+/// The shared completion keeps its rows and bag index from one call to the
+/// next, so a second decomposition has to complete to what a fresh holder
+/// would give it.
 #[test]
 fn completing_a_second_decomposition_starts_from_an_empty_completion() {
     let graph = Graph::new(6, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]);
@@ -225,10 +226,7 @@ fn a_decomposition_of_another_graph_is_refused() {
 }
 
 #[test]
-fn a_completion_is_declined_above_a_gibibyte_of_matrix() {
-    // n * ceil(n / 64) * 8 bytes. The row width steps at every multiple of 64,
-    // so 92,672 is both a multiple of 64 and the last size that fits; one more
-    // vertex takes another word per row and puts the matrix over the cap.
+fn a_completion_is_declined_above_the_vertex_cap() {
     assert!(super::completion_fits(92_672));
     assert!(!super::completion_fits(92_673));
     assert!(super::completion_fits(0));

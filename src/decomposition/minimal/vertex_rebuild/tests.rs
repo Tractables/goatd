@@ -106,13 +106,13 @@ fn vertex_reconstruction_escapes_a_minimal_triangulation() {
     // Completing the three-vertex side is minimal: removing any of its
     // fill edges leaves a chordless cycle through vertices 0 and 1.
     let mut filled = super::super::completion(&tree, 5, None).unwrap();
-    let original = super::super::original_edges(&graph);
+    let original = super::super::Rows::of(&graph);
     assert_eq!(
         super::super::minimalize(
             &mut filled,
             5,
             graph.edges().len(),
-            |row, word| original.row(row)[word],
+            |row, other| original.contains(row, other),
             &mut super::super::NoWitnesses,
             &mut super::super::Scratch::default(),
             None
