@@ -6,6 +6,7 @@
 
 use std::io::{BufWriter, Read, Write};
 use std::process::exit;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goatd::decomposition::refine_with_flowcutter;
@@ -31,7 +32,8 @@ options:
                           minfill             greedy min-fill order
                           mindegree           greedy min-degree order
                           nested-dissection   multilevel nested dissection
-                          flowcutter          the FlowCutter solver
+                          flowcutter          the FlowCutter solver (default
+                                              budget 200 ms, 150 ms patience)
                           merge-loop          independent decompositions built,
                                               improved and merged into one
                                               list of bags, searched for the
@@ -46,10 +48,11 @@ options:
                         line; a smaller weight is eliminated earlier
                         (default: every vertex weighs the same)
   --budget <ms>         wall-clock budget: the elimination orders' soft
-                        deadline, flowcutter's run time, the portfolio's soft
-                        deadline and the length of its trailing FlowCutter
-                        slot, and the refinement's deadline. Each is its own
-                        deadline, so --refine can spend it twice
+                        deadline, flowcutter's run time, merge-loop's hard
+                        deadline, the portfolio's soft deadline and the length
+                        of its trailing FlowCutter slot, and the refinement's
+                        deadline. Each is its own deadline, so --refine can
+                        spend it twice
   --hard-budget <ms>    portfolio only: hard wall-clock cutoff; defaults to
                         twice --budget
   --hedge-dims <list>   portfolio only: run the hedge's weighted stage once per
@@ -179,17 +182,19 @@ options:
                         portfolio only: the largest residual, in vertices left
                         after preprocessing, that still runs min-fill (default
                         300000). At or below 10000 vertices the whole schedule
-                        runs. Above 10000 and at or below this, min-fill runs
-                        but stops at half the time --budget has left when it
-                        starts, so the restarts keep a share of it; nested
-                        dissection, the diverse pass and the hedge stay off;
-                        and the restarts follow min-fill if the initial
-                        min-fill finished and min-degree if it did not. Above
-                        this the same schedule runs where --budget pays for
-                        it: the portfolio times its first candidate, prices a
-                        min-fill pass over the residual from that, and keeps
-                        only its min-degree candidates unless the time left
-                        holds two such passes
+                        runs. Above 10000 and at or below this, the portfolio
+                        times its first candidate to estimate a min-fill pass:
+                        the whole schedule still runs while the time --budget
+                        has left holds 15 estimated passes; otherwise a paced
+                        schedule runs where min-fill stops at half the time
+                        the restart deadline has left when it starts, so the
+                        restarts keep a share of it; nested dissection, the
+                        diverse pass and the hedge stay off; and the restarts
+                        follow min-fill if the initial min-fill finished and
+                        min-degree if it did not. Above this the paced
+                        schedule runs where the time --budget has left holds
+                        two estimated passes, and otherwise only the
+                        min-degree candidates run
   --trace               portfolio only: write one line per candidate and one
                         for the winner to stderr as they complete
   --steps <n>           flowcutter only: a step budget in place of a clock,
@@ -943,15 +948,14 @@ fn read_weights(path: &str, num_vertices: u32) -> Vec<u32> {
     weights
 }
 
-fn construct(args: &Args, graph: &Graph) -> TreeDecomposition {
+fn construct(args: &Args, graph: &Graph, weights: Option<Vec<u32>>) -> TreeDecomposition {
     let seed = args.seed.unwrap_or(0);
     let budget = args.budget;
     let result = match args.order {
         Method::MinFill | Method::MinDegree => {
-            let weights = args.sample.then(|| match &args.weights {
-                Some(path) => read_weights(path, graph.num_vertices()),
-                None => vec![1; graph.num_vertices() as usize],
-            });
+            let weights = args
+                .sample
+                .then(|| weights.unwrap_or_else(|| vec![1; graph.num_vertices() as usize]));
             let config = match (args.order, weights.as_deref()) {
                 (Method::MinFill, None) => Order::MinFill,
                 (Method::MinFill, Some(weights)) => Order::MinFillSampled { weights },
@@ -1068,13 +1072,13 @@ fn print_candidate(candidate: &CandidateTrace) {
 /// so it is safe to run from a signal.
 #[cfg(unix)]
 extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
-    stop_flag().store(true, std::sync::atomic::Ordering::Relaxed);
+    stop_flag().store(true, Ordering::Relaxed);
 }
 
 /// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
 /// that runs the tool under a wall clock still gets the decomposition found so
-/// far. It is installed once the graph has been read, so a `SIGTERM` during
-/// argument parsing or the read keeps the default behaviour of ending the
+/// far. It is installed once the inputs have been read, so a `SIGTERM` during
+/// argument parsing or input reading keeps the default behaviour of ending the
 /// process.
 #[cfg(unix)]
 fn install_terminate_handler() {
@@ -1093,18 +1097,39 @@ fn install_terminate_handler() {
 #[cfg(not(unix))]
 fn install_terminate_handler() {}
 
+/// Restore the default `SIGTERM` action once the search has finished, so a
+/// blocked output write still ends the process on `SIGTERM`.
+#[cfg(unix)]
+fn restore_terminate_handler() {
+    // SAFETY: `action` is fully initialized below with `SIG_DFL`. `sigaction`
+    // is given a valid pointer and a null old-action pointer.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_terminate_handler() {}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv);
 
     let graph = Graph::from_gr(&read_input(&args.input))
         .unwrap_or_else(|e| fail(&format!("{}: {e}", args.input)));
+    let weights = args
+        .weights
+        .as_deref()
+        .map(|path| read_weights(path, graph.num_vertices()));
 
-    // Not before the read: a SIGTERM there must end the process, not leave it
-    // blocked on its input with the stop flag set.
+    // Not before the reads: a SIGTERM while reading the graph or weights must
+    // end the process, not leave it blocked on input with the stop flag set.
     install_terminate_handler();
-    let mut td = construct(&args, &graph);
-    if args.refine {
+    let mut td = construct(&args, &graph, weights);
+    if args.refine && !stop_flag().load(Ordering::Relaxed) {
         // The budget is a deadline per phase, as it is for every other phase
         // the usage text lists. Giving the pass what the construction left of
         // one shared budget made it a no-op on every graph the construction
@@ -1112,6 +1137,7 @@ fn main() {
         td = refine_with_flowcutter(td, &graph, args.budget)
             .unwrap_or_else(|error| fail(&error.to_string()));
     }
+    restore_terminate_handler();
 
     let written = match &args.out {
         Some(path) => std::fs::File::create(path)
