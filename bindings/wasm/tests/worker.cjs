@@ -62,3 +62,19 @@ test('a readback failure still frees input and output', async () => {
   assert.match(messages.at(-1).error, /readback failed/);
   assert.deepEqual(freed.sort((a,b) => a-b), [8,16]);
 });
+
+test('worker echoes request ids and rejects malformed settings', async () => {
+  const { context, messages } = worker({
+    HEAPU8: new Uint8Array(128),
+    _malloc: () => 16, _free: () => {},
+    _goatd_decompose: () => 8, _goatd_string_free: () => {},
+    UTF8ToString: () => 's td 1 0 0\nb 1\n',
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  context.onmessage({ data: { id: 7, graph: 'p tw 0 0', order: 0, seed: 0, budget: 0 } });
+  assert.equal(messages.at(-1).id, 7);
+  assert.equal(messages.at(-1).td, 's td 1 0 0\nb 1\n');
+  context.onmessage({ data: { id: 8, graph: 'p tw 0 0', order: 0, seed: 0, budget: '' } });
+  assert.equal(messages.at(-1).id, 8);
+  assert.match(messages.at(-1).error, /budget/);
+});

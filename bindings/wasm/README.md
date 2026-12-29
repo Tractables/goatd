@@ -63,7 +63,7 @@ so the files have to come from a server.
 
 `.github/workflows/wasm.yml` builds it, uploads the files as the `goatd-web`
 artifact and, on `main`, commits them at the root of the `gh-pages` branch,
-beside the solver comparison under `comparison/`. It stamps the two references
+beside the solver comparison under `comparison/`. It stamps the three references
 in `index.html` with the commit (`app.js?v=<sha>`), and the page passes the
 stamp on to the worker, the module and the graph file it fetches, so a new
 page never runs with an older file a browser still holds.

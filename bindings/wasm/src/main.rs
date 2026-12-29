@@ -2,8 +2,8 @@
 //! decomposition comes out.
 //!
 //! Emscripten links a program, so `main` has to exist. It does nothing and the
-//! page never runs it; `index.html` calls [`goatd_decompose`] through the
-//! module's `ccall`.
+//! page never runs it; `runtime.js` writes the graph into the module's heap
+//! memory and passes its pointer to [`goatd_decompose`].
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -55,8 +55,8 @@ pub unsafe extern "C" fn goatd_decompose(
     if gr.is_null() {
         return into_c_string(Err("no graph".to_owned()));
     }
-    // SAFETY: the caller guarantees a NUL-terminated string, and `ccall`'s
-    // "string" argument type produces one.
+    // SAFETY: the caller guarantees a NUL-terminated string; `runtime.js`
+    // encodes the input with a trailing NUL into module heap memory.
     let text = unsafe { CStr::from_ptr(gr) };
     let result = match text.to_str() {
         // A panic reaching Emscripten aborts the module, and every later call
