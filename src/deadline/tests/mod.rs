@@ -9,7 +9,8 @@ fn an_absent_deadline_never_expires() {
 
 #[test]
 fn a_past_deadline_is_expired_and_has_no_time_remaining() {
-    let past = Instant::now() - Duration::from_secs(1);
+    let now = Instant::now();
+    let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
 
     assert!(expired(Some(past)));
     assert_eq!(remaining(past), Duration::ZERO);
@@ -65,4 +66,18 @@ fn a_wall_cutoff_that_has_run_out_leaves_no_time_on_a_later_deadline() {
     let _guard = super::WallGuard::new(Some(epoch));
     assert!(expired(None));
     assert_eq!(remaining(deadline), Duration::ZERO);
+}
+
+#[test]
+fn an_unarmed_check_honors_both_wall_cutoff_and_deadline() {
+    let now = Instant::now();
+    let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+    let future = now + Duration::from_secs(60);
+
+    let _future_wall = super::WallGuard::new(Some(future));
+    assert!(!expired(Some(future)));
+    assert!(expired(Some(past)));
+
+    let _past_wall = super::WallGuard::new(Some(past));
+    assert!(expired(Some(future)));
 }

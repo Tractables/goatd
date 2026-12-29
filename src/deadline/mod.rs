@@ -3,7 +3,7 @@
 //! Inside the crate, this module also builds and reads the deadlines the
 //! searches pace themselves with. `None` is an unbounded run and never expires.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
@@ -59,13 +59,27 @@ pub(crate) fn staged(
 /// A set stop flag answers here exactly as an expired deadline does, including
 /// on a run that was given no deadline at all.
 pub(crate) fn expired(deadline: Option<Instant>) -> bool {
-    crate::stop::requested()
-        || wall_cutoff().is_some_and(|end| Instant::now() >= end)
-        || deadline.is_some_and(|deadline| crate::meter::now() >= deadline)
+    if crate::stop::requested() {
+        return true;
+    }
+    match (wall_cutoff(), deadline) {
+        (None, None) => false,
+        (Some(wall), None) => Instant::now() >= wall,
+        (None, Some(deadline)) => crate::meter::now() >= deadline,
+        (Some(wall), Some(deadline)) => {
+            if crate::meter::is_armed() {
+                Instant::now() >= wall || crate::meter::now() >= deadline
+            } else {
+                Instant::now() >= wall.min(deadline)
+            }
+        }
+    }
 }
 
 thread_local! {
     static WALL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static NEXT_WALL_ID: Cell<u64> = const { Cell::new(0) };
+    static WALL_GUARDS: RefCell<Vec<(u64, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A wall-clock cutoff for every search on this thread while the guard is held.
@@ -77,12 +91,13 @@ thread_local! {
 /// metered run is repeatable up to the cutoff and bounded in wall time after
 /// it.
 ///
-/// Guards nest: an inner guard cannot extend the cutoff of an enclosing one,
-/// and dropping a guard restores the cutoff in force before it. `None` adds no
-/// cutoff. The guard belongs to the thread that made it.
+/// Guards may nest and may be dropped in any order: the cutoff in force is the
+/// earliest deadline among the live guards, so an inner guard cannot extend an
+/// enclosing one, and dropping a guard removes only its own deadline. `None`
+/// adds no cutoff. The guard belongs to the thread that made it.
 #[must_use = "the cutoff lasts as long as the guard is held"]
 pub struct WallGuard {
-    previous: Option<Instant>,
+    id: Option<u64>,
     _thread: PhantomData<*const ()>,
 }
 
@@ -90,16 +105,23 @@ impl WallGuard {
     /// Stop searches on this thread at `deadline`, or at the cutoff already in
     /// force if that is earlier.
     pub fn new(deadline: Option<Instant>) -> Self {
-        let previous = WALL_DEADLINE.with(|limit| {
-            let previous = limit.get();
-            limit.set(match (previous, deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+        let id = deadline.map(|end| {
+            let id = NEXT_WALL_ID.with(|next| {
+                let id = next.get();
+                next.set(id.wrapping_add(1));
+                id
             });
-            previous
+            WALL_GUARDS.with(|guards| guards.borrow_mut().push((id, end)));
+            WALL_DEADLINE.with(|limit| {
+                limit.set(Some(match limit.get() {
+                    Some(current) => current.min(end),
+                    None => end,
+                }));
+            });
+            id
         });
         Self {
-            previous,
+            id,
             _thread: PhantomData,
         }
     }
@@ -107,7 +129,17 @@ impl WallGuard {
 
 impl Drop for WallGuard {
     fn drop(&mut self) {
-        WALL_DEADLINE.with(|limit| limit.set(self.previous));
+        let Some(id) = self.id else {
+            return;
+        };
+        let _ = WALL_GUARDS.try_with(|guards| {
+            let mut guards = guards.borrow_mut();
+            if let Some(pos) = guards.iter().rposition(|&(guard_id, _)| guard_id == id) {
+                guards.swap_remove(pos);
+            }
+            let earliest = guards.iter().map(|&(_, end)| end).min();
+            let _ = WALL_DEADLINE.try_with(|limit| limit.set(earliest));
+        });
     }
 }
 

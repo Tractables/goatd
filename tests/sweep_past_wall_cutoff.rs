@@ -8,9 +8,8 @@ mod common;
 
 #[test]
 fn every_public_construction_is_valid_past_the_wall_cutoff() {
-    let past = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .unwrap();
+    let now = Instant::now();
+    let past = now.checked_sub(Duration::from_millis(1)).unwrap_or(now);
     let _guard = goatd::deadline::WallGuard::new(Some(past));
     common::sweep(0x5eed_1212_000a, 200, 30);
 }
