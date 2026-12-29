@@ -1,6 +1,7 @@
 //! Ownership, metering, and validation at the vendored C++ boundary.
 
 use std::os::raw::c_int;
+use std::ptr::NonNull;
 
 use super::{Budget, BudgetKind, TimeoutBehavior, duration_ms};
 use crate::{Error, Graph, TdBag, TreeDecomposition};
@@ -62,13 +63,13 @@ mod ffi {
 }
 
 /// One owned result from the vendored backend.
-struct NativeDecomposition(*mut ffi::TdResult);
+struct NativeDecomposition(NonNull<ffi::TdResult>);
 
 impl Drop for NativeDecomposition {
     fn drop(&mut self) {
         // SAFETY: the constructor accepts only a live owned handle, and this is
         // its only release point.
-        unsafe { ffi::td_free(self.0) };
+        unsafe { ffi::td_free(self.0.as_ptr()) };
     }
 }
 
@@ -171,11 +172,11 @@ impl NativeDecomposition {
             }
         };
 
+        // Wrap a live handle before charging so a panic cannot leak `raw`;
+        // `NonNull::new` rejects null without constructing `Self`.
+        let handle = NonNull::new(raw).map(Self);
         charge_build(vertices, edges, iterations_done, greedy_touches);
-
-        // Only a live handle is wrapped: `then_some` takes its argument by
-        // value, so it built a null one and dropped it again.
-        (!raw.is_null()).then_some(Self(raw))
+        handle
     }
 }
 
@@ -223,7 +224,7 @@ fn extract(native: &NativeDecomposition, graph: &Graph) -> Result<TreeDecomposit
     // SAFETY: `native` owns a live handle. Each probe-then-fill pair uses that
     // same immutable handle and a buffer of the reported size.
     unsafe {
-        let num_bags = ffi::td_num_bags(native.0);
+        let num_bags = ffi::td_num_bags(native.0.as_ptr());
         if num_bags == 0 {
             return Err(Error::NoDecomposition);
         }
@@ -237,25 +238,25 @@ fn extract(native: &NativeDecomposition, graph: &Graph) -> Result<TreeDecomposit
         let mut adjacency = Vec::with_capacity(num_bags);
 
         for bag_index in 0..num_bags {
-            let bag_size = ffi::td_bag_size(native.0, bag_index as c_int);
+            let bag_size = ffi::td_bag_size(native.0.as_ptr(), bag_index as c_int);
             let vertices: Vec<u32> = read_bag_items(
                 bag_index,
                 bag_size,
                 graph.num_vertices as usize,
                 "size",
                 "vertex",
-                |out| ffi::td_bag_vertices(native.0, bag_index as c_int, out),
+                |out| ffi::td_bag_vertices(native.0.as_ptr(), bag_index as c_int, out),
             )?;
             bags.push(TdBag::from_algorithm_order(vertices));
 
-            let neighbor_count = ffi::td_bag_num_neighbors(native.0, bag_index as c_int);
+            let neighbor_count = ffi::td_bag_num_neighbors(native.0.as_ptr(), bag_index as c_int);
             let neighbors: Vec<usize> = read_bag_items(
                 bag_index,
                 neighbor_count,
                 num_bags,
                 "neighbor count",
                 "neighbor",
-                |out| ffi::td_bag_neighbors(native.0, bag_index as c_int, out),
+                |out| ffi::td_bag_neighbors(native.0.as_ptr(), bag_index as c_int, out),
             )?;
             adjacency.push(neighbors);
         }

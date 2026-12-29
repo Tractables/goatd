@@ -5,6 +5,7 @@
 #include <cstdint>  // goatd: int64_t
 #include <memory>
 #include <numeric>
+#include <ratio>
 #include <utility>
 #include <vector>
 #include "ffi.h"
@@ -85,15 +86,43 @@ static std::unique_ptr<TWD::IFlowCutter> import_graph(int num_nodes, int num_edg
     return fc;
 }
 
+// Clamp a positive millisecond offset so `start + milliseconds(ms)` in the
+// backend cannot overflow `steady_clock::duration` (signed 64-bit nanoseconds
+// on common standard libraries, ~292 years) or `steady_clock::time_point::max()`.
+// Halving the remaining headroom leaves over a century while absorbing any clock
+// advance between here and `start` inside `constructTD_timed_patience`.
+static int64_t clamp_deadline_ms(std::chrono::steady_clock::time_point now,
+                                 int64_t ms) {
+    if (ms <= 0) return 0;
+    using clock = std::chrono::steady_clock;
+    using ms_t = std::chrono::milliseconds;
+    const auto headroom =
+        clock::time_point::max() - std::max(now, clock::time_point{});
+    int64_t max_ms;
+    if constexpr (std::ratio_less_equal_v<clock::period, std::milli>) {
+        max_ms = std::chrono::duration_cast<ms_t>(headroom).count();
+    } else {
+        const auto max_in_clock =
+            std::chrono::duration_cast<clock::duration>(ms_t::max());
+        max_ms = headroom >= max_in_clock
+            ? ms_t::max().count()
+            : std::chrono::duration_cast<ms_t>(headroom).count();
+    }
+    const int64_t safe_ms = std::max<int64_t>(1, max_ms / 2);
+    return std::min(ms, safe_ms);
+}
+
 // The caller's wall cutoff counts from its call, and importing the graph has
 // already spent part of it; the search counts from its own start. A cutoff that
 // the import used up stays armed at one millisecond, since zero would mean none.
 static int64_t wall_stop_after_import(std::chrono::steady_clock::time_point called,
+                                      std::chrono::steady_clock::time_point now,
                                       int64_t wall_stop_ms) {
     if (wall_stop_ms <= 0) return 0;
-    const int64_t spent = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - called).count();
-    return std::max<int64_t>(1, wall_stop_ms - spent);
+    const int64_t spent = std::max<int64_t>(
+        0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - called).count());
+    return clamp_deadline_ms(now, std::max<int64_t>(1, wall_stop_ms - spent));
 }
 
 static TdResult* store_result(TWD::TreeDecomposition td) {
@@ -117,10 +146,11 @@ TdResult* td_compute(int num_nodes, int num_edges,
     const auto called = std::chrono::steady_clock::now();
     try {
         auto fc = import_graph(num_nodes, num_edges, edges);
+        const auto now = std::chrono::steady_clock::now();
         return store_result(fc->constructTD(steps, iters, iters_done,
                                             greedy_touches, unit_budget,
                                             units_per_iter,
-                                            wall_stop_after_import(called, wall_stop_ms)));
+                                            wall_stop_after_import(called, now, wall_stop_ms)));
     } catch (...) {
         return nullptr;
     }
@@ -137,11 +167,12 @@ TdResult* td_compute_timed_patience(int num_nodes, int num_edges,
     const auto called = std::chrono::steady_clock::now();
     try {
         auto fc = import_graph(num_nodes, num_edges, edges);
+        const auto now = std::chrono::steady_clock::now();
         return store_result(fc->constructTD_timed_patience(
-            steps, iters, timeout_ms, patience_ms, patience_unit_budget,
-            tight_gates != 0,
+            steps, iters, clamp_deadline_ms(now, timeout_ms), patience_ms,
+            patience_unit_budget, tight_gates != 0,
             iters_done, greedy_touches, unit_budget, units_per_iter,
-            wall_stop_after_import(called, wall_stop_ms)));
+            wall_stop_after_import(called, now, wall_stop_ms)));
     } catch (...) {
         return nullptr;
     }

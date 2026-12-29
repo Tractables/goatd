@@ -302,3 +302,50 @@ fn a_wall_cutoff_that_does_not_fire_leaves_a_metered_build_unchanged() {
 
     assert_eq!(bag_sets(&free), bag_sets(&bounded));
 }
+
+#[test]
+fn a_very_large_timeout_does_not_overflow_into_an_immediate_stop() {
+    let graph = circulant_incidence(700);
+    let normal = decompose(&graph, Budget::timed(Duration::from_secs(600), None, 20)).unwrap();
+    for timeout in [
+        Duration::from_secs(10_000_000_000),
+        Duration::from_millis(i64::MAX as u64),
+    ] {
+        let huge = decompose(&graph, Budget::timed(timeout, None, 20)).unwrap();
+
+        huge.validate(&graph).unwrap();
+        assert_eq!(normal.treewidth(), huge.treewidth(), "{timeout:?}");
+        assert_eq!(bag_sets(&normal), bag_sets(&huge), "{timeout:?}");
+    }
+}
+
+#[test]
+fn a_far_future_wall_cutoff_does_not_overflow_into_an_immediate_stop() {
+    let Some(far_future) = Instant::now().checked_add(Duration::from_secs(400 * 365 * 86_400))
+    else {
+        return;
+    };
+    let graph = circulant_incidence(700);
+    for budget in [
+        Budget::timed(Duration::from_millis(120), None, 1_000),
+        Budget::steps(20_000, 20),
+    ] {
+        let run = |cutoff: Option<Instant>| {
+            let before = units_spent();
+            let decomposition = {
+                let _meter = arm(Instant::now());
+                let _cutoff = WallGuard::new(cutoff);
+                decompose(&graph, budget).unwrap()
+            };
+            (decomposition, units_spent() - before)
+        };
+
+        let (free, free_units) = run(None);
+        let (bounded, bounded_units) = run(Some(far_future));
+
+        bounded.validate(&graph).unwrap();
+        assert_eq!(bounded_units, free_units, "{budget:?}");
+        assert_eq!(free.treewidth(), bounded.treewidth(), "{budget:?}");
+        assert_eq!(bag_sets(&free), bag_sets(&bounded), "{budget:?}");
+    }
+}
