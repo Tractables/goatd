@@ -95,11 +95,14 @@ cc -Ibindings/c/include prog.c bindings/c/target/release/libgoatd_c.a \
 On Windows, compile with `/MD`: Rust and the vendored C++ both use the dynamic
 CRT, and mixing it with the static one fails at link time.
 
-`goatd-c.pc.in` is a pkg-config template. Fill in the two placeholders when
-installing:
+`goatd-c.pc.in` is a pkg-config template. Fill in the three placeholders when
+installing, taking `@LIBS_PRIVATE@` from `NATIVE-STATIC-LIBS.txt` or the
+`native-static-libs` line above:
 
 ```sh
-sed -e 's|@PREFIX@|/usr/local|' -e 's|@VERSION@|0.3.1|' \
+sed -e 's|@PREFIX@|/usr/local|' \
+    -e 's|@VERSION@|<version>|' \
+    -e 's|@LIBS_PRIVATE@|<native-static-libs>|' \
     bindings/c/goatd-c.pc.in > /usr/local/lib/pkgconfig/goatd-c.pc
 ```
 
@@ -107,7 +110,7 @@ sed -e 's|@PREFIX@|/usr/local|' -e 's|@VERSION@|0.3.1|' \
 
 `example/example.c` builds a graph whose width is known, decomposes it three
 ways, checks the bags against the graph, and frees the result. CI compiles and
-runs it against both libraries on Linux and macOS and against the DLL on
+runs it against both the shared and static libraries on Linux, macOS and
 Windows.
 
 ```c

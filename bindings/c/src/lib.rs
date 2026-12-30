@@ -239,7 +239,7 @@ pub unsafe extern "C" fn goatd_decompose(
         let options = unsafe { &*options };
         let graph = unsafe { graph_from_edges(num_vertices, edges, num_edges) }?;
         check_options(options)?;
-        let weights = unsafe { tie_weights(options) };
+        let weights = unsafe { tie_weights(options) }?;
         let td = construct(&graph, options, weights)?;
         unsafe { out.write(flatten(&td)) };
         Ok(())
@@ -363,6 +363,23 @@ fn unknown_order(order: u32) -> Error {
     ))
 }
 
+/// Borrow `len` items from a non-null pointer after checking the byte length
+/// fits in Rust's slice limit (`isize::MAX`).
+///
+/// # Safety
+///
+/// `ptr` must be non-null and point to `len` initialized values when `len`
+/// fits within `isize::MAX` bytes.
+unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize, what: &str) -> Result<&'a [T], Error> {
+    let max_len = (isize::MAX as usize) / core::mem::size_of::<T>();
+    if len > max_len {
+        return Err(Error::InvalidInput(format!(
+            "{what} is too large to address"
+        )));
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
 /// # Safety
 ///
 /// As `goatd_decompose`, for `edges` and `num_edges`.
@@ -382,7 +399,7 @@ unsafe fn graph_from_edges(
             "num_edges is too large to address as endpoint pairs",
         ));
     };
-    let flat = unsafe { slice::from_raw_parts(edges, len) };
+    let flat = unsafe { raw_slice(edges, len, "num_edges") }?;
     let (pairs, _) = flat.as_chunks::<2>();
     Graph::try_new(num_vertices, pairs.iter().map(|pair| (pair[0], pair[1])))
 }
@@ -390,11 +407,18 @@ unsafe fn graph_from_edges(
 /// # Safety
 ///
 /// As `goatd_decompose`, for `options->tie_weights`.
-unsafe fn tie_weights(options: &GoatdOptions) -> Option<&[u32]> {
+unsafe fn tie_weights(options: &GoatdOptions) -> Result<Option<&[u32]>, Error> {
     if options.tie_weights.is_null() {
-        return None;
+        return Ok(None);
     }
-    Some(unsafe { slice::from_raw_parts(options.tie_weights, options.tie_weights_len) })
+    unsafe {
+        raw_slice(
+            options.tie_weights,
+            options.tie_weights_len,
+            "tie_weights_len",
+        )
+    }
+    .map(Some)
 }
 
 /// The construction's budget, which the struct leaves unset as 0.
@@ -549,12 +573,14 @@ fn flatten(td: &TreeDecomposition) -> GoatdDecomposition {
 ///
 /// # Safety
 ///
-/// `ptr` must be null or point to `len` initialized values.
+/// `ptr` must be null or point to `len` initialized values when `len` fits
+/// within `isize::MAX` bytes.
 unsafe fn slice_or_empty<'a, T>(
     ptr: *const T,
     len: usize,
     non_empty: bool,
     null_err: &str,
+    what: &str,
 ) -> Result<&'a [T], Error> {
     if non_empty && ptr.is_null() {
         return Err(invalid(null_err));
@@ -562,7 +588,7 @@ unsafe fn slice_or_empty<'a, T>(
     if ptr.is_null() {
         Ok(&[])
     } else {
-        Ok(unsafe { slice::from_raw_parts(ptr, len) })
+        unsafe { raw_slice(ptr, len, what) }
     }
 }
 
@@ -577,12 +603,17 @@ unsafe fn slice_or_empty<'a, T>(
 unsafe fn unflatten(
     td: &GoatdDecomposition,
 ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>), Error> {
+    let offsets_len = td
+        .num_bags
+        .checked_add(1)
+        .ok_or_else(|| invalid("num_bags is too large to address"))?;
     let offsets = unsafe {
         slice_or_empty(
             td.bag_offsets,
-            td.num_bags + 1,
+            offsets_len,
             td.num_bags != 0,
             "bag_offsets is null but num_bags is not zero",
+            "num_bags",
         )?
     };
     let total = match offsets.first().copied() {
@@ -599,6 +630,7 @@ unsafe fn unflatten(
             total,
             total != 0,
             "bag_vertices is null but the bags are not empty",
+            "bag_vertices length",
         )?
     };
     let bags = (0..td.num_bags)
@@ -611,7 +643,7 @@ unsafe fn unflatten(
     let Some(len) = td.num_tree_edges.checked_mul(2) else {
         return Err(invalid("num_tree_edges is too large to address as pairs"));
     };
-    let flat = unsafe { slice_or_empty(td.tree_edges, len, false, "")? };
+    let flat = unsafe { slice_or_empty(td.tree_edges, len, false, "", "num_tree_edges")? };
     let (pairs, _) = flat.as_chunks::<2>();
     let tree_edges = pairs.iter().map(|pair| (pair[0], pair[1])).collect();
     Ok((bags, tree_edges))
