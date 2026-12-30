@@ -6,7 +6,21 @@ name: Wheels
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+    # Path filters apply to branch pushes only; version tags always run.
+    paths:
+      - "bindings/python/**"
+      - "src/**"
+      - "vendor/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "LICENSE"
+      - "docs/THIRD-PARTY.md"
+      - ".github/scripts/**"
+      - ".github/workflows/wheels.yml"
   pull_request:
     # The bindings build the core from this checkout, so a change to the core
     # can break them and has to run these jobs.
@@ -17,6 +31,9 @@ on:
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "LICENSE"
+      - "docs/THIRD-PARTY.md"
       - ".github/scripts/**"
       - ".github/workflows/wheels.yml"
   workflow_dispatch:
@@ -67,12 +84,15 @@ jobs:
       - uses: actions/checkout@v5
 
       # The manylinux image carries the CPython builds and a C++20 gcc for the
-      # vendored FlowCutter, but no Rust and no maturin on PATH.
+      # vendored FlowCutter, but no Rust and no maturin on PATH. Installing with
+      # `--default-toolchain none` avoids pulling `stable` alongside the version
+      # `rust-toolchain.toml` pins.
       - name: Install Rust in the container
         if: matrix.container != ''
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable -c rustfmt -c clippy
+            | sh -s -- -y --profile minimal --default-toolchain none
+          "$HOME/.cargo/bin/rustc" --version
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "$(dirname "$PYTHON")" >> "$GITHUB_PATH"
 
@@ -134,6 +154,18 @@ jobs:
           $PYTHON -m pip install --disable-pip-version-check --force-reinstall \
             --no-index --find-links dist goatd
           $PYTHON -m pytest tests -q
+
+      # The extension targets `abi3-py310`, so install the same wheel on a
+      # newer CPython to verify the stable-ABI contract across minor versions.
+      - name: Test the wheel on CPython 3.13 (abi3)
+        if: matrix.container != ''
+        working-directory: bindings/python
+        run: |
+          py=/opt/python/cp313-cp313/bin/python
+          "$py" -m pip install --disable-pip-version-check pytest
+          "$py" -m pip install --disable-pip-version-check --force-reinstall \
+            --no-index --find-links dist goatd
+          "$py" -m pytest tests -q
 
       - uses: actions/upload-artifact@v4
         with:

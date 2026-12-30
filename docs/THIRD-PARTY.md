@@ -7,7 +7,9 @@ below.
 
 ## Rust dependencies
 
-`rustc-hash`, `libc` on Unix, and the build-dependency `cc`. Each is
+The core crate depends on `rustc-hash`, `libc` on Unix, and the
+build-dependency `cc`. The Python wheels additionally link `pyo3` and its
+runtime dependencies `pyo3-ffi`, `once_cell`, and `portable-atomic`. Each is
 dual-licensed `MIT OR Apache-2.0` and is used here under Apache-2.0.
 
 ## FlowCutter tree decomposition — vendored C++, statically linked
@@ -78,7 +80,12 @@ a `// goatd:` comment naming the reason:
   upstream code computed a preorder and then overwrote it with the identity;
 - the GCC `__builtin_ctzll`/`__builtin_popcountll` intrinsics in `bitset.hpp`
   replaced with their C++20 `<bit>` equivalents, and an unused `<sys/time.h>`
-  include dropped from `IFlowCutter.cpp`, so the sources compile under MSVC.
+  include dropped from `IFlowCutter.cpp`, so the sources compile under MSVC;
+- the `adj_mat` adjacency bit matrix, `contract`, `hasEdge`, and the
+  `#include "bitset.hpp"` directive removed from `TreeDecomposition.{cpp,hpp}`,
+  so `TWD::Graph::addEdge` appends unchecked without allocating `V^2/8` bytes
+  per graph and decomposition (the FFI shim deduplicates edges before calling
+  it).
 
 The goatd-owned C ABI shim catches C++ exceptions before they reach Rust and
 reports them as a missing backend result.

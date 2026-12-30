@@ -36,6 +36,10 @@ clique. Each order is a rule for which vertex goes next.
 - **Min-fill** takes the vertex whose elimination adds the fewest edges. Fill
   counts live in a heap; vertices affected by removed or added edges are
   rescored, including non-neighbours whose fill counts changed.
+- **Weighted min-fill** (`Order::MinFillWeighted`) scores each added fill edge
+  by the product of its endpoints' positive weights (summing to less than
+  `2^32`), breaking ties by degree and then by caller-supplied rank rather than
+  a seed. At weight one per vertex it matches ranked min-fill.
 - **Min-degree** takes the vertex of smallest degree, on the same machinery.
 - **Relative fill** takes the smallest fill per unit of degree, then the
   smallest degree.
@@ -58,6 +62,14 @@ min-degree bucket uses lazy updates and can omit other vertices of the same
 degree. The portfolio's restarts widen the tied set into a band of scores near the
 minimum, so that seeds still separate on a graph where one vertex holds the
 minimum at every step.
+
+`elimination::trace` runs one order over every vertex without preprocessing or
+splitting into connected components, returning a `Trace` holding the elimination
+order and each vertex's neighbours at the step it left (with any vertices left
+by a cutoff following at the end). `Trace::decomposition` builds a
+`TreeDecomposition` from that trace with bags numbered from the last vertex
+eliminated to the first and bag `0` as a root, reversing the numbering
+`elimination::decompose` produces.
 
 
 ## Vertex coordinates
@@ -194,7 +206,7 @@ the answer's triangulation does not need until none can be removed, which is
 Rose, Tarjan and Lueker's characterisation of a minimal triangulation, and
 rebuilds the bags; it never widens. A closing **relative-fill** draw runs
 when a fill pass is cheap enough for the time left. **Vertex reinsertion**
-reserves 1/16 off the end of a budgeted window, takes a vertex out of the
+reserves 1/8 off the end of a budgeted window, takes a vertex out of the
 widest bags, and rebuilds its attachment through neighbour and separator
 bags, keeping a strict improvement in width and then total bag size.
 
