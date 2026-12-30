@@ -110,9 +110,9 @@ fn vertex_reconstruction_escapes_a_minimal_triangulation() {
     assert_eq!(
         super::super::minimalize(
             &mut filled,
-            5,
             graph.edges().len(),
-            |row, other| original.contains(row, other),
+            &original,
+            |vertex| vertex,
             &mut super::super::NoWitnesses,
             &mut super::super::Scratch::default(),
             None
@@ -243,4 +243,155 @@ fn mass_uses_one_bag_for_a_chain_of_equal_bags() {
     next.validate(&graph).unwrap();
     assert_eq!(next.bags().len(), 1);
     assert_eq!(quality(&next), (1, 1, vec![4]));
+}
+
+fn random_graph(vertices: u32, numerator: u32, seed: u64) -> Graph {
+    let mut rng = crate::rng::search_stream(seed);
+    let mut edges = Vec::new();
+    for left in 0..vertices {
+        for right in left + 1..vertices {
+            if rng.next_u32() % 16 < numerator {
+                edges.push((left, right));
+            }
+        }
+    }
+    Graph::new(vertices, edges)
+}
+
+fn rect_grid(rows: u32, cols: u32) -> Graph {
+    Graph::new(
+        rows * cols,
+        (0..rows * cols).flat_map(|v| {
+            [
+                (v % cols + 1 < cols).then_some((v, v + 1)),
+                (v / cols + 1 < rows).then_some((v, v + cols)),
+            ]
+            .into_iter()
+            .flatten()
+        }),
+    )
+}
+
+/// Reusing one [`SharedCompletion`] across every vertex rebuild (and across
+/// successive rounds) must produce the exact same rebuilt decompositions,
+/// witness pairs, and meter charges as rebuilding without witnesses.
+#[test]
+fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
+    let cases = [
+        (random_graph(10, 6, 1), true),
+        (random_graph(12, 4, 2), true),
+        (random_graph(20, 3, 3), false),
+        (rect_grid(8, 9), false),
+    ];
+    let mut total_recorded_witnesses = 0usize;
+
+    for (graph, include_clique_seed) in cases {
+        let adjacency = crate::adjacency::lists(&graph);
+        let original = super::super::Rows::of(&graph);
+        let mut shared = SharedCompletion::new(&graph);
+
+        let mut seeds = vec![
+            compact(decompose(&graph, Order::MinDegree, 0, None).unwrap()),
+            compact(decompose(&graph, Order::MinFill, 0, None).unwrap()),
+        ];
+        if include_clique_seed {
+            seeds.push(
+                TreeDecomposition::new(&graph, [(0..graph.num_vertices()).collect::<Vec<_>>()], [])
+                    .unwrap(),
+            );
+        }
+
+        for seed in seeds {
+            shared.complete(&seed);
+
+            for vertex in 0..graph.num_vertices() {
+                if adjacency[vertex as usize].is_empty() {
+                    continue;
+                }
+                let small = compact(
+                    crate::decomposition::ops::project_dropping_vertex(&seed, vertex).unwrap(),
+                );
+                let remaining_edges = graph.edges().len() - adjacency[vertex as usize].len();
+
+                let guard = crate::meter::arm(Instant::now());
+                let start_with = crate::meter::units_spent();
+                let with_witnesses =
+                    rebuild_candidate(&small, &mut shared, vertex, remaining_edges, None);
+                let spent_with = crate::meter::units_spent() - start_with;
+                drop(guard);
+
+                let guard = crate::meter::arm(Instant::now());
+                let start_without = crate::meter::units_spent();
+                let vertices = small.num_vertices() as usize;
+                let without_witnesses =
+                    super::super::completion(&small, vertices, None).and_then(|filled| {
+                        let mut work = super::super::Workspace {
+                            completion: filled,
+                            scratch: super::super::Scratch::default(),
+                        };
+                        let raise = |v: usize| v + usize::from(v >= vertex as usize);
+                        super::super::refine_completion(
+                            &mut work,
+                            vertices,
+                            remaining_edges,
+                            &original,
+                            raise,
+                            &mut super::super::NoWitnesses,
+                            None,
+                        )
+                    });
+                let spent_without = crate::meter::units_spent() - start_without;
+                drop(guard);
+
+                assert_eq!(
+                    with_witnesses,
+                    without_witnesses,
+                    "rebuilt candidate diverged at n={} vertex={vertex}",
+                    graph.num_vertices()
+                );
+                assert_eq!(
+                    spent_with,
+                    spent_without,
+                    "meter units diverged at n={} vertex={vertex}",
+                    graph.num_vertices()
+                );
+            }
+
+            // Every cached witness in FillWitnesses must describe a genuine
+            // non-adjacent pair in the common neighbourhood of its fill edge
+            // and agree with a direct clique check on the round's completion.
+            let mut common = Vec::new();
+            for left in 0..graph.num_vertices() as usize {
+                let start = shared.witnesses.starts[left];
+                let end = shared.witnesses.starts[left + 1];
+                for slot in start..end {
+                    let pair = shared.witnesses.pairs[slot];
+                    let recorded_size = shared.witnesses.sizes[slot];
+                    if pair == super::super::NO_PAIR {
+                        continue;
+                    }
+                    total_recorded_witnesses += 1;
+                    let right = shared.witnesses.others[slot] as usize;
+                    let (a, b) = (pair.0 as usize, pair.1 as usize);
+                    let (expected_size, witness) = super::super::common_neighbourhood_is_clique(
+                        &shared.completion,
+                        left,
+                        right,
+                        &mut common,
+                        None,
+                    );
+                    assert_eq!(u64::from(recorded_size), expected_size);
+                    assert!(witness.is_some());
+                    assert!(common.binary_search(&pair.0).is_ok());
+                    assert!(common.binary_search(&pair.1).is_ok());
+                    assert!(!shared.completion.contains(a, b));
+                }
+            }
+        }
+    }
+
+    assert!(
+        total_recorded_witnesses > 0,
+        "fixture must populate and reuse fill witnesses"
+    );
 }

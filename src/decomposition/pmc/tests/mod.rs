@@ -531,3 +531,35 @@ fn merge_fallback_uses_only_the_remaining_budget() {
     }
     assert!(exercised, "fixture must reach the fallback");
 }
+
+#[test]
+fn local_merge_exits_early_when_bag_list_is_already_full() {
+    let graph = scattered(30);
+    let min_fill =
+        crate::elimination::decompose(&graph, crate::elimination::Order::MinFill, 0, None)
+            .expect("an order");
+    let min_deg =
+        crate::elimination::decompose(&graph, crate::elimination::Order::MinDegree, 0, None)
+            .expect("an order");
+
+    // Cap the list at the starting decomposition's bag count so `list.full()`
+    // holds immediately upon setup.
+    let tight = Limits {
+        bags: min_fill.bags().len(),
+        ..Limits::standard()
+    };
+    let mut pool = BagPool::new(tight);
+    pool.absorb(&min_fill, 0);
+    pool.absorb(&min_deg, 1);
+    assert!(super::local_merge(&pool, &graph, &min_fill, 0, None).is_none());
+
+    // Cap by stored vertex count as well.
+    let tight_vertices = Limits {
+        pool_vertices: min_fill.total_bag_size(),
+        ..Limits::standard()
+    };
+    let mut pool_v = BagPool::new(tight_vertices);
+    pool_v.absorb(&min_fill, 0);
+    pool_v.absorb(&min_deg, 1);
+    assert!(super::local_merge(&pool_v, &graph, &min_fill, 0, None).is_none());
+}

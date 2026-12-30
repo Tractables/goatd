@@ -16,7 +16,6 @@
 
 pub mod vertex_rebuild;
 
-use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 use super::TreeDecomposition;
@@ -99,7 +98,7 @@ impl Rows {
     /// after another hands the same rows back each time and their allocations
     /// are reused.
     fn write_without_vertex(&self, vertex: usize, into: &mut Rows) {
-        let lower = |other: u32| other - u32::from(other as usize > vertex);
+        let dropped = vertex as u32;
         into.rows
             .resize_with(self.rows.len().saturating_sub(1), Vec::new);
         let kept = self
@@ -109,12 +108,16 @@ impl Rows {
             .filter(|&(row, _)| row != vertex)
             .map(|(_, row)| row);
         for (row, target) in kept.zip(&mut into.rows) {
+            let split = row.partition_point(|&other| other < dropped);
+            let after = if row.get(split) == Some(&dropped) {
+                &row[split + 1..]
+            } else {
+                &row[split..]
+            };
             target.clear();
-            target.extend(
-                row.iter()
-                    .filter(|&&other| other as usize != vertex)
-                    .map(|&other| lower(other)),
-            );
+            target.reserve(split + after.len());
+            target.extend_from_slice(&row[..split]);
+            target.extend(after.iter().map(|&other| other - 1));
         }
     }
 }
@@ -179,41 +182,34 @@ fn common_neighbourhood_is_clique(
     {
         return (size, Some((a, b)));
     }
-    for &member in common {
+    for (position, &member) in common.iter().enumerate() {
         let index = member as usize;
-        if let Some(other) = first_missing_common_neighbour(common, graph.row(index), index) {
+        if let Some(other) =
+            first_missing_common_neighbour(&common[position + 1..], graph.row(index))
+        {
             return (size, Some((index, other)));
         }
     }
     (size, None)
 }
 
-/// A member of `common` other than `index` that `row`, the row of `index`,
-/// lacks. Which one comes back does not change the answer, only the pair the
-/// witnesses keep; it is the lowest in the block of 64 ids `index` is in, else
-/// the lowest below that block, else the lowest above it.
-fn first_missing_common_neighbour(common: &[u32], row: &[u32], index: usize) -> Option<usize> {
-    let block = index / 64;
-    let mut below = None;
+/// The first member of ascending `later` that ascending `row` lacks.
+///
+/// Because `common` is ascending and [`Rows`] is symmetric, by the time
+/// [`common_neighbourhood_is_clique`] reaches `common[position]`, every
+/// earlier member of `common` is already known to be adjacent to it; only
+/// `common[position + 1..]` can hold a missing neighbour.
+fn first_missing_common_neighbour(later: &[u32], row: &[u32]) -> Option<usize> {
     let mut cursor = 0;
-    for &member in common {
-        let other = member as usize;
-        if other == index {
-            continue;
-        }
+    for &member in later {
         cursor = seek(row, cursor, member);
         if row.get(cursor) == Some(&member) {
-            continue;
-        }
-        match (other / 64).cmp(&block) {
-            Ordering::Less => {
-                below.get_or_insert(other);
-            }
-            Ordering::Equal => return Some(other),
-            Ordering::Greater => return below.or(Some(other)),
+            cursor += 1;
+        } else {
+            return Some(member as usize);
         }
     }
-    below
+    None
 }
 
 /// What a sweep knows about an edge before testing it.
@@ -492,18 +488,20 @@ fn insert_bags(completion: &mut Rows, decomposition: &TreeDecomposition, index: 
 /// it. The last sweep, which by construction removes nothing, is the one that
 /// gains most from this.
 ///
-/// `is_original` says whether an edge is one of the graph's own, which the
-/// sweep never drops; `edge_count` is how many such edges there are, the
-/// work reading them is charged as.
+/// `original` holds the graph's own edges, which the sweep never drops;
+/// `raise` maps a vertex of `completion` to its id in `original`.
+/// `edge_count` is how many such edges there are, the work reading them is
+/// charged as.
 fn minimalize(
     completion: &mut Rows,
-    vertices: usize,
     edge_count: usize,
-    is_original: impl Fn(usize, usize) -> bool,
+    original: &Rows,
+    raise: impl Fn(usize) -> usize,
     witnesses: &mut impl Witnesses,
     scratch: &mut Scratch,
     deadline: Option<Instant>,
 ) -> usize {
+    let vertices = completion.rows.len();
     let words = completion.words();
     crate::meter::charge(edge_count as u64);
     let common = &mut scratch.common;
@@ -522,6 +520,8 @@ fn minimalize(
                 return removed + removed_this_pass;
             }
             witnesses.start_row(vertex);
+            let original_row = original.row(raise(vertex));
+            let mut original_cursor = 0;
             // `vertex` itself and everything below it: those pairs are tested
             // from their smaller endpoint instead.
             let mut position =
@@ -534,9 +534,13 @@ fn minimalize(
                 // An endpoint touched in pass p is retested in pass p and in
                 // pass p + 1: an edge tested earlier in pass p saw the
                 // neighbourhood as it was before that removal.
-                if (touched[vertex] + 2 <= pass && touched[other] + 2 <= pass)
-                    || is_original(vertex, other)
-                {
+                if touched[vertex] + 2 <= pass && touched[other] + 2 <= pass {
+                    continue;
+                }
+                let raised_other = raise(other) as u32;
+                original_cursor = seek(original_row, original_cursor, raised_other);
+                if original_row.get(original_cursor) == Some(&raised_other) {
+                    original_cursor += 1;
                     continue;
                 }
                 if pacer.due() && expired(deadline) {
@@ -744,7 +748,8 @@ fn minimalization_candidate(
         &mut work,
         vertices,
         graph.edges().len(),
-        |row, other| original.contains(row, other),
+        &original,
+        |vertex| vertex,
         &mut NoWitnesses,
         deadline,
     )
@@ -847,7 +852,8 @@ pub(super) fn rebuild_candidate(
         work,
         vertices,
         edge_count,
-        |row, other| original.contains(raise(row), raise(other)),
+        original,
+        raise,
         &mut witnesses,
         deadline,
     )
@@ -878,7 +884,8 @@ fn refine_completion(
     work: &mut Workspace,
     vertices: usize,
     edge_count: usize,
-    is_original: impl Fn(usize, usize) -> bool,
+    original: &Rows,
+    raise: impl Fn(usize) -> usize,
     witnesses: &mut impl Witnesses,
     deadline: Option<Instant>,
 ) -> Option<TreeDecomposition> {
@@ -900,9 +907,9 @@ fn refine_completion(
     let sweep_deadline = deadline.map(|deadline| deadline.checked_sub(rebuild).unwrap_or(deadline));
     if minimalize(
         completion,
-        vertices,
         edge_count,
-        is_original,
+        original,
+        raise,
         witnesses,
         scratch,
         sweep_deadline,
