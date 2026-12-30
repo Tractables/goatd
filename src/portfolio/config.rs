@@ -350,7 +350,7 @@ pub enum HedgeWeights {
         /// [`MAX_DIM`](crate::embedding::MAX_DIM).
         dim: usize,
         /// Round cap on the placement. The rounds also stop at the portfolio's
-        /// soft deadline.
+        /// restart deadline.
         rounds: usize,
     },
     /// Uniform weights drawn from a stream of the run's seed, carrying nothing
@@ -529,8 +529,30 @@ impl Hedge {
     }
 }
 
+/// Floating-point configuration value compared by its bit pattern so
+/// [`PortfolioConfig`] can derive `PartialEq` and `Eq` across all fields.
+#[derive(Clone, Copy)]
+pub(super) struct FloatBits(pub(super) f64);
+
+impl PartialEq for FloatBits {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FloatBits {}
+
+impl std::fmt::Debug for FloatBits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 /// What a portfolio runs under, beyond the candidate list.
-#[derive(Clone, Copy, Debug)]
+///
+/// Two configurations are equal when they ask for the same run, with
+/// floating-point knobs compared by their bit patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct PortfolioConfig {
     pub(super) soft_budget: Option<Duration>,
@@ -539,7 +561,7 @@ pub struct PortfolioConfig {
     pub(super) diverse_sampling_runs: u64,
     pub(super) flowcutter_budget: Option<Duration>,
     pub(super) hedge: Hedge,
-    pub(super) hedge_reserve: f64,
+    pub(super) hedge_reserve: FloatBits,
     pub(super) restarts_to_deadline: bool,
     pub(super) sample_band: u64,
     pub(super) sample_band_alternate: bool,
@@ -552,40 +574,9 @@ pub struct PortfolioConfig {
     pub(super) recombination: Option<u32>,
     pub(super) merge_loop: Option<u32>,
     pub(super) local_merge: Option<u32>,
-    pub(super) bipartite_lift: Option<f64>,
-    pub(super) bipartite_lift_rate: f64,
+    pub(super) bipartite_lift: Option<FloatBits>,
+    pub(super) bipartite_lift_rate: FloatBits,
 }
-
-/// Two configurations are equal when they ask for the same run, the reserve
-/// fraction compared by its bits so that a configuration can sit anywhere a
-/// value compared by equality does.
-impl PartialEq for PortfolioConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.soft_budget == other.soft_budget
-            && self.hard_budget == other.hard_budget
-            && self.sampling_runs == other.sampling_runs
-            && self.diverse_sampling_runs == other.diverse_sampling_runs
-            && self.flowcutter_budget == other.flowcutter_budget
-            && self.hedge == other.hedge
-            && self.hedge_reserve.to_bits() == other.hedge_reserve.to_bits()
-            && self.restarts_to_deadline == other.restarts_to_deadline
-            && self.sample_band == other.sample_band
-            && self.sample_band_alternate == other.sample_band_alternate
-            && self.sampling_patience == other.sampling_patience
-            && self.expensive_orders_up_to == other.expensive_orders_up_to
-            && self.maximum_cardinality == other.maximum_cardinality
-            && self.minimal_triangulation == other.minimal_triangulation
-            && self.triangulation_refinement == other.triangulation_refinement
-            && self.vertex_reinsertion == other.vertex_reinsertion
-            && self.recombination == other.recombination
-            && self.merge_loop == other.merge_loop
-            && self.local_merge == other.local_merge
-            && self.bipartite_lift.map(f64::to_bits) == other.bipartite_lift.map(f64::to_bits)
-            && self.bipartite_lift_rate.to_bits() == other.bipartite_lift_rate.to_bits()
-    }
-}
-
-impl Eq for PortfolioConfig {}
 
 impl PortfolioConfig {
     /// Defaults for the sampled-min-fill candidate set: a 1 s soft deadline
@@ -685,7 +676,9 @@ impl PortfolioConfig {
     /// The bipartite lift, the recombination stage, the merge loop and the
     /// local re-triangulation are all off here. Each takes a share of a window
     /// this set does not have, so turning one on without also setting a soft
-    /// budget is refused rather than ignored.
+    /// budget is refused rather than ignored. Final vertex reinsertion is
+    /// enabled on the configuration so it runs once a budget is attached, and
+    /// is skipped when no budget is set.
     pub fn standard() -> Self {
         Self {
             soft_budget: None,
@@ -694,7 +687,7 @@ impl PortfolioConfig {
             diverse_sampling_runs: 0,
             flowcutter_budget: None,
             hedge: DEFAULT_HEDGE,
-            hedge_reserve: DEFAULT_HEDGE_RESERVE,
+            hedge_reserve: FloatBits(DEFAULT_HEDGE_RESERVE),
             restarts_to_deadline: false,
             sample_band: DEFAULT_SAMPLE_BAND,
             sample_band_alternate: false,
@@ -710,7 +703,7 @@ impl PortfolioConfig {
             merge_loop: None,
             local_merge: None,
             bipartite_lift: None,
-            bipartite_lift_rate: DEFAULT_BIPARTITE_LIFT_RATE,
+            bipartite_lift_rate: FloatBits(DEFAULT_BIPARTITE_LIFT_RATE),
         }
     }
 
@@ -781,7 +774,7 @@ impl PortfolioConfig {
             recombination: Some(DEFAULT_RECOMBINATION_VERTICES),
             merge_loop: Some(DEFAULT_MERGE_LOOP_VERTICES),
             local_merge: Some(DEFAULT_LOCAL_MERGE_VERTICES),
-            bipartite_lift: Some(DEFAULT_BIPARTITE_LIFT_EDGE_FACTOR),
+            bipartite_lift: Some(FloatBits(DEFAULT_BIPARTITE_LIFT_EDGE_FACTOR)),
             ..Self::standard()
         }
     }
@@ -822,7 +815,7 @@ impl PortfolioConfig {
     /// fraction is, so this says nothing about a hedge of one weighting.
     /// Without a soft budget nothing binds and every stage runs.
     pub fn with_hedge_reserve(mut self, fraction: f64) -> Self {
-        self.hedge_reserve = fraction;
+        self.hedge_reserve = FloatBits(fraction);
         self
     }
 
@@ -1014,7 +1007,9 @@ impl PortfolioConfig {
     }
 
     /// Omit final vertex reinsertion and give its reserved time to candidate search.
-    /// The standard portfolio enables reinsertion by default.
+    /// The standard portfolio enables reinsertion by default, and it runs only
+    /// when a budget is configured (otherwise there is no deadline for it and
+    /// it is skipped).
     ///
     /// To schedule polishing separately, pass any returned decomposition to
     /// [`vertex_rebuild::improve`](crate::decomposition::vertex_rebuild::improve)
@@ -1165,7 +1160,7 @@ impl PortfolioConfig {
     /// The share comes out of the soft budget, so setting this on a run with
     /// no soft budget is an error.
     pub fn with_bipartite_lift(mut self, edge_factor: f64) -> Self {
-        self.bipartite_lift = Some(edge_factor);
+        self.bipartite_lift = Some(FloatBits(edge_factor));
         self
     }
 
@@ -1183,7 +1178,7 @@ impl PortfolioConfig {
     /// at least a factor of two, and every view it narrowed at either budget is
     /// under it.
     pub fn with_bipartite_lift_rate(mut self, edges_per_millisecond: f64) -> Self {
-        self.bipartite_lift_rate = edges_per_millisecond;
+        self.bipartite_lift_rate = FloatBits(edges_per_millisecond);
         self
     }
 
@@ -1257,13 +1252,13 @@ pub(super) fn validate(config: PortfolioConfig) -> Result<(), Error> {
     }
     if config
         .bipartite_lift
-        .is_some_and(|factor| !(factor.is_finite() && factor > 0.0))
+        .is_some_and(|factor| !(factor.0.is_finite() && factor.0 > 0.0))
     {
         return Err(Error::InvalidInput(
             "portfolio bipartite-lift edge factor must be finite and above zero".into(),
         ));
     }
-    if !(config.bipartite_lift_rate.is_finite() && config.bipartite_lift_rate > 0.0) {
+    if !(config.bipartite_lift_rate.0.is_finite() && config.bipartite_lift_rate.0 > 0.0) {
         return Err(Error::InvalidInput(
             "portfolio bipartite-lift rate must be finite and above zero".into(),
         ));
@@ -1276,13 +1271,13 @@ pub(super) fn validate(config: PortfolioConfig) -> Result<(), Error> {
     if let Some(series) = config.hedge.series() {
         validate_hedge_series(series)?;
     }
-    if !(config.hedge_reserve.is_finite()
-        && config.hedge_reserve > 0.0
-        && config.hedge_reserve <= 1.0)
+    if !(config.hedge_reserve.0.is_finite()
+        && config.hedge_reserve.0 > 0.0
+        && config.hedge_reserve.0 <= 1.0)
     {
         return Err(Error::InvalidInput(format!(
             "portfolio hedge reserve {} is not a fraction in 0 < f <= 1",
-            config.hedge_reserve
+            config.hedge_reserve.0
         )));
     }
     // Four stages take their time off a window a run with no soft budget does

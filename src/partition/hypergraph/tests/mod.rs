@@ -24,6 +24,10 @@ fn hypergraph_storage_indexes_pins_in_both_directions() {
     let mut counts = Vec::new();
     hg.fill_pin_counts(&[0, 1, 0, 1, 0], &mut counts);
     assert_eq!(counts, vec![[2, 0], [1, 2], [1, 1]]);
+
+    let empty = Hypergraph::from_hyperedges(0, &[], None);
+    assert_eq!(empty.vertex_count, 0);
+    assert_eq!(empty.num_hyperedges(), 0);
 }
 
 #[test]

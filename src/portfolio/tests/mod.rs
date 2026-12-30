@@ -2084,3 +2084,115 @@ fn a_refused_reserve_does_not_arm_its_stage() {
         (None, false)
     );
 }
+
+#[test]
+fn into_candidates_groups_equal_quality_keys_and_preserves_order_and_origins() {
+    let graph = Graph::new(4, [(0, 1), (1, 2), (2, 3)]);
+    let td_a1 = TreeDecomposition::new(
+        &graph,
+        [vec![0, 1], vec![1, 2], vec![2, 3]],
+        [(0, 1), (1, 2)],
+    )
+    .unwrap();
+    // Same bags and tree as td_a1, listed in reverse order -> identical bag_tree.
+    let td_a1_dup = TreeDecomposition::new(
+        &graph,
+        [vec![3, 2], vec![2, 1], vec![1, 0]],
+        [(0, 1), (1, 2)],
+    )
+    .unwrap();
+    // Two distinct trees sharing quality_key (1, 6), one duplicate of the first
+    // with reversed bag order, plus unique keys (0, 4) and (3, 4).
+    let empty_graph = Graph::new(4, []);
+    let td_t1 = TreeDecomposition::new(
+        &empty_graph,
+        [vec![0, 1], vec![1, 2], vec![2, 3]],
+        [(0, 1), (1, 2)],
+    )
+    .unwrap();
+    let td_t1_dup = TreeDecomposition::new(
+        &empty_graph,
+        [vec![3, 2], vec![2, 1], vec![1, 0]],
+        [(0, 1), (1, 2)],
+    )
+    .unwrap();
+    let td_t2 = TreeDecomposition::new(
+        &empty_graph,
+        [vec![0, 2], vec![1, 2], vec![1, 3]],
+        [(0, 1), (1, 2)],
+    )
+    .unwrap();
+    let td_narrow_unique = TreeDecomposition::new(
+        &empty_graph,
+        [vec![0], vec![1], vec![2], vec![3]],
+        [(0, 1), (1, 2), (2, 3)],
+    )
+    .unwrap();
+    let td_wide_unique = TreeDecomposition::new(&empty_graph, [vec![0, 1, 2, 3]], []).unwrap();
+
+    let origin = |seed: u64| CandidateOrigin {
+        stage: Stage::Sample,
+        seed,
+        pass: Pass::Only,
+    };
+
+    let mut set = CandidateSet::all(6);
+    set.push(td_wide_unique.clone(), origin(1));
+    set.push(td_t1.clone(), origin(2));
+    set.push(td_t2.clone(), origin(3));
+    set.push(td_t1_dup, origin(4));
+    set.push(td_narrow_unique.clone(), origin(5));
+
+    let out = set.into_candidates();
+    let seeds: Vec<u64> = out.iter().map(|c| c.origin.seed).collect();
+    assert_eq!(seeds, vec![5, 2, 3, 1]);
+    assert_eq!(out[0].decomposition.quality_key(), (0, 4));
+    assert_eq!(out[1].decomposition.quality_key(), (1, 6));
+    assert_eq!(out[2].decomposition.quality_key(), (1, 6));
+    assert_eq!(out[3].decomposition.quality_key(), (3, 4));
+
+    // Also verify dedup on the connected path graph.
+    let mut path_set = CandidateSet::all(2);
+    path_set.push(td_a1, origin(10));
+    path_set.push(td_a1_dup, origin(20));
+    let path_out = path_set.into_candidates();
+    assert_eq!(path_out.len(), 1);
+    assert_eq!(path_out[0].origin.seed, 10);
+}
+
+#[test]
+fn drop_bag_pool_releases_the_pool() {
+    let mut set =
+        CandidateSet::best_only().collecting_bags(crate::decomposition::BagPoolLimits::standard());
+    assert!(set.bag_pool().is_some());
+    set.drop_bag_pool();
+    assert!(set.bag_pool().is_none());
+}
+
+#[test]
+fn portfolio_config_equality_and_debug_cover_float_fields() {
+    let base = PortfolioConfig::standard_with_budget(Duration::from_secs(1));
+    assert_eq!(base, base);
+    assert_ne!(base, base.with_hedge_reserve(0.25));
+    assert_ne!(base, base.with_bipartite_lift(4.0));
+    assert_ne!(base, base.without_bipartite_lift());
+    assert_ne!(base, base.with_bipartite_lift_rate(200.0));
+
+    // Bit-pattern equality makes Eq reflexive even on NaN and distinguishes -0.0 from 0.0.
+    assert_eq!(
+        base.with_hedge_reserve(f64::NAN),
+        base.with_hedge_reserve(f64::NAN)
+    );
+    assert_ne!(base.with_hedge_reserve(0.0), base.with_hedge_reserve(-0.0));
+
+    // Debug delegates through the internal float wrapper so formatting stays unchanged.
+    let debug = format!("{base:?}");
+    assert!(
+        !debug.contains("FloatBits"),
+        "unexpected wrapper in {debug}"
+    );
+    assert!(
+        debug.contains("hedge_reserve: 0.5"),
+        "missing field in {debug}"
+    );
+}

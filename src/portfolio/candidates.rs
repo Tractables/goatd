@@ -121,6 +121,12 @@ impl CandidateSet {
         self.pool.as_mut()
     }
 
+    /// Drop the bag pool once no remaining stage will read it, avoiding
+    /// wasted `absorb` and `clone` work on later candidates.
+    pub(super) fn drop_bag_pool(&mut self) {
+        self.pool = None;
+    }
+
     /// The incumbent width later elimination candidates are given as a bound.
     ///
     /// Every candidate narrower than the incumbent takes the key with it, so
@@ -292,21 +298,36 @@ impl CandidateSet {
     pub(super) fn into_candidates(self) -> Vec<Candidate> {
         let mut retained = self.retained;
         retained.sort_by_key(|retained| retained.quality_key);
-        // One decomposition has nothing to repeat, and a canonical form copies
-        // and sorts every bag of it.
-        let deduplicate = retained.len() > 1;
-        let mut seen = FxHashSet::with_capacity_and_hasher(
-            if deduplicate { retained.len() } else { 0 },
-            Default::default(),
-        );
-        retained
-            .into_iter()
-            .map(|retained| Candidate {
-                decomposition: retained.compaction.apply(retained.decomposition),
-                origin: retained.origin,
-            })
-            .filter(|candidate| !deduplicate || seen.insert(bag_tree(&candidate.decomposition)))
-            .collect()
+        let mut out = Vec::with_capacity(retained.len());
+        let mut seen = FxHashSet::default();
+        let mut iter = retained.into_iter().peekable();
+        while let Some(first) = iter.next() {
+            let key = first.quality_key;
+            let first_candidate = Candidate {
+                decomposition: first.compaction.apply(first.decomposition),
+                origin: first.origin,
+            };
+            // Decompositions with different compacted quality keys cannot share
+            // a canonical bag tree, so a unique key skips `bag_tree` altogether
+            // and each tied run clears its canonical copies before the next.
+            if iter.peek().is_none_or(|next| next.quality_key != key) {
+                out.push(first_candidate);
+                continue;
+            }
+            seen.clear();
+            seen.insert(bag_tree(&first_candidate.decomposition));
+            out.push(first_candidate);
+            while let Some(next) = iter.next_if(|next| next.quality_key == key) {
+                let candidate = Candidate {
+                    decomposition: next.compaction.apply(next.decomposition),
+                    origin: next.origin,
+                };
+                if seen.insert(bag_tree(&candidate.decomposition)) {
+                    out.push(candidate);
+                }
+            }
+        }
+        out
     }
 
     /// [`Self::into_candidates`] without the origins.
