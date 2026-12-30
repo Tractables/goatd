@@ -1236,9 +1236,9 @@ struct Collection {
     /// a trace sink has anywhere to report them, and they cost a pass over the
     /// bags, so an untraced run does not compute them.
     traced: bool,
-    /// Whether the caller runs the vertex reinsertion on what comes back. That
-    /// stage runs a level above the portfolio, so the run holds back its share
-    /// of the window only for a caller that will spend it.
+    /// Whether the standard portfolio runs final vertex reinsertion and holds
+    /// back its share of the hard window. Sub-runs such as the bipartite lift
+    /// and [`sampled_min_fill_candidates`] leave it off.
     reinserts_after: bool,
 }
 
@@ -1607,6 +1607,15 @@ fn run_portfolio(
         &mut trace,
     );
     run_closing_stages(graph, weights, &initial, &mut prepared, &mut trace)?;
+    if config.vertex_reinsertion && collection.reinserts_after {
+        reinsert_at_end(
+            graph,
+            Some(&prepared.prebuilt),
+            seed,
+            &mut prepared.candidates,
+            &mut trace,
+        );
+    }
     Ok(prepared.candidates)
 }
 
@@ -1635,15 +1644,16 @@ fn prepare_portfolio_run(
     let started_units = crate::meter::units_spent();
     let deadlines =
         crate::deadline::staged(started, config.soft_budget, config.hard_budget, "portfolio")?;
+    let prebuilt = engine::prebuild(graph, deadlines.soft);
     let closing = ClosingWindows::carve(
         graph,
+        &prebuilt,
         started,
         config,
         collection,
         deadlines.soft,
         deadlines.hard,
     );
-    let prebuilt = engine::prebuild(graph, deadlines.soft);
     let mut candidates = match collection.retention {
         CandidateRetention::All => CandidateSet::all(initial_count + 1),
         CandidateRetention::BestOnly => CandidateSet::best_only(),
@@ -2204,6 +2214,7 @@ struct ClosingWindows {
 impl ClosingWindows {
     fn carve(
         graph: &Graph,
+        prebuilt: &engine::Prebuilt,
         started: Instant,
         config: PortfolioConfig,
         collection: Collection,
@@ -2212,10 +2223,12 @@ impl ClosingWindows {
     ) -> Self {
         // The vertex reinsertion runs after everything and starts from the
         // answer everything left, so its share comes off the very end; the
-        // stages before it see the window end that much earlier. It runs a
-        // level up, so only a caller that will run it pays for it.
+        // stages before it see the window end that much earlier. Size its
+        // admission against the preprocessed residual when reductions shrank
+        // the graph to a proper non-empty core.
+        let reinsertion_vertices = residual_vertex_count(graph, prebuilt);
         let reinsertion_share = (config.vertex_reinsertion && collection.reinserts_after)
-            .then(|| reinsertion_reserve(graph, started, window_end))
+            .then(|| reinsertion_reserve(reinsertion_vertices, started, window_end))
             .flatten();
         let (pooled_end, _) = less_reserve(window_end, reinsertion_share, soft_deadline);
         // The local re-triangulation stage runs last of the pooled stages and
@@ -2401,8 +2414,9 @@ fn run_closing_stages(
         pooled_end,
     } = prepared.closing;
     // Last, the fill edges the winner's bags do not need. The pass rebuilds the
-    // decomposition on a minimal triangulation of the same graph, which is
-    // never wider, and hands the result back as one more candidate so the set
+    // decomposition on a minimal triangulation of the preprocessed residual
+    // when the winner projects cleanly onto it (and falls back to the raw graph
+    // otherwise), then hands the result back as one more candidate so the set
     // compares it the way it compares every other.
     //
     // The vertex gate is the cheap filter, asked before the winner is priced.
@@ -2410,27 +2424,70 @@ fn run_closing_stages(
     // clock rule is the winner's own size against what is left of the hard
     // deadline, asked before the winner is copied.
     if let Some(gate) = config.triangulation_refinement
-        && graph.num_vertices() <= gate
-        && let Some(best) = prepared
-            .candidates
-            .best()
-            .filter(|best| decomposition::minimalize_fits(best, graph, hard_deadline))
-            .cloned()
+        && residual_vertex_count(graph, &prepared.prebuilt) <= gate
+        && let Some(best) = prepared.candidates.best()
     {
         let before = best.quality_key();
-        let minimalized = decomposition::minimalize_at(best, graph, hard_deadline);
-        // The pass returns its input where it found nothing to drop, and the
-        // set holds that decomposition already, so only an improvement is
-        // recorded. The trace reports the pass either way, so a caller can see
-        // what it cost on a graph where it changed nothing.
-        close_stage(
-            &mut prepared.candidates,
-            trace,
+        let origin = CandidateOrigin {
+            stage: Stage::Minimalized,
             seed,
-            Stage::Minimalized,
-            before,
-            Some(minimalized),
-        );
+            pass: Pass::Only,
+        };
+        if let Some(projected) = project_to_residual(best, &prepared.prebuilt, graph) {
+            if projected.graph.num_vertices() <= gate
+                && decomposition::minimalize_fits(
+                    &projected.decomposition,
+                    &projected.graph,
+                    hard_deadline,
+                )
+            {
+                let res_before = projected.decomposition.quality_key();
+                let minimalized_res = decomposition::minimalize_at(
+                    projected.decomposition,
+                    &projected.graph,
+                    hard_deadline,
+                );
+                let improved = if minimalized_res.quality_key() < res_before {
+                    let stitched = stitch_prefix_back(minimalized_res, &prepared.prebuilt, graph);
+                    let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
+                    (decomposition::vertex_rebuild::quality(&stitched)
+                        < decomposition::vertex_rebuild::quality(&best_compacted))
+                    .then_some(stitched)
+                } else {
+                    None
+                };
+                if let Some(stitched) = improved {
+                    close_stage(
+                        &mut prepared.candidates,
+                        trace,
+                        seed,
+                        Stage::Minimalized,
+                        before,
+                        Some(stitched),
+                    );
+                } else {
+                    let outcome = prepared.candidates.report_unchanged(best);
+                    trace.report(origin, outcome);
+                }
+            }
+        } else if graph.num_vertices() <= gate
+            && decomposition::minimalize_fits(best, graph, hard_deadline)
+        {
+            let best_owned = best.clone();
+            let minimalized = decomposition::minimalize_at(best_owned, graph, hard_deadline);
+            // The pass returns its input where it found nothing to drop, and the
+            // set holds that decomposition already, so only an improvement is
+            // recorded. The trace reports the pass either way, so a caller can see
+            // what it cost on a graph where it changed nothing.
+            close_stage(
+                &mut prepared.candidates,
+                trace,
+                seed,
+                Stage::Minimalized,
+                before,
+                Some(minimalized),
+            );
+        }
     }
     // Last of all, the bags of every candidate together. The pool holds the
     // winner's bags among the rest, so the search cannot come back wider than
@@ -2647,23 +2704,171 @@ fn less_reserve(
 }
 
 /// The share of the window the final vertex reinsertion is given: its share
-/// outright, where the graph is small enough for it to matter. A rebuild's
-/// search scans every vertex once per step, `n²` units, so a share that would
-/// not hold 8 such searches (64 in the whole window) is not taken from the
-/// stages before it; on a tight window the reserve would reach the soft
-/// deadline and nothing moves.
+/// outright, where the graph (or its preprocessed residual) is small enough for
+/// it to matter. A rebuild's search scans every vertex once per step, `n²`
+/// units, so a share that would not hold 8 such searches (64 in the whole
+/// window) is not taken from the stages before it; on a tight window the
+/// reserve would reach the soft deadline and nothing moves.
 fn reinsertion_reserve(
-    graph: &Graph,
+    vertices: u32,
     started: Instant,
     window_end: Option<Instant>,
 ) -> Option<Duration> {
     let window = window_end?.saturating_duration_since(started);
     let share = window / REINSERTION_WINDOW_SHARE;
-    let vertices = u64::from(graph.num_vertices());
+    let vertices = u64::from(vertices);
     let copies = Duration::from_millis(crate::meter::milliseconds_for_units(
         vertices.saturating_mul(vertices),
     ));
     (copies <= share / REINSERTION_WINDOW_SHARE).then_some(share)
+}
+
+/// A decomposition projected onto the preprocessed residual graph, compacted
+/// and verified to cover every residual edge.
+pub(crate) struct ResidualProjection {
+    pub(crate) graph: Graph,
+    pub(crate) decomposition: TreeDecomposition,
+}
+
+/// Effective vertex count for residual-aware closing passes: the preprocessed
+/// residual size when reductions removed at least one vertex and left a
+/// non-empty core, otherwise the raw graph's vertex count.
+fn residual_vertex_count(graph: &Graph, prebuilt: &engine::Prebuilt) -> u32 {
+    let active = prebuilt.num_active();
+    if active > 0 && active < graph.num_vertices() as usize {
+        active as u32
+    } else {
+        graph.num_vertices()
+    }
+}
+
+/// Project `best` onto the active vertices of `prebuilt`'s preprocessed
+/// residual graph, compact subsumed projected bags, and verify in
+/// `O(total_bag_size_res + num_bags_res + m_res)` that every edge of the
+/// residual (including fill edges added by series and almost-simplicial rules)
+/// is covered by some projected bag.
+///
+/// Returns `None` when preprocessing left no proper non-empty residual or when
+/// any residual edge is uncovered, allowing the caller to fall back safely to
+/// `raw_graph`.
+pub(crate) fn project_to_residual(
+    best: &TreeDecomposition,
+    prebuilt: &engine::Prebuilt,
+    raw_graph: &Graph,
+) -> Option<ResidualProjection> {
+    let active = prebuilt.active_vertices();
+    if active.is_empty() || active.len() >= raw_graph.num_vertices() as usize {
+        return None;
+    }
+    crate::meter::charge(best.total_bag_size() as u64);
+    let residual_graph = prebuilt.residual_graph();
+    let projection = best.project(active).ok()?;
+    let (projected, local_to_original) = projection.into_parts();
+    debug_assert_eq!(local_to_original.as_slice(), active);
+    // Eliminated vertices often leave redundant small bags after projection;
+    // compacting preserves coverage and RIP while shrinking the residual tree.
+    let projected = decomposition::vertex_rebuild::compact(projected);
+    if !projected.covers_edges(&residual_graph) {
+        return None;
+    }
+    projected.debug_validate(&residual_graph);
+    Some(ResidualProjection {
+        graph: residual_graph,
+        decomposition: projected,
+    })
+}
+
+/// Lift a valid decomposition `residual_td` of `prebuilt`'s residual graph
+/// back to `raw_graph` by unmapping active vertex ids, reattaching every
+/// preprocessing bag in reverse elimination order, and compacting subsumed
+/// adjacent bags.
+///
+/// Each eliminated vertex's live neighbours form a clique in the graph left
+/// immediately after its elimination, so by Helly's theorem on rooted trees the
+/// deepest root-most holder across those neighbours holds all of them.
+pub(crate) fn stitch_prefix_back(
+    residual_td: TreeDecomposition,
+    prebuilt: &engine::Prebuilt,
+    raw_graph: &Graph,
+) -> TreeDecomposition {
+    let active = prebuilt.active_vertices();
+    let num_vertices = raw_graph.num_vertices() as usize;
+    let res_bag_count = residual_td.bags().len();
+    let prefix_len = prebuilt.prefix_steps().len();
+
+    let mut depth = Vec::with_capacity(res_bag_count + prefix_len);
+    depth.resize(res_bag_count, u32::MAX);
+    let mut shallowest = vec![usize::MAX; num_vertices];
+    let mut queue = std::collections::VecDeque::new();
+    for start in 0..res_bag_count {
+        if depth[start] != u32::MAX {
+            continue;
+        }
+        depth[start] = 0;
+        queue.push_back(start);
+        while let Some(bag) = queue.pop_front() {
+            for &local_v in residual_td.bags()[bag].vertices() {
+                let global_v = active[local_v as usize] as usize;
+                if shallowest[global_v] == usize::MAX {
+                    shallowest[global_v] = bag;
+                }
+            }
+            for &neighbour in &residual_td.adjacency()[bag] {
+                if depth[neighbour] == u32::MAX {
+                    depth[neighbour] = depth[bag] + 1;
+                    queue.push_back(neighbour);
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(res_bag_count + prefix_len);
+    edges.extend(residual_td.tree_edges());
+    let mut bags = residual_td.into_bags();
+    for bag in &mut bags {
+        bag.relabel_ascending(|local_v| active[local_v as usize]);
+    }
+    bags.reserve(prefix_len);
+
+    for (vertex, prefix_bag) in prebuilt.prefix_steps().rev() {
+        let new_bag_idx = bags.len();
+        let host = prefix_bag
+            .iter()
+            .copied()
+            .filter(|&u| u != vertex)
+            .map(|u| shallowest[u as usize])
+            .max_by_key(|&bag_idx| {
+                debug_assert_ne!(bag_idx, usize::MAX, "neighbour not yet present in TD");
+                depth[bag_idx]
+            });
+        if let Some(host) = host {
+            debug_assert!(
+                prefix_bag
+                    .iter()
+                    .filter(|&&u| u != vertex)
+                    .all(|u| bags[host].vertices().binary_search(u).is_ok()),
+                "host bag {host} missing neighbour of eliminated vertex {vertex}"
+            );
+            depth.push(depth[host] + 1);
+            edges.push((host, new_bag_idx));
+        } else {
+            depth.push(0);
+        }
+        debug_assert_eq!(
+            shallowest[vertex as usize],
+            usize::MAX,
+            "eliminated vertex {vertex} already present in TD"
+        );
+        shallowest[vertex as usize] = new_bag_idx;
+        bags.push(crate::TdBag::already_sorted(prefix_bag.to_vec()));
+    }
+
+    let stitched = TreeDecomposition::from_trusted_bags(raw_graph, bags, edges)
+        .expect("reverse-prefix stitching produces in-range bag indices");
+    crate::meter::charge(stitched.total_bag_size() as u64);
+    let compacted = decomposition::vertex_rebuild::compact(stitched);
+    compacted.debug_validate(raw_graph);
+    compacted
 }
 
 /// Whether a stage that takes a share off the end of the window runs on this
@@ -2817,8 +3022,7 @@ fn standard_candidate_set(
     trace: &mut dyn FnMut(CandidateTrace),
 ) -> Result<CandidateSet, crate::Error> {
     validate_weights(graph, weights)?;
-    let started = crate::meter::now();
-    let mut candidates = run_portfolio(
+    run_portfolio(
         graph,
         weights,
         seed,
@@ -2826,19 +3030,12 @@ fn standard_candidate_set(
         config,
         collection.reinserting(),
         trace,
-    )?;
-    if config.vertex_reinsertion {
-        let mut trace = TraceSink {
-            started,
-            sink: trace,
-        };
-        reinsert_at_end(graph, seed, &mut candidates, &mut trace);
-    }
-    Ok(candidates)
+    )
 }
 
 fn reinsert_at_end(
     graph: &Graph,
+    prebuilt: Option<&engine::Prebuilt>,
     seed: u64,
     candidates: &mut CandidateSet,
     trace: &mut TraceSink<'_>,
@@ -2847,16 +3044,39 @@ fn reinsert_at_end(
         return;
     };
     let best = candidates.best().expect("the portfolio produced a tree");
-    let (found, stats) = decomposition::vertex_rebuild::improve_trusted(graph, best, deadline);
     let origin = CandidateOrigin {
         stage: Stage::Reinserted,
         seed,
         pass: Pass::Only,
     };
-    let outcome = if stats.improved > 0 {
-        candidates.push(found, origin)
+    let outcome = if let Some(prebuilt) = prebuilt
+        && let Some(projected) = project_to_residual(best, prebuilt, graph)
+    {
+        let (res_found, stats) = decomposition::vertex_rebuild::improve_trusted(
+            &projected.graph,
+            &projected.decomposition,
+            deadline,
+        );
+        if stats.improved > 0 {
+            let stitched = stitch_prefix_back(res_found, prebuilt, graph);
+            let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
+            if decomposition::vertex_rebuild::quality(&stitched)
+                < decomposition::vertex_rebuild::quality(&best_compacted)
+            {
+                candidates.push(stitched, origin)
+            } else {
+                candidates.report_unchanged(best)
+            }
+        } else {
+            candidates.report_unchanged(best)
+        }
     } else {
-        candidates.report_unchanged(&found)
+        let (found, stats) = decomposition::vertex_rebuild::improve_trusted(graph, best, deadline);
+        if stats.improved > 0 {
+            candidates.push(found, origin)
+        } else {
+            candidates.report_unchanged(&found)
+        }
     };
     trace.report(origin, outcome);
 }

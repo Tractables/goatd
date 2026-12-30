@@ -813,3 +813,26 @@ fn session_advance_honours_rebuild_reserve_under_budget_deadline() {
         "roomy rebuild must run minimalize and decompose_completion, charged {units_for_roomy_rebuild}",
     );
 }
+
+#[test]
+fn setup_estimate_scales_with_bag_squares_not_vertex_count_squared() {
+    use crate::decomposition::polishing::{Advance, Budget, Pause};
+
+    let n: u32 = 10_000;
+    let edges = (0..n - 1).map(|v| (v, v + 1));
+    let graph = Graph::new(n, edges);
+    let bags: Vec<Vec<u32>> = (0..n - 1).map(|v| vec![v, v + 1]).collect();
+    let tree_edges: Vec<(usize, usize)> = (0..n as usize - 2).map(|i| (i, i + 1)).collect();
+    let tree = TreeDecomposition::new_trusted(&graph, bags, tree_edges).unwrap();
+
+    // `bag_squares` is 4 * 9_999 < 1 ms, whereas the removed `n^2 / 64` term
+    // was ~2 ms and exceeded `10 ms / 8 = 1 ms`.
+    let epoch = Instant::now();
+    let _clock = crate::meter::arm(epoch);
+    let mut session = Session::trusted(&graph, tree);
+    let result = session.advance_inner(Budget::new(1), Some(epoch + Duration::from_millis(10)));
+    assert!(
+        matches!(result, Advance::Paused(Pause::Steps)),
+        "sparse tree with tiny bags should pass setup estimate"
+    );
+}

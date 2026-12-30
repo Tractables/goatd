@@ -414,6 +414,53 @@ impl TreeDecomposition {
 
         check_edge_coverage(&self.bags, graph, &top, &depth, &mut seen_in_bag)
     }
+
+    /// Check whether every edge of `graph` is covered by some bag of this
+    /// decomposition, assuming `self` is already an acyclic decomposition
+    /// covering every vertex of `graph` with the running intersection property.
+    ///
+    /// Runs in `O(total_bag_size + num_bags + m)`: one breadth-first walk
+    /// records each bag's depth and each vertex's root-most holder, and
+    /// `check_edge_coverage` checks every edge against its deeper holder.
+    pub(crate) fn covers_edges(&self, graph: &Graph) -> bool {
+        if self.num_vertices != graph.num_vertices {
+            return false;
+        }
+        let num_bags = self.bags.len();
+        let num_vertices = self.num_vertices as usize;
+        if num_bags == 0 {
+            return num_vertices == 0 && graph.edges.is_empty();
+        }
+        let mut depth = vec![usize::MAX; num_bags];
+        let mut top = vec![usize::MAX; num_vertices];
+        let mut queue = std::collections::VecDeque::new();
+        for start in 0..num_bags {
+            if depth[start] != usize::MAX {
+                continue;
+            }
+            depth[start] = 0;
+            queue.push_back(start);
+            while let Some(bag) = queue.pop_front() {
+                for &vertex in &self.bags[bag].vertices {
+                    let slot = &mut top[vertex as usize];
+                    if *slot == usize::MAX {
+                        *slot = bag;
+                    }
+                }
+                for &neighbour in &self.adj[bag] {
+                    if depth[neighbour] == usize::MAX {
+                        depth[neighbour] = depth[bag] + 1;
+                        queue.push_back(neighbour);
+                    }
+                }
+            }
+        }
+        if top.contains(&usize::MAX) {
+            return false;
+        }
+        let mut seen_in_bag = vec![usize::MAX; num_vertices];
+        check_edge_coverage(&self.bags, graph, &top, &depth, &mut seen_in_bag).is_ok()
+    }
 }
 
 /// In a rooted forest, a nonempty set of bags is connected exactly when only

@@ -161,6 +161,57 @@ impl Prebuilt {
         self.reduced.graph.num_active
     }
 
+    /// Active vertices of the preprocessed residual in ascending global id order.
+    pub(crate) fn active_vertices(&self) -> &[u32] {
+        &self.active
+    }
+
+    /// The preprocessed residual as a standalone graph over `0..self.num_active()`,
+    /// with local vertex `i` corresponding to `self.active_vertices()[i]`.
+    ///
+    /// Reads neighbours through `collect_live_nbrs_into` because preprocessing
+    /// may have switched to bitset mode and left `adj` stale.
+    pub(crate) fn residual_graph(&self) -> crate::Graph {
+        let active = &self.active;
+        let mut local_of = vec![u32::MAX; self.reduced.graph.len()];
+        for (local, &global) in active.iter().enumerate() {
+            local_of[global as usize] = local as u32;
+        }
+        let mut edges = Vec::with_capacity(self.reduced.graph.num_edges);
+        let mut nbrs = Vec::new();
+        for (local_u, &u) in active.iter().enumerate() {
+            let local_u = local_u as u32;
+            nbrs.clear();
+            self.reduced.graph.collect_live_nbrs_into(u, &mut nbrs);
+            for &v in &nbrs {
+                if v > u {
+                    let local_v = local_of[v as usize];
+                    debug_assert_ne!(local_v, u32::MAX);
+                    edges.push((local_u, local_v));
+                }
+            }
+        }
+        crate::Graph::new(active.len() as u32, edges)
+    }
+
+    /// Eliminations performed by preprocessing in forward order: `(vertex, bag)`,
+    /// where `bag` is already sorted ascending and holds `vertex` together with
+    /// its live neighbours at the moment it was eliminated.
+    pub(crate) fn prefix_steps(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (u32, &[u32])> + ExactSizeIterator + '_ {
+        debug_assert_eq!(
+            self.reduced.prefix.bags.len(),
+            self.reduced.prefix.rank_pairs.len()
+        );
+        self.reduced
+            .prefix
+            .rank_pairs
+            .iter()
+            .zip(&self.reduced.prefix.bags)
+            .map(|(&(vertex, _step), bag)| (vertex, bag.as_slice()))
+    }
+
     #[cfg(test)]
     pub(super) fn residual(&self) -> &EliminationGraph {
         &self.reduced.graph

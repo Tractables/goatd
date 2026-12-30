@@ -1,6 +1,8 @@
 use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
+mod residual;
+
 use super::Schedule;
 use super::candidates::{CandidateSet, ScheduleStop};
 use super::config::{MAX_DIVERSE_SAMPLING_RUNS, MIN_FLOWCUTTER_CANDIDATE_MS, validate};
@@ -1958,6 +1960,7 @@ fn final_reinsertion_skips_unbounded_and_expired_runs() {
         candidates.push(tree.clone(), ORIGIN);
         super::reinsert_at_end(
             &graph,
+            None,
             0,
             &mut candidates,
             &mut super::TraceSink {
@@ -1983,6 +1986,7 @@ fn final_reinsertion_narrows_a_minimal_triangulation_and_reports_the_winner() {
     let mut trace = Vec::new();
     super::reinsert_at_end(
         &graph,
+        None,
         0,
         &mut candidates,
         &mut super::TraceSink {
@@ -2019,6 +2023,7 @@ fn final_reinsertion_reports_an_unchanged_tree_without_claiming_a_deadline() {
         let mut trace = Vec::new();
         super::reinsert_at_end(
             &graph,
+            None,
             0,
             &mut candidates,
             &mut super::TraceSink {
