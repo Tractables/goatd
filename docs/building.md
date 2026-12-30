@@ -8,10 +8,12 @@ cargo build
 cargo test --all-targets
 ```
 
-GCC 11 or newer and Clang 14 or newer work. On Linux `build.rs` tries
-`g++-14`, `g++-13`, `g++-12`, and then `g++`; on macOS and Windows it uses
-the platform compiler (Apple clang, MSVC). To use another, name it in `CXX`
-(or `CXX_<target>`, as for any crate built with `cc`), or in `GOATD_CXX`,
+GCC 11 or newer and Clang 14 or newer work. On native Linux builds `build.rs`
+tries `g++-15` down to `g++-11` and otherwise falls back to `cc`'s default
+(`c++`, or `g++`/`clang++` if `c++` is absent); on cross-compiles, macOS, and
+Windows it leaves compiler selection to `cc` (the target cross-compiler, Apple
+clang, MSVC). To use another (or a wrapper such as `ccache g++-12`), name it in
+`CXX` (or `CXX_<target>`, as for any crate built with `cc`), or in `GOATD_CXX`,
 which takes precedence over both:
 
 ```sh
