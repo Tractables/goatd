@@ -317,6 +317,21 @@ fn a_rejected_td_names_the_offending_id_and_the_count_it_was_checked_against() {
             "a bag id wider than a 32-bit pointer",
             &["bag id 18446744073709551615 is out of range", "declares 1"],
         ),
+        (
+            "s td 3 1 3\nb 2 1\nb 3 2\nb 3 3\n1 2\n2 3\n",
+            "a repeated bag id after a missing earlier bag id",
+            &["bag 3", "more than once", "3 declared bags"],
+        ),
+        (
+            "s td 3 1 3\nb 1 1\nb 1 2\nb 2 3\n1 2\n2 3\n",
+            "a repeated first bag id",
+            &["bag 1", "more than once", "3 declared bags"],
+        ),
+        (
+            "s td 3 1 3\nb 1 1\nb 2 2\n1 2\n",
+            "fewer bags than the solution line declares",
+            &["declares 3 bags", "defines 2"],
+        ),
     ];
     for &(td_str, what, expected) in cases {
         assert_rejection_mentions(TreeDecomposition::from_td(td_str), what, expected);

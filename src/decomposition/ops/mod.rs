@@ -63,16 +63,17 @@ impl RootedForest {
 /// `0..n` alone says "no preference": either way every bag is reached exactly
 /// once.
 ///
-/// `visit` sees each bag as it leaves the queue together with its distance from
-/// its component root, so a distance of zero marks a root, and returns
-/// [`ControlFlow::Break`] to end the walk there. A bag's parent is set when the
-/// bag is discovered and never changes, so a caller that wants only the chain
-/// up to one bag can stop as soon as that bag is visited. The returned entry is
-/// `None` for a component root and for any bag an early stop left unreached.
+/// `visit` sees each bag as it leaves the queue together with its parent and
+/// its distance from its component root, so a distance of zero marks a root,
+/// and returns [`ControlFlow::Break`] to end the walk there. A bag's parent is
+/// set when the bag is discovered and never changes, so a caller that wants
+/// only the chain up to one bag can stop as soon as that bag is visited. The
+/// returned entry is `None` for a component root and for any bag an early stop
+/// left unreached.
 fn walk_bag_forest(
     adj: &[Vec<usize>],
     roots: impl IntoIterator<Item = usize>,
-    mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    mut visit: impl FnMut(usize, Option<usize>, usize) -> ControlFlow<()>,
 ) -> Vec<Option<usize>> {
     let mut parent = vec![None; adj.len()];
     let mut visited = vec![false; adj.len()];
@@ -84,7 +85,7 @@ fn walk_bag_forest(
         visited[start] = true;
         queue.push_back((start, 0usize));
         while let Some((bag, depth)) = queue.pop_front() {
-            if visit(bag, depth).is_break() {
+            if visit(bag, parent[bag], depth).is_break() {
                 return parent;
             }
             for &neighbour in &adj[bag] {
@@ -109,7 +110,7 @@ fn rooted_forest_from_adjacency(
     let mut order = Vec::with_capacity(n);
     let mut depth = vec![0usize; n];
     let mut component_roots = Vec::new();
-    let parent = walk_bag_forest(adj, roots, |bag, bag_depth| {
+    let parent = walk_bag_forest(adj, roots, |bag, _, bag_depth| {
         order.push(bag);
         depth[bag] = bag_depth;
         if bag_depth == 0 {
@@ -222,18 +223,16 @@ fn project_bags_where(
     }
 
     let mut new_adj: Vec<Vec<usize>> = vec![Vec::new(); non_empty.len()];
-    let parent_in_td = walk_bag_forest(&td.adj, 0..n, |_, _| ControlFlow::Continue(()));
+    let mut nearest_kept: Vec<Option<usize>> = vec![None; n];
+    walk_bag_forest(&td.adj, 0..n, |bag, parent, _| {
+        nearest_kept[bag] = parent.and_then(|p| old_to_new[p].or(nearest_kept[p]));
+        ControlFlow::Continue(())
+    });
 
-    for &old_i in &non_empty {
-        let new_i = old_to_new[old_i].unwrap();
-        let mut ancestor = parent_in_td[old_i];
-        while let Some(old_ancestor) = ancestor {
-            if let Some(new_j) = old_to_new[old_ancestor] {
-                new_adj[new_i].push(new_j);
-                new_adj[new_j].push(new_i);
-                break;
-            }
-            ancestor = parent_in_td[old_ancestor];
+    for (new_i, &old_i) in non_empty.iter().enumerate() {
+        if let Some(new_j) = nearest_kept[old_i] {
+            new_adj[new_i].push(new_j);
+            new_adj[new_j].push(new_i);
         }
     }
 
@@ -629,7 +628,7 @@ fn bag_path_bfs(adj: &[Vec<usize>], src: usize, dst: usize) -> Option<Vec<usize>
     // Every bag on the path is discovered before `dst` leaves the queue, so
     // the walk can stop there: the chain it leaves behind is the one a walk
     // over the whole component would leave.
-    let parent = walk_bag_forest(adj, [src], |bag, _| {
+    let parent = walk_bag_forest(adj, [src], |bag, _, _| {
         if bag == dst {
             ControlFlow::Break(())
         } else {

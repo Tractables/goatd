@@ -433,3 +433,86 @@ fn a_chain_with_leaves_reduces_in_work_proportional_to_its_length() {
         "{units} units on a chain of {n} vertices"
     );
 }
+
+/// A triangle on `0, 1, 2` with a path `2-3-4-...-(n-1)`: vertex `n-1` is the
+/// only leaf, so peeling exposes `n-2` behind the cursor on every pass.
+fn reverse_anchored_path(n: u32) -> Vec<(u32, u32)> {
+    let mut edges = vec![(0, 1), (1, 2), (0, 2)];
+    for v in 2..n - 1 {
+        edges.push((v, v + 1));
+    }
+    edges
+}
+
+#[test]
+fn reverse_indexed_chains_match_scans_and_reduce_in_linear_work() {
+    // Equivalence against full scans on both a reverse-peeling path and a
+    // reverse-indexed chain with pendant leaves.
+    let path_edges = reverse_anchored_path(500);
+    let want_path = preprocess_by_scans(EliminationGraph::from_edges(500, &path_edges));
+    let have_path = preprocess(EliminationGraph::from_edges(500, &path_edges), None);
+    assert_eq!(have_path.prefix.bags, want_path);
+
+    let (chain_n, chain_edges) = chain_with_leaves(400);
+    let rev_edges: Vec<(u32, u32)> = chain_edges
+        .into_iter()
+        .map(|(u, v)| (chain_n - 1 - u, chain_n - 1 - v))
+        .collect();
+    let want_chain = preprocess_by_scans(EliminationGraph::from_edges(chain_n, &rev_edges));
+    let have_chain = preprocess(EliminationGraph::from_edges(chain_n, &rev_edges), None);
+    assert_eq!(have_chain.prefix.bags, want_chain);
+
+    // 20,000-vertex reverse-peeling path: exercises ~20,000 `take_from(0)`
+    // restarts across the full bitset width while preserving exact meter units.
+    let n = 20_000u32;
+    let long_edges = reverse_anchored_path(n);
+    let _meter = crate::meter::arm(std::time::Instant::now());
+    let start = crate::meter::units_spent();
+    let reduced = preprocess_fully(n, &long_edges);
+    let units = crate::meter::units_spent() - start;
+    assert_eq!(reduced.prefix.bags.len(), n as usize);
+    assert!(
+        units < 40 * n as u64,
+        "{units} units on a reverse path of {n} vertices"
+    );
+}
+
+#[test]
+fn mark_set_matches_naive_bitset_across_mixed_marks_and_cursors() {
+    let mut state = 0x5eed_cafe_1234_5678u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for &len in &[0usize, 1, 63, 64, 65, 193] {
+        let mut set = MarkSet::all(len);
+        let mut naive = vec![true; len];
+        for _ in 0..500 {
+            match next() % 10 {
+                0 => {
+                    set.mark_all();
+                    naive.fill(true);
+                }
+                1..=3 if len > 0 => {
+                    let v = next() % len;
+                    set.mark(v as u32);
+                    naive[v] = true;
+                }
+                _ => {
+                    let from = if len == 0 { 0 } else { next() % (len + 16) };
+                    let expected = naive
+                        .iter()
+                        .enumerate()
+                        .skip(from)
+                        .find_map(|(i, &b)| b.then_some(i as u32));
+                    if let Some(v) = expected {
+                        naive[v as usize] = false;
+                    }
+                    assert_eq!(set.take_from(from), expected, "len={len}, from={from}");
+                }
+            }
+        }
+    }
+}

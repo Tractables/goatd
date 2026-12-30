@@ -91,7 +91,7 @@ pub(super) enum ElimExit {
 /// Whether a newly emitted bag is already too wide to improve `bound`.
 #[inline]
 pub(super) fn exceeds_width_bound(bag_len: usize, bound: Option<u32>) -> bool {
-    matches!(bound, Some(b) if bag_len > b as usize + 1)
+    matches!(bound, Some(b) if bag_len.saturating_sub(1) > b as usize)
 }
 
 /// Bags and elimination ranks produced by one or more consecutive phases.

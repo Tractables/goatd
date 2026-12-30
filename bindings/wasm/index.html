@@ -59,11 +59,11 @@
       </div>
       <div class="field">
         <label for="budget">Budget (ms)</label>
-        <input id="budget" type="number" min="0" value="1000">
+        <input id="budget" type="number" min="0" max="4294967295" step="1" value="1000">
       </div>
       <div class="field">
         <label for="seed">Seed</label>
-        <input id="seed" type="number" min="0" value="0">
+        <input id="seed" type="number" min="0" max="4294967295" step="1" value="0">
       </div>
       <button id="run" disabled>Decompose</button>
       <button id="cancel" type="button" hidden>Cancel</button>

@@ -320,11 +320,8 @@ pub(super) fn eliminate_greedy<P: ElimPolicy>(
         sink.record(v, bag);
 
         if clique_residual {
-            // The drain below will put every remaining vertex in one bag;
-            // check the bound against that now rather than after draining.
-            if exceeds_width_bound(graph.num_active, stop.width_bound) {
-                return ElimExit::WidthLimitExceeded;
-            }
+            // Every remaining bag has size <= graph.num_active < bag.len(),
+            // already within `stop.width_bound`.
             drain_clique_tail(graph, &mut sink, policy, &mut nbrs_buf);
             return ElimExit::Complete;
         }

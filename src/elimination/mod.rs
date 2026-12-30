@@ -5,19 +5,26 @@
 //! order — greedily, or from a separator recursion, or from a cardinality
 //! search. [`Order`] holds them all:
 //!
-//!   * **min-fill** and **min-degree** — the plain greedy orders, ties broken
-//!     by a seeded salt.
-//!   * **min-fill and min-degree with weighted tie-set sampling** — fill-only
-//!     (resp. degree-only) priority, candidates sampled by a per-vertex
-//!     weight the caller supplies. These two are the orders the portfolios
-//!     run.
-//!   * **nested dissection** via
+//!   * **min-fill** ([`Order::MinFill`]), **relative fill**
+//!     ([`Order::RelativeFill`]), and **min-degree** ([`Order::MinDegree`]) —
+//!     the deterministic greedy orders, ties broken by a seeded salt.
+//!   * **ranked orders** — caller-supplied ranks break ties in
+//!     [`Order::MinFillRanked`] and [`Order::MinFillWeighted`] (which counts
+//!     each fill edge as the product of its endpoints' weights), or fix the
+//!     order directly in [`Order::Ranked`].
+//!   * **weighted tie-set sampling** — [`Order::MinFillSampled`],
+//!     [`Order::MinDegreeSampled`], and [`Order::FillDegreeSampled`], drawing
+//!     from the minimum-score tie set by per-vertex weights. These are the
+//!     orders the portfolios run.
+//!   * **nested dissection** ([`Order::NestedDissection`]) via
 //!     [`multilevel_graph_bisect`](crate::partition::multilevel_graph_bisect),
 //!     separating on a König-Egerváry minimum vertex cover.
-//!   * **minimal triangulation** — the MCS-M numbering, which fills the
-//!     residual to a triangulation no added edge can be dropped from.
-//!   * **maximum cardinality** — the plain MCS numbering, the same search with
-//!     a shorter reach and no minimality guarantee.
+//!   * **minimal triangulation** ([`Order::MinimalTriangulation`]) — the MCS-M
+//!     numbering, which fills the residual to a triangulation no added edge
+//!     can be dropped from.
+//!   * **maximum cardinality** ([`Order::MaximumCardinality`]) — the plain MCS
+//!     numbering, the same search with a shorter reach and no minimality
+//!     guarantee.
 //!
 //! [`decompose`] runs one order once. [`trace`] runs one over every vertex,
 //! unreduced, and returns the order it took and each vertex's neighbours when
@@ -53,22 +60,30 @@ pub use order::Order;
 
 /// Run one elimination order over `graph` and return its tree decomposition.
 ///
-/// `seed` drives the salt the deterministic orders break ties with and the
-/// draws the sampling orders make; one seed gives one decomposition. A
-/// sampling order's weight must have one entry per vertex of `graph`.
+/// `seed` drives the tie-breaking salt for [`Order::MinFill`],
+/// [`Order::RelativeFill`], [`Order::MinDegree`], and
+/// [`Order::NestedDissection`], and the random draws for the sampled orders;
+/// one seed gives one decomposition. The ranked orders
+/// ([`Order::MinFillRanked`], [`Order::MinFillWeighted`], [`Order::Ranked`])
+/// and the cardinality-search orders ([`Order::MinimalTriangulation`],
+/// [`Order::MaximumCardinality`]) ignore `seed`. Any per-vertex `weights` or
+/// `ranks` slice carried by `order` must have one entry per vertex of `graph`.
 ///
 /// `soft_budget`, measured from before preprocessing, sets two cutoffs.
-/// Deterministic min-fill and min-degree switch to cheaper stale-heap scoring
-/// at the first cutoff. Sampled orders and nested dissection have no equivalent
-/// cheap mode and continue unchanged. At twice the budget, every order stops
-/// and puts each unfinished residual component in one bag, so a valid result
-/// is always produced without quadratic deadline output. `None` runs to
-/// completion.
+/// Deterministic greedy orders switch to cheaper stale-heap scoring on small
+/// residuals at the first cutoff and stop on large ones; the remaining orders
+/// continue unchanged. At twice the budget, every order stops and puts each
+/// unfinished residual component in one bag, so a valid result is always
+/// produced without quadratic deadline output. `None` runs to completion.
+/// Use [`Prepared::run`] to distinguish a finished run from
+/// [`RunOutcome::CompletedAtDeadline`].
 ///
 /// # Errors
 ///
-/// Returns an error when a sampled order's weight count differs from the graph
-/// vertex count, or when the budget cannot be represented as a deadline.
+/// Returns an error when an order's weight or rank slice length differs from
+/// the graph vertex count, when [`Order::MinFillWeighted`] weights are zero
+/// or sum to at least `2^32`, or when the budget cannot be represented as a
+/// deadline.
 pub fn decompose(
     graph: &crate::Graph,
     order: Order<'_>,

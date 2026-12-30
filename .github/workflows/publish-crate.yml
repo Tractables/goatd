@@ -35,8 +35,17 @@ jobs:
       # version the crates carry before anything is uploaded.
       - name: Check release versions
         env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: .github/scripts/check-versions.sh "$TAG"
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            case "$INPUT_REF" in
+              refs/tags/*) tag="${INPUT_REF#refs/tags/}" ;;
+              v*) tag="$INPUT_REF" ;;
+            esac
+          fi
+          .github/scripts/check-versions.sh "$tag"
 
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth

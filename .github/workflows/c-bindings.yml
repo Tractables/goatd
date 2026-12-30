@@ -4,8 +4,8 @@ name: C bindings
 # and third-party notices into a per-platform archive and attaches it to the
 # GitHub release — see release.yml, which does the same job for the CLI
 # binaries. The packaging steps below run on every trigger, including a pull
-# request, so they are proven working before a tag needs them; only the last
-# step, attaching to the release, is gated on the tag.
+# request, so they are proven working before a tag needs them; only the final
+# job, attaching to the release, is gated on the tag and carries `contents: write`.
 
 on:
   push:
@@ -28,7 +28,7 @@ env:
 jobs:
   c-bindings:
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -106,27 +106,66 @@ jobs:
           test -n "$libs" || { echo "rustc printed no native-static-libs note"; exit 1; }
           echo "NATIVE_STATIC_LIBS=$libs" >> "$GITHUB_ENV"
 
-      - name: Build and run the example (Linux, macOS)
+      # LICENSE and THIRD-PARTY.md travel inside the archive: the vendored
+      # FlowCutter is BSD-2-Clause, and its notice has to accompany the two
+      # libraries it is compiled into. NATIVE-STATIC-LIBS.txt records the
+      # system libraries the static archive needs at link time, which a
+      # consumer cannot guess and which differs per platform (README.md
+      # documents the same command that produces it here).
+      - name: Package the archive (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
           set -eux
           out=bindings/c/target/release
+          name="goatd-c-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp bindings/c/include/goatd.h LICENSE docs/THIRD-PARTY.md "$name"
           case "${{ runner.os }}" in
-            macOS) shared=$out/libgoatd_c.dylib ;;
-            *) shared=$out/libgoatd_c.so ;;
+            macOS) cp "$out/libgoatd_c.dylib" "$name" ;;
+            *) cp "$out/libgoatd_c.so" "$name" ;;
           esac
-          export LD_LIBRARY_PATH="$PWD/$out:${LD_LIBRARY_PATH:-}"
-          export DYLD_LIBRARY_PATH="$PWD/$out:${DYLD_LIBRARY_PATH:-}"
+          cp "$out/libgoatd_c.a" "$name"
+          {
+            echo "System libraries needed when linking libgoatd_c.a statically,"
+            echo "from 'cargo rustc --release -- --print native-static-libs':"
+            echo "$NATIVE_STATIC_LIBS"
+          } > "$name/NATIVE-STATIC-LIBS.txt"
+          tar czf "$name.tar.gz" "$name"
+          rm -rf "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "archive contents:"
+          tar tzf "$name.tar.gz"
 
-          cc -std=c99 -Wall -Wextra -Ibindings/c/include \
-             bindings/c/example/example.c "$shared" \
-             -Wl,-rpath,"$PWD/$out" -o example-shared
-          ./example-shared
+      - name: Build and run the example from the unpacked archive (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -eux
+          name="goatd-c-$TAG-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/unpacked"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          tar xzf "$name.tar.gz" -C "$stage"
+          dir="$stage/$name"
 
-          cc -std=c99 -Wall -Wextra -Ibindings/c/include \
-             bindings/c/example/example.c "$out/libgoatd_c.a" \
-             $NATIVE_STATIC_LIBS -o example-static
-          ./example-static
+          case "${{ runner.os }}" in
+            macOS)
+              otool -D "$dir/libgoatd_c.dylib" | grep -F '@rpath/libgoatd_c.dylib'
+              ;;
+            *)
+              readelf -d "$dir/libgoatd_c.so" | grep -E 'SONAME.*\[libgoatd_c\.so\]'
+              ;;
+          esac
+
+          unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH
+          cc -std=c99 -Wall -Wextra -I"$dir" \
+             bindings/c/example/example.c \
+             -L"$dir" -lgoatd_c -Wl,-rpath,"$dir" -o "$stage/example-shared"
+          "$stage/example-shared"
+
+          cc -std=c99 -Wall -Wextra -I"$dir" \
+             bindings/c/example/example.c "$dir/libgoatd_c.a" \
+             $NATIVE_STATIC_LIBS -o "$stage/example-static"
+          "$stage/example-static"
 
       # cl.exe is not on PATH until vcvars has run, and vswhere finds the
       # installation without hard-coding the Visual Studio edition. /MD
@@ -153,24 +192,24 @@ jobs:
       # cover the option checks and the array checks it does not reach. Once,
       # on Linux: neither depends on the platform.
       - name: Test
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: runner.os == 'Linux'
         working-directory: bindings/c
         run: cargo test --release
 
       - name: Check formatting
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: runner.os == 'Linux'
         working-directory: bindings/c
         run: cargo fmt --check
 
       - name: Lint
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: runner.os == 'Linux'
         working-directory: bindings/c
         run: cargo clippy --release --all-targets -- -D warnings
 
       # The committed header is what consumers compile against, so a change to
       # src/lib.rs that is not regenerated has to fail here rather than ship.
       - name: Check the committed header against cbindgen
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: runner.os == 'Linux'
         run: |
           cargo install cbindgen --version "$CBINDGEN_VERSION" --locked
           cbindgen --config bindings/c/cbindgen.toml --crate goatd-c \
@@ -189,35 +228,6 @@ jobs:
           name: goatd-h
           path: ${{ runner.temp }}/goatd.h
           if-no-files-found: ignore
-
-      # LICENSE and THIRD-PARTY.md travel inside the archive: the vendored
-      # FlowCutter is BSD-2-Clause, and its notice has to accompany the two
-      # libraries it is compiled into. NATIVE-STATIC-LIBS.txt records the
-      # system libraries the static archive needs at link time, which a
-      # consumer cannot guess and which differs per platform (README.md
-      # documents the same command that produces it here).
-      - name: Package the archive (Linux, macOS)
-        if: runner.os != 'Windows'
-        run: |
-          set -eux
-          out=bindings/c/target/release
-          name="goatd-c-$TAG-${{ matrix.target }}"
-          mkdir "$name"
-          cp bindings/c/include/goatd.h LICENSE docs/THIRD-PARTY.md "$name"
-          case "${{ runner.os }}" in
-            macOS) cp "$out/libgoatd_c.dylib" "$name" ;;
-            *) cp "$out/libgoatd_c.so" "$name" ;;
-          esac
-          cp "$out/libgoatd_c.a" "$name"
-          {
-            echo "System libraries needed when linking libgoatd_c.a statically,"
-            echo "from 'cargo rustc --release -- --print native-static-libs':"
-            echo "$NATIVE_STATIC_LIBS"
-          } > "$name/NATIVE-STATIC-LIBS.txt"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          echo "archive contents:"
-          tar tzf "$name.tar.gz"
 
       - name: Package the archive (Windows)
         if: runner.os == 'Windows'
@@ -238,10 +248,37 @@ jobs:
           echo "archive contents:"
           7z l "$name.zip"
 
+      - name: Upload the archive for release attachment
+        if: env.IS_RELEASE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: goatd-c-${{ matrix.target }}
+          path: |
+            goatd-c-${{ env.TAG }}-${{ matrix.target }}.tar.gz*
+            goatd-c-${{ env.TAG }}-${{ matrix.target }}.zip*
+
+  # Only for a version tag or a manual dispatch naming a tag, and only once
+  # every platform's archive has been built and tested. Keeping `contents: write`
+  # on this job alone keeps pull requests and main builds read-only.
+  attach:
+    needs: c-bindings
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: goatd-c-*
+          merge-multiple: true
+          path: archives
+
       # `--clobber` so re-running a job replaces its assets instead of
       # failing on the leftovers of the previous attempt.
       - name: Attach to the release
-        if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" goatd-c-"$TAG"-${{ matrix.target }}.* --clobber
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          gh release upload "$tag" archives/goatd-c-"$tag"-* --clobber -R "$GITHUB_REPOSITORY"

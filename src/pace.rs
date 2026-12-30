@@ -170,18 +170,31 @@ impl TreeDecomposition {
             }
             write_line(&mut out, &mut line)?;
         }
+        let mut written_edges = 0usize;
         for (i, nbs) in self.adj.iter().enumerate() {
             for &j in nbs {
                 if i < j {
                     write_pair_line(&mut out, &mut line, i + 1, j + 1)?;
+                    written_edges += 1;
                 }
             }
         }
-        let forest = self
-            .rooted_forest([])
-            .expect("an empty root list names no bag out of range");
-        for roots in forest.component_roots().windows(2) {
-            write_pair_line(&mut out, &mut line, roots[0] + 1, roots[1] + 1)?;
+        if written_edges + 1 == self.bags.len() {
+            debug_assert_eq!(
+                self.rooted_forest([])
+                    .expect("an empty root list names no bag out of range")
+                    .component_roots()
+                    .len(),
+                1,
+                "an acyclic bag forest with bags.len() - 1 edges is one tree",
+            );
+        } else {
+            let forest = self
+                .rooted_forest([])
+                .expect("an empty root list names no bag out of range");
+            for roots in forest.component_roots().windows(2) {
+                write_pair_line(&mut out, &mut line, roots[0] + 1, roots[1] + 1)?;
+            }
         }
         Ok(())
     }
@@ -426,15 +439,24 @@ fn check_parsed_td(
             bags.len()
         )));
     }
-    if let Some((_, (bag_id, _))) = bags
-        .iter()
-        .enumerate()
-        .find(|(position, (bag_id, _))| *bag_id != *position)
+    if let Some(bag_id) = bags
+        .windows(2)
+        .find_map(|pair| (pair[0].0 == pair[1].0).then_some(pair[0].0))
     {
         return Err(Error::Parse(format!(
             "bag {} is defined more than once; each of the {num_bags} declared bags is \
              defined once",
             bag_id + 1
+        )));
+    }
+    if let Some((position, _)) = bags
+        .iter()
+        .enumerate()
+        .find(|(position, (bag_id, _))| *bag_id != *position)
+    {
+        return Err(Error::Parse(format!(
+            "bag {} is missing; each of the {num_bags} declared bags is defined once",
+            position + 1
         )));
     }
     let actual_max_bag_size = bags

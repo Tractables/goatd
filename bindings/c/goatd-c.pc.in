@@ -8,7 +8,8 @@ Description: C API for goatd, a tree-decomposition library
 URL: https://github.com/Tractables/goatd
 Version: @VERSION@
 Libs: -L${libdir} -lgoatd_c
-# Only a static link needs these: the C++ runtime the vendored FlowCutter is
-# compiled against. On macOS it is -lc++.
-Libs.private: -lstdc++
+# Only a static link needs these: the C++ runtime and system libraries listed
+# in NATIVE-STATIC-LIBS.txt in a release archive, or printed by
+# `cargo rustc --release --manifest-path bindings/c/Cargo.toml -- --print native-static-libs`.
+Libs.private: @LIBS_PRIVATE@
 Cflags: -I${includedir}

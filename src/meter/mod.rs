@@ -87,7 +87,12 @@ pub fn units_spent() -> u64 {
     SPENT.with(Cell::get)
 }
 
-/// The wall clock when unarmed; otherwise `epoch + charged work`.
+/// The wall clock when unarmed; otherwise `epoch` plus whole milliseconds of
+/// charged work since [`arm`].
+///
+/// While armed, elapsed units are quantized by integer division
+/// (`units / UNITS_PER_MS`), truncating sub-millisecond remainders toward zero,
+/// and saturated to the platform's [`Instant`] range.
 pub fn now() -> Instant {
     match EPOCH.with(Cell::get) {
         None => Instant::now(),

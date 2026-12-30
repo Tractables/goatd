@@ -235,3 +235,84 @@ fn a_completion_is_declined_above_the_vertex_cap() {
         "the size itself must not overflow into a small one",
     );
 }
+
+#[test]
+fn common_neighbourhood_symmetry_matches_full_scan_across_word_boundaries() {
+    use std::cmp::Ordering;
+
+    fn full_scan(graph: &super::Rows, left: usize, right: usize) -> (u64, Option<(usize, usize)>) {
+        let mut common = Vec::new();
+        super::intersect(graph.row(left), graph.row(right), &mut common);
+        let size = common.len() as u64;
+        for &member in &common {
+            let index = member as usize;
+            let block = index / 64;
+            let mut below = None;
+            let mut missing = None;
+            for &other_u32 in &common {
+                let other = other_u32 as usize;
+                if other == index || graph.contains(index, other) {
+                    continue;
+                }
+                match (other / 64).cmp(&block) {
+                    Ordering::Less => {
+                        below.get_or_insert(other);
+                    }
+                    Ordering::Equal => {
+                        missing = Some(other);
+                        break;
+                    }
+                    Ordering::Greater => {
+                        missing = below.or(Some(other));
+                        break;
+                    }
+                }
+            }
+            if let Some(other) = missing.or(below) {
+                return (size, Some((index, other)));
+            }
+        }
+        (size, None)
+    }
+
+    for seed in 0..8u64 {
+        let graph = random_graph(140, 4, seed);
+        let rows = super::Rows::of(&graph);
+        let mut common = Vec::new();
+        for &(u, v) in graph.edges().iter().step_by(7) {
+            let actual = super::common_neighbourhood_is_clique(
+                &rows,
+                u as usize,
+                v as usize,
+                &mut common,
+                None,
+            );
+            let expected = full_scan(&rows, u as usize, v as usize);
+            assert_eq!(actual, expected, "seed={seed} edge=({u}, {v})");
+        }
+    }
+}
+
+#[test]
+fn write_without_vertex_matches_naive_drop_across_reuse() {
+    let graph = random_graph(40, 5, 17);
+    let rows = super::Rows::of(&graph);
+    let mut reused = super::Rows::default();
+    for dropped in [0usize, 1, 19, 38, 39, 13, 0] {
+        rows.write_without_vertex(dropped, &mut reused);
+        let expected: Vec<Vec<u32>> = rows
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != dropped)
+            .map(|(_, row)| {
+                row.iter()
+                    .copied()
+                    .filter(|&o| o as usize != dropped)
+                    .map(|o| o - u32::from(o as usize > dropped))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(reused.rows, expected, "dropped={dropped}");
+    }
+}

@@ -81,13 +81,19 @@ fn units_convert_to_milliseconds() {
 
 #[test]
 fn an_absurd_charge_does_not_overflow_the_clock() {
-    let epoch = Instant::now();
-    let _guard = arm(epoch);
-    charge(u64::MAX);
-    let reading = now();
+    // Saturating `SPENT` at `u64::MAX` affects later meter checks on the same
+    // thread, so isolate this test on a dedicated thread.
+    std::thread::spawn(|| {
+        let epoch = Instant::now();
+        let _guard = arm(epoch);
+        charge(u64::MAX);
+        let reading = now();
 
-    assert!(reading >= epoch);
-    if let Some(one_year_later) = epoch.checked_add(Duration::from_secs(365 * 24 * 60 * 60)) {
-        assert!(reading >= one_year_later);
-    }
+        assert!(reading >= epoch);
+        if let Some(one_year_later) = epoch.checked_add(Duration::from_secs(365 * 24 * 60 * 60)) {
+            assert!(reading >= one_year_later);
+        }
+    })
+    .join()
+    .expect("saturation test thread panicked");
 }

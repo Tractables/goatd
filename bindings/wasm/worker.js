@@ -11,13 +11,13 @@ Promise.resolve().then(() => {
   postMessage({ ready: true });
 }).catch(failure => postMessage({ loadError: String(failure) }));
 
-onmessage = event => {
-  const { graph, order, seed, budget } = event.data;
+globalThis.onmessage = event => {
+  const { id, graph, order, seed, budget } = event.data;
   try {
     const started = performance.now();
     const td = goatdRuntime.decompose(solver, graph, order, seed, budget);
-    postMessage({ td, elapsed: performance.now() - started });
+    postMessage({ id, td, elapsed: performance.now() - started });
   } catch (failure) {
-    postMessage({ error: String(failure) });
+    postMessage({ id, error: String(failure) });
   }
 };

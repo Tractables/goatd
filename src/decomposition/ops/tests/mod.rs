@@ -39,7 +39,7 @@ fn breaking_out_of_a_bag_walk_leaves_the_bags_beyond_it_unreached() {
     let adj = vec![vec![1], vec![0, 2], vec![1, 3], vec![2]];
 
     let mut visited = Vec::new();
-    let parent = walk_bag_forest(&adj, [0], |bag, _| {
+    let parent = walk_bag_forest(&adj, [0], |bag, _, _| {
         visited.push(bag);
         if bag == 2 {
             ControlFlow::Break(())
@@ -370,4 +370,86 @@ fn small_bags_inside_a_large_one_are_contracted_into_it() {
     let td = make_td(bags, edges);
     let plan = td.subsumed_bag_compaction();
     assert_eq!(plan.total_bag_size(), 2_000 + 500 * 2);
+}
+
+#[test]
+fn project_bags_where_handles_deep_empty_chain_and_matches_ancestor_walk() {
+    // A broom of 1 kept root, 10,000 empty chain bags, and 10,000 kept leaves:
+    // walking ancestors per leaf would take 10^8 steps; top-down reattachment
+    // takes O(bags) and connects every leaf directly to bag 0 in order.
+    let chain = 10_000usize;
+    let leaves = 10_000usize;
+    let total = 1 + chain + leaves;
+    let mut bags = Vec::with_capacity(total);
+    let mut edges = Vec::with_capacity(total - 1);
+    bags.push(vec![0u32, 1]);
+    for i in 1..=chain {
+        bags.push(vec![1u32]);
+        edges.push((i - 1, i));
+    }
+    for j in 0..leaves {
+        let id = 1 + chain + j;
+        bags.push(vec![0u32, 1]);
+        edges.push((chain, id));
+    }
+    let td = make_td_for(2, bags, edges);
+    let projected = project_bags_where(&td, |v| v == 0).expect("root and leaves survive");
+    assert_eq!(projected.bags.len(), 1 + leaves);
+    assert_eq!(projected.adj[0], (1..=leaves).collect::<Vec<_>>());
+    for neighbours in &projected.adj[1..] {
+        assert_eq!(neighbours, &[0]);
+    }
+
+    // Differential check against the direct ancestor walk on a multi-component
+    // forest with empty roots, branching empty regions, and out-of-order ids.
+    let forest_bags = vec![
+        vec![9u32], // 0: empty component root
+        vec![0, 9], // 1: kept
+        vec![9],    // 2: dropped
+        vec![9],    // 3: dropped
+        vec![1, 9], // 4: kept
+        vec![2, 9], // 5: kept
+        vec![9],    // 6: empty second-component root
+        vec![3, 9], // 7: kept
+        vec![9],    // 8: dropped
+        vec![4, 9], // 9: kept
+        vec![5, 9], // 10: kept
+    ];
+    let forest_edges = vec![
+        (0, 2),
+        (2, 1),
+        (2, 3),
+        (3, 4),
+        (1, 5),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (6, 10),
+    ];
+    let forest = make_td_for(10, forest_bags, forest_edges);
+    let actual = project_bags_where(&forest, |v| v != 9).expect("kept bags exist");
+
+    let n = forest.bags.len();
+    let non_empty: Vec<usize> = (0..n)
+        .filter(|&i| forest.bags[i].vertices.iter().any(|&v| v != 9))
+        .collect();
+    let mut old_to_new = vec![None; n];
+    for (new_i, &old_i) in non_empty.iter().enumerate() {
+        old_to_new[old_i] = Some(new_i);
+    }
+    let parent = walk_bag_forest(&forest.adj, 0..n, |_, _, _| ControlFlow::Continue(()));
+    let mut expected_adj = vec![Vec::new(); non_empty.len()];
+    for &old_i in &non_empty {
+        let new_i = old_to_new[old_i].unwrap();
+        let mut anc = parent[old_i];
+        while let Some(old_anc) = anc {
+            if let Some(new_j) = old_to_new[old_anc] {
+                expected_adj[new_i].push(new_j);
+                expected_adj[new_j].push(new_i);
+                break;
+            }
+            anc = parent[old_anc];
+        }
+    }
+    assert_eq!(actual.adj, expected_adj);
 }

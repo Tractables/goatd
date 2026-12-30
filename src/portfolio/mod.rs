@@ -1369,7 +1369,9 @@ fn run_bipartite_lift(
     };
 
     // The stage needs a budget to take a share of, and a graph to colour.
-    let (Some(edge_factor), Some(soft_budget)) = (config.bipartite_lift, config.soft_budget) else {
+    let (Some(edge_factor), Some(soft_budget)) =
+        (config.bipartite_lift.map(|f| f.0), config.soft_budget)
+    else {
         return Ok(());
     };
     if graph.num_vertices() == 0 {
@@ -1423,7 +1425,7 @@ fn run_bipartite_lift(
     // stands for the search over it. A graph that is large for this window is
     // refused here, and the share stays with the rest of the schedule; the same
     // graph under a longer window is not.
-    let affordable = config.bipartite_lift_rate * share.as_millis() as f64;
+    let affordable = config.bipartite_lift_rate.0 * share.as_millis() as f64;
     let cheapest = (graph.edges().len() + sides[0].2.work()) as f64;
     if cheapest > affordable {
         give_up(trace);
@@ -2067,7 +2069,7 @@ fn run_sampling_phase(
                 StageBudget::new(
                     elapsed.saturating_sub(cardinality_search_cost),
                     restart_deadline.map(remaining),
-                    config.hedge_reserve,
+                    config.hedge_reserve.0,
                 )
             });
             if stage_index > 0 {
@@ -2485,6 +2487,7 @@ fn run_closing_stages(
             .candidates
             .bag_pool()
             .and_then(|pool| decomposition::local_merge(pool, graph, start, seed, pooled_end));
+        prepared.candidates.drop_bag_pool();
         // Nothing comes back where the stage did not beat the answer it started
         // from, where its share ran out, or where the search would have held
         // more than its cap allows.
@@ -2497,6 +2500,9 @@ fn run_closing_stages(
             found,
         );
     }
+    // No stage after `local_merge` reads the bag pool, so drop it before
+    // `RelativeFill` and final reinsertion push their candidates.
+    prepared.candidates.drop_bag_pool();
     if prepared.prebuilt.num_active() > 0
         && initial
             .fill_pass_cost
@@ -2622,8 +2628,9 @@ fn less_reserve(
 /// The share of the window the final vertex reinsertion is given: its share
 /// outright, where the graph is small enough for it to matter. A rebuild's
 /// search scans every vertex once per step, `n²` units, so a share that would
-/// not hold 64 such searches is not taken from the stages before it; on a
-/// tight window the reserve would reach the soft deadline and nothing moves.
+/// not hold 8 such searches (64 in the whole window) is not taken from the
+/// stages before it; on a tight window the reserve would reach the soft
+/// deadline and nothing moves.
 fn reinsertion_reserve(
     graph: &Graph,
     started: Instant,

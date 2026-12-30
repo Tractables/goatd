@@ -29,7 +29,7 @@ fn refused(options: &GoatdOptions, what: &str) {
 
 #[test]
 fn the_defaults_are_accepted() {
-    check_options(&goatd_options_default()).expect("the defaults are min-fill");
+    check_options(&goatd_options_default()).expect("the defaults are the portfolio");
 }
 
 #[test]
@@ -194,6 +194,87 @@ fn a_decomposition_with_no_bags_reads_back_empty() {
 }
 
 #[test]
+fn huge_bag_count_is_rejected_without_panicking() {
+    let offsets = [0usize];
+    let td = GoatdDecomposition {
+        num_bags: usize::MAX,
+        bag_offsets: offsets.as_ptr(),
+        ..GoatdDecomposition::empty()
+    };
+    let status = unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const td) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("num_bags"), "{}", last_error());
+}
+
+#[test]
+fn counts_exceeding_slice_byte_limit_are_rejected() {
+    let offsets = [0usize];
+    let vertices = [0u32];
+    let tree_edges = [0usize];
+    let edges = [0u32, 1];
+    let weights = [1u32];
+
+    let max_usize_len = (isize::MAX as usize) / core::mem::size_of::<usize>();
+    let max_u32_len = (isize::MAX as usize) / core::mem::size_of::<u32>();
+
+    // `num_bags + 1` does not overflow `usize`, but exceeds `isize::MAX` bytes.
+    let too_many_bags = GoatdDecomposition {
+        num_bags: max_usize_len,
+        bag_offsets: offsets.as_ptr(),
+        ..GoatdDecomposition::empty()
+    };
+    let status = unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const too_many_bags) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("num_bags"), "{}", last_error());
+
+    // Last offset asks for more `u32` vertices than `isize::MAX` bytes can hold.
+    let huge_offsets = [0usize, max_u32_len + 1];
+    let too_many_vertices = GoatdDecomposition {
+        num_bags: 1,
+        bag_offsets: huge_offsets.as_ptr(),
+        bag_vertices: vertices.as_ptr(),
+        ..GoatdDecomposition::empty()
+    };
+    let status = unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const too_many_vertices) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("bag_vertices"), "{}", last_error());
+
+    // `2 * num_tree_edges` fits in `usize`, but exceeds `isize::MAX` bytes.
+    let too_many_tree_edges = GoatdDecomposition {
+        num_tree_edges: (max_usize_len / 2) + 1,
+        tree_edges: tree_edges.as_ptr(),
+        ..GoatdDecomposition::empty()
+    };
+    let status = unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const too_many_tree_edges) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("num_tree_edges"), "{}", last_error());
+
+    // `2 * num_edges` fits in `usize`, but exceeds `isize::MAX` bytes.
+    let mut td = GoatdDecomposition::empty();
+    let defaults = goatd_options_default();
+    let status = unsafe {
+        goatd_decompose(
+            2,
+            edges.as_ptr(),
+            (max_u32_len / 2) + 1,
+            &raw const defaults,
+            &raw mut td,
+        )
+    };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("num_edges"), "{}", last_error());
+
+    // `tie_weights_len` exceeds `isize::MAX` bytes.
+    let mut opt = options(GOATD_ORDER_MIN_FILL);
+    opt.sample_ties = true;
+    opt.tie_weights = weights.as_ptr();
+    opt.tie_weights_len = max_u32_len + 1;
+    let status = unsafe { goatd_decompose(2, edges.as_ptr(), 1, &raw const opt, &raw mut td) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("tie_weights_len"), "{}", last_error());
+}
+
+#[test]
 fn flattening_and_reading_back_gives_the_same_decomposition() {
     let graph = graph();
     let td = eliminate(&graph, Order::MinFill, 0, None).expect("a path decomposes");
@@ -314,6 +395,154 @@ fn the_shape_numbers_describe_the_arrays_beside_them() {
     assert_eq!(td.max_separator, shared as u32);
 
     unsafe { goatd_decomposition_free(&raw mut td) };
+}
+
+#[test]
+fn validate_rejects_invalid_decompositions() {
+    let edges = PATH_EDGES;
+
+    // Covers all four vertices in a tree, but misses edge (1, 2).
+    let offsets = [0usize, 2, 4];
+    let vertices = [0u32, 1, 2, 3];
+    let tree_edges = [0usize, 1];
+    let missing_edge = described(&offsets, &vertices, &tree_edges);
+    let status = unsafe { goatd_validate(4, edges.as_ptr(), 3, &raw const missing_edge) };
+    assert_eq!(
+        status,
+        GOATD_ERROR_INVALID_DECOMPOSITION,
+        "{}",
+        last_error()
+    );
+    assert!(last_error().contains("edge (1, 2)"), "{}", last_error());
+
+    // Covers every vertex and edge in a tree, but breaks running intersection
+    // for vertex 0 (present in bags 0 and 2, absent from bag 1 between them).
+    let rip_offsets = [0usize, 2, 4, 7];
+    let rip_vertices = [0u32, 1, 1, 2, 0, 2, 3];
+    let rip_tree_edges = [0usize, 1, 1, 2];
+    let bad_rip = described(&rip_offsets, &rip_vertices, &rip_tree_edges);
+    let status = unsafe { goatd_validate(4, edges.as_ptr(), 3, &raw const bad_rip) };
+    assert_eq!(
+        status,
+        GOATD_ERROR_INVALID_DECOMPOSITION,
+        "{}",
+        last_error()
+    );
+    assert!(last_error().contains("vertex 0"), "{}", last_error());
+}
+
+#[test]
+fn refinement_runs_end_to_end_on_a_non_portfolio_order() {
+    let edges = PATH_EDGES;
+    let mut opt = options(GOATD_ORDER_MIN_FILL);
+    opt.refine = true;
+    opt.budget_ms = 200;
+    let mut td = GoatdDecomposition::empty();
+    let status = unsafe { goatd_decompose(4, edges.as_ptr(), 3, &raw const opt, &raw mut td) };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.treewidth, 1);
+    assert_eq!(
+        unsafe { goatd_validate(4, edges.as_ptr(), 3, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+}
+
+#[test]
+fn sampled_tie_breaking_succeeds_with_weights_and_uniform_fallback() {
+    let edges = PATH_EDGES;
+    let weights = [4u32, 1, 2, 3];
+    let mut weighted = options(GOATD_ORDER_MIN_FILL);
+    weighted.sample_ties = true;
+    weighted.tie_weights = weights.as_ptr();
+    weighted.tie_weights_len = weights.len();
+    let mut td = GoatdDecomposition::empty();
+    let status = unsafe { goatd_decompose(4, edges.as_ptr(), 3, &raw const weighted, &raw mut td) };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.treewidth, 1);
+    assert_eq!(
+        unsafe { goatd_validate(4, edges.as_ptr(), 3, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+
+    let mut uniform = options(GOATD_ORDER_MIN_DEGREE);
+    uniform.sample_ties = true;
+    let status = unsafe { goatd_decompose(4, edges.as_ptr(), 3, &raw const uniform, &raw mut td) };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(
+        unsafe { goatd_validate(4, edges.as_ptr(), 3, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+}
+
+#[test]
+fn empty_graph_decomposes_and_validates() {
+    let defaults = goatd_options_default();
+    let mut td = GoatdDecomposition::empty();
+    let status =
+        unsafe { goatd_decompose(0, std::ptr::null(), 0, &raw const defaults, &raw mut td) };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.num_vertices, 0);
+    assert_eq!(td.num_bags, 0);
+    assert_eq!(td.num_tree_edges, 0);
+    assert_eq!(td.treewidth, 0);
+    assert_eq!(td.max_separator, 0);
+    assert_eq!(td.bag_mass.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(
+        unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+}
+
+#[test]
+fn out_is_untouched_when_decompose_fails() {
+    let sentinel_offsets = [0usize, 1];
+    let sentinel_vertices = [7u32];
+    let sentinel_tree_edges = [0usize, 0];
+    let mut td = GoatdDecomposition {
+        num_vertices: 77,
+        num_bags: 5,
+        bag_offsets: sentinel_offsets.as_ptr(),
+        bag_vertices: sentinel_vertices.as_ptr(),
+        num_tree_edges: 4,
+        tree_edges: sentinel_tree_edges.as_ptr(),
+        treewidth: 9,
+        max_separator: 3,
+        bag_mass: 4.5,
+    };
+
+    let mut bad_opt = goatd_options_default();
+    bad_opt.steps = 10;
+    let status =
+        unsafe { goatd_decompose(4, PATH_EDGES.as_ptr(), 3, &raw const bad_opt, &raw mut td) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT);
+
+    let bad_edges = [0u32, 99];
+    let defaults = goatd_options_default();
+    let status =
+        unsafe { goatd_decompose(4, bad_edges.as_ptr(), 1, &raw const defaults, &raw mut td) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT);
+
+    assert_eq!(td.num_vertices, 77);
+    assert_eq!(td.num_bags, 5);
+    assert_eq!(td.bag_offsets, sentinel_offsets.as_ptr());
+    assert_eq!(td.bag_vertices, sentinel_vertices.as_ptr());
+    assert_eq!(td.num_tree_edges, 4);
+    assert_eq!(td.tree_edges, sentinel_tree_edges.as_ptr());
+    assert_eq!(td.treewidth, 9);
+    assert_eq!(td.max_separator, 3);
+    assert_eq!(td.bag_mass.to_bits(), 4.5_f64.to_bits());
 }
 
 #[test]

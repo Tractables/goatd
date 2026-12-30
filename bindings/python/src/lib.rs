@@ -39,23 +39,24 @@ impl Graph {
     /// either orientation and any order. Self-loops are dropped and a repeated
     /// undirected edge is kept once.
     #[new]
-    fn new(num_vertices: u32, edges: Vec<(u32, u32)>) -> PyResult<Self> {
-        goatd::Graph::try_new(num_vertices, edges)
+    fn new(py: Python<'_>, num_vertices: u32, edges: Vec<(u32, u32)>) -> PyResult<Self> {
+        py.detach(|| goatd::Graph::try_new(num_vertices, edges))
             .map(|inner| Self { inner })
             .map_err(py_error)
     }
 
     /// Read a PACE `.gr` graph.
     #[staticmethod]
-    fn from_gr(text: &str) -> PyResult<Self> {
-        goatd::Graph::from_gr(text)
+    fn from_gr(py: Python<'_>, text: &str) -> PyResult<Self> {
+        py.detach(|| goatd::Graph::from_gr(text))
             .map(|inner| Self { inner })
             .map_err(py_error)
     }
 
     /// Render as a PACE `.gr` graph, whose vertices are 1-indexed.
-    fn to_gr(&self) -> String {
-        self.inner.to_gr()
+    fn to_gr(&self, py: Python<'_>) -> String {
+        let inner = &self.inner;
+        py.detach(|| inner.to_gr())
     }
 
     /// Number of vertices, with ids `0..num_vertices`.
@@ -93,8 +94,14 @@ impl TreeDecomposition {
     /// vertices of each bag; `edges` are undirected pairs of positions in
     /// `bags`.
     #[new]
-    fn new(graph: &Graph, bags: Vec<Vec<u32>>, edges: Vec<(usize, usize)>) -> PyResult<Self> {
-        goatd::TreeDecomposition::new(&graph.inner, bags, edges)
+    fn new(
+        py: Python<'_>,
+        graph: &Graph,
+        bags: Vec<Vec<u32>>,
+        edges: Vec<(usize, usize)>,
+    ) -> PyResult<Self> {
+        let graph = &graph.inner;
+        py.detach(|| goatd::TreeDecomposition::new(graph, bags, edges))
             .map(|inner| Self { inner })
             .map_err(py_error)
     }
@@ -102,16 +109,17 @@ impl TreeDecomposition {
     /// Read a PACE `.td` decomposition. The text carries no graph, so call
     /// `validate` to check the result against the graph it should decompose.
     #[staticmethod]
-    fn from_td(text: &str) -> PyResult<Self> {
-        goatd::TreeDecomposition::from_td(text)
+    fn from_td(py: Python<'_>, text: &str) -> PyResult<Self> {
+        py.detach(|| goatd::TreeDecomposition::from_td(text))
             .map(|inner| Self { inner })
             .map_err(py_error)
     }
 
     /// Render as a PACE `.td` decomposition, whose bags and vertices are
     /// 1-indexed.
-    fn to_td(&self) -> String {
-        self.inner.to_td()
+    fn to_td(&self, py: Python<'_>) -> String {
+        let inner = &self.inner;
+        py.detach(|| inner.to_td())
     }
 
     /// Number of vertices in the graph this decomposition was built for.
@@ -168,8 +176,10 @@ impl TreeDecomposition {
 
     /// Check that this is a tree decomposition of `graph`, raising `Error`
     /// with the first violation found.
-    fn validate(&self, graph: &Graph) -> PyResult<()> {
-        self.inner.validate(&graph.inner).map_err(py_error)
+    fn validate(&self, py: Python<'_>, graph: &Graph) -> PyResult<()> {
+        let inner = &self.inner;
+        let graph = &graph.inner;
+        py.detach(|| inner.validate(graph)).map_err(py_error)
     }
 
     fn __repr__(&self) -> String {

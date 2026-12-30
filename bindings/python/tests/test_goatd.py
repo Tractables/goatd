@@ -145,6 +145,8 @@ def test_refinement():
     # so the pass still has cuts to look for after it.
     small = goatd.Graph(*CHORDED_CYCLE)
     check(goatd.decompose(small, order="portfolio", refine=True), small)
+    with pytest.raises(ValueError, match="budget_ms"):
+        goatd.refine_with_flowcutter(td, graph, budget_ms=0)
 
 
 def test_weighted_ties():
@@ -158,6 +160,20 @@ def test_weighted_ties():
         seed=7,
     )
     check(td, graph)
+
+
+@pytest.mark.parametrize("order", ["minfill", "mindegree"])
+def test_uniform_sampled_ties(order):
+    graph = goatd.Graph(*grid(5))
+    td = goatd.decompose(graph, order=order, ties="sample", seed=7)
+    check(td, graph)
+
+
+@pytest.mark.parametrize("order", ["minfill", "mindegree"])
+def test_wrong_length_weights_raises_goatd_error(order):
+    graph = goatd.Graph(*CHORDED_CYCLE)
+    with pytest.raises(goatd.Error):
+        goatd.decompose(graph, order=order, ties="sample", weights=[1, 2])
 
 
 def test_step_budget_repeats():
@@ -199,6 +215,28 @@ def test_library_errors_raise_goatd_error():
         goatd.TreeDecomposition.from_td("not a decomposition")
 
 
+def test_validate_rejects_invalid_decomposition():
+    chorded = goatd.Graph(*CHORDED_CYCLE)
+    td = goatd.TreeDecomposition(chorded, [[0, 1, 2], [0, 2, 3]], [(0, 1)])
+    # Edge (1, 3) is missing from both bags.
+    k4 = goatd.Graph(4, CHORDED_CYCLE[1] + [(1, 3)])
+    with pytest.raises(goatd.Error):
+        td.validate(k4)
+
+    # A valid 2-vertex decomposition fails validation against a 3-vertex graph.
+    two_vertex_td = goatd.TreeDecomposition.from_td("s td 1 2 2\nb 1 1 2\n")
+    k3 = goatd.Graph(3, [(0, 1), (1, 2), (0, 2)])
+    with pytest.raises(goatd.Error):
+        two_vertex_td.validate(k3)
+
+    # Graph-independent violations (like a disconnected vertex) are rejected
+    # when parsing `.td` text.
+    with pytest.raises(goatd.Error):
+        goatd.TreeDecomposition.from_td(
+            "s td 3 2 3\nb 1 1 2\nb 2 2 3\nb 3 1 3\n1 2\n2 3\n"
+        )
+
+
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
@@ -207,6 +245,7 @@ def test_library_errors_raise_goatd_error():
         ({"order": "minfill", "steps": 10}, ("steps", "minfill")),
         ({"order": "minfill", "weights": [1, 1, 1, 1]}, ("weights", "sample")),
         ({"order": "flowcutter", "steps": 10, "budget_ms": 10}, ("steps", "budget_ms")),
+        ({"order": "flowcutter", "steps": 0}, ("steps",)),
         ({"order": "minfill", "ties": "salt"}, ("ties", "sample")),
         ({"order": "chordal"}, ("order", "minfill")),
         ({"budget_ms": 0}, ("budget_ms",)),
@@ -238,14 +277,130 @@ def test_threads_decompose_concurrently():
         assert td.treewidth >= 8
 
 
-def test_decompose_stub_matches_runtime_defaults():
+def test_threads_flowcutter_portfolio_and_io_concurrently():
+    num_vertices, edges = grid(6)
+    graph = goatd.Graph(num_vertices, edges)
+    gr_text = graph.to_gr()
+
+    def run_flowcutter():
+        g = goatd.Graph.from_gr(gr_text)
+        td = goatd.decompose(g, order="flowcutter", steps=5_000)
+        td_text = td.to_td()
+        reread = goatd.TreeDecomposition.from_td(td_text)
+        reread.validate(g)
+        return td, td_text
+
+    def run_portfolio(seed):
+        g = goatd.Graph(num_vertices, edges)
+        td = goatd.decompose(g, order="portfolio", seed=seed, budget_ms=100)
+        rebuilt = goatd.TreeDecomposition(g, td.bags, td.edges)
+        rebuilt.validate(g)
+        return rebuilt
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fc_futures = [pool.submit(run_flowcutter) for _ in range(4)]
+        pf_futures = [pool.submit(run_portfolio, seed) for seed in range(4)]
+        fc_results = [future.result() for future in fc_futures]
+        pf_results = [future.result() for future in pf_futures]
+
+    td_texts = [text for _, text in fc_results]
+    for td, _ in fc_results:
+        check(td, graph)
+        assert td.treewidth >= 6
+    assert len(set(td_texts)) == 1
+
+    for td in pf_results:
+        check(td, graph)
+        assert td.treewidth >= 6
+
+
+def test_stub_matches_runtime_surface():
     import ast
     import inspect
     from pathlib import Path
 
+    def stub_parameters(func, *, drop_self=False):
+        args = func.args
+        assert args.vararg is None and args.kwarg is None
+        positional = list(args.posonlyargs) + list(args.args)
+        kinds = (
+            [inspect.Parameter.POSITIONAL_ONLY] * len(args.posonlyargs)
+            + [inspect.Parameter.POSITIONAL_OR_KEYWORD] * len(args.args)
+        )
+        no_default = len(positional) - len(args.defaults)
+        defaults = [inspect.Parameter.empty] * no_default + [
+            ast.literal_eval(node) for node in args.defaults
+        ]
+        params = [
+            (arg.arg, kind, default, type(default))
+            for arg, kind, default in zip(positional, kinds, defaults, strict=True)
+        ]
+        if drop_self:
+            assert params and params[0][0] == "self"
+            assert params[0][2] is inspect.Parameter.empty
+            params = params[1:]
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+            value = inspect.Parameter.empty if default is None else ast.literal_eval(default)
+            params.append((arg.arg, inspect.Parameter.KEYWORD_ONLY, value, type(value)))
+        return params
+
+    def runtime_parameters(obj, *, drop_self=False):
+        params = list(inspect.signature(obj).parameters.values())
+        if drop_self:
+            assert params and params[0].name == "self"
+            assert params[0].default is inspect.Parameter.empty
+            params = params[1:]
+        return [(p.name, p.kind, p.default, type(p.default)) for p in params]
+
+    def decorator_names(func):
+        return {
+            dec.id if isinstance(dec, ast.Name) else ast.unparse(dec)
+            for dec in func.decorator_list
+        }
+
     stub = ast.parse((Path(__file__).parents[1] / "goatd.pyi").read_text())
-    declaration = next(node for node in stub.body if isinstance(node, ast.FunctionDef)
-                       and node.name == "decompose")
-    signature = inspect.signature(goatd.decompose)
-    for argument, default in zip(declaration.args.kwonlyargs, declaration.args.kw_defaults):
-        assert signature.parameters[argument.arg].default == ast.literal_eval(default)
+
+    top_level = set()
+    functions = {}
+    classes = {}
+    for node in stub.body:
+        if isinstance(node, ast.FunctionDef):
+            top_level.add(node.name)
+            functions[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            top_level.add(node.name)
+            classes[node.name] = node
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            top_level.add(node.target.id)
+
+    assert top_level == set(goatd.__all__)
+    assert set(functions) == {"decompose", "refine_with_flowcutter"}
+    assert set(classes) == {"Error", "Graph", "TreeDecomposition"}
+
+    for name, func in functions.items():
+        assert stub_parameters(func) == runtime_parameters(getattr(goatd, name))
+
+    for class_name in ("Graph", "TreeDecomposition"):
+        cls = getattr(goatd, class_name)
+        class_def = classes[class_name]
+        public_members = set()
+        for item in class_def.body:
+            if not isinstance(item, ast.FunctionDef):
+                continue
+            decorators = decorator_names(item)
+            if item.name == "__init__":
+                assert stub_parameters(item, drop_self=True) == runtime_parameters(cls)
+            elif "property" in decorators:
+                public_members.add(item.name)
+                assert hasattr(cls, item.name)
+                assert not callable(getattr(cls, item.name))
+            elif "staticmethod" in decorators:
+                public_members.add(item.name)
+                assert stub_parameters(item) == runtime_parameters(getattr(cls, item.name))
+            else:
+                public_members.add(item.name)
+                assert stub_parameters(item, drop_self=True) == runtime_parameters(
+                    getattr(cls, item.name), drop_self=True
+                )
+        runtime_members = {name for name in dir(cls) if not name.startswith("_")}
+        assert public_members == runtime_members

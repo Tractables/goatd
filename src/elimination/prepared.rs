@@ -121,8 +121,9 @@ impl<'g> Prepared<'g> {
 
     /// Prepare one graph without the reductions, so that every vertex is
     /// eliminated by the order a run gives: the ranked orders
-    /// ([`Order::MinFillRanked`], [`Order::Ranked`]) then decide every step,
-    /// where the reductions would first eliminate vertices in their own order.
+    /// ([`Order::MinFillRanked`], [`Order::MinFillWeighted`],
+    /// [`Order::Ranked`]) then decide every step, where the reductions would
+    /// first eliminate vertices in their own order.
     pub fn unreduced(graph: &'g Graph) -> Self {
         Self::from_prebuilt(graph, || engine::prebuild_unreduced(graph))
     }
@@ -156,11 +157,17 @@ impl<'g> Prepared<'g> {
     /// Run another order, reusing reductions, cached fill counts and buffers.
     /// The caller retains and ranks completed candidates. Runs are independent:
     /// a previous abort or candidate does not install a width bound for the next.
+    /// Ranked orders ([`Order::MinFillRanked`], [`Order::MinFillWeighted`],
+    /// [`Order::Ranked`]) and cardinality-search orders
+    /// ([`Order::MinimalTriangulation`], [`Order::MaximumCardinality`]) ignore
+    /// `seed`.
     ///
     /// # Errors
-    /// Returns an error for a sampled order with the wrong weight count, a hard
-    /// budget without a soft budget, a hard budget smaller than the soft one,
-    /// or an unrepresentable deadline. Validation happens before changing scratch.
+    /// Returns an error for an order whose weight or rank slice length differs
+    /// from the graph vertex count, for [`Order::MinFillWeighted`] weights that
+    /// are zero or sum to at least `2^32`, for a hard budget without a soft
+    /// budget, for a hard budget smaller than the soft one, or for an
+    /// unrepresentable deadline. Validation happens before changing scratch.
     pub fn run(
         &mut self,
         order: Order<'_>,

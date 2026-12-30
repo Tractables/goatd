@@ -266,10 +266,30 @@ fn reused_storage_drops_the_buckets_a_stopped_run_left_above_the_slots() {
 
     let mut buckets = make_buckets(&mut storage, &weights, &[]);
     assert!(buckets.buckets.overflow.is_empty());
+    assert!(buckets.buckets.slots.is_empty(), "reset clears slots len");
     assert_eq!(buckets.spare_vertices.len(), 2, "both buckets handed back");
     assert_eq!(buckets.minimum(), None);
     buckets.insert(0, dense + 1);
     assert_eq!(buckets.minimum(), Some(dense + 1));
+}
+
+#[test]
+fn reset_clears_slot_length_while_retaining_capacity() {
+    let weights = [1; 4];
+    let mut storage = super::BucketStorage::new();
+    let dense = dense_keys(weights.len());
+    {
+        let _buckets = make_buckets(&mut storage, &weights, &[(0, dense - 1)]);
+    }
+    let cap_before = storage.buckets.slots.capacity();
+    assert!(cap_before >= dense as usize);
+
+    let mut buckets = make_buckets(&mut storage, &weights, &[(0, 2)]);
+    assert_eq!(buckets.buckets.slots.len(), 3);
+    assert_eq!(buckets.buckets.slots.capacity(), cap_before);
+    assert_eq!(buckets.minimum(), Some(2));
+    buckets.remove_vertex(0);
+    assert_eq!(buckets.minimum(), None);
 }
 
 #[test]

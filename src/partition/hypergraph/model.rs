@@ -133,8 +133,9 @@ impl Hypergraph {
         hyperedges: &[Vec<u32>],
         weights: Option<&[u32]>,
     ) -> Self {
+        let total_pins: usize = hyperedges.iter().map(Vec::len).sum();
         let mut hyperedge_offsets = Vec::with_capacity(hyperedges.len() + 1);
-        let mut pins = Vec::new();
+        let mut pins = Vec::with_capacity(total_pins);
         hyperedge_offsets.push(0);
         for hyperedge in hyperedges {
             pins.extend_from_slice(hyperedge);
@@ -146,18 +147,24 @@ impl Hypergraph {
             None => vec![1; hyperedges.len()],
         };
 
-        let mut v_to_he: Vec<Vec<u32>> = vec![Vec::new(); num_vertices];
-        for (hei, he) in hyperedges.iter().enumerate() {
-            for &v in he {
-                v_to_he[v as usize].push(hei as u32);
-            }
+        // Count vertex degrees and scatter hyperedge indices directly into flat
+        // CSR arrays rather than allocating a `Vec` per vertex.
+        let mut vertex_hyperedge_offsets = vec![0u32; num_vertices + 1];
+        for &v in &pins {
+            vertex_hyperedge_offsets[v as usize + 1] += 1;
         }
-        let mut vertex_hyperedge_offsets = Vec::with_capacity(num_vertices + 1);
-        let mut incident_hyperedges = Vec::new();
-        vertex_hyperedge_offsets.push(0);
-        for list in &v_to_he {
-            incident_hyperedges.extend_from_slice(list);
-            vertex_hyperedge_offsets.push(incident_hyperedges.len() as u32);
+        for v in 0..num_vertices {
+            vertex_hyperedge_offsets[v + 1] += vertex_hyperedge_offsets[v];
+        }
+        let mut incident_hyperedges = vec![0u32; pins.len()];
+        let mut cursor = vertex_hyperedge_offsets[..num_vertices].to_vec();
+        for (hei, he) in hyperedges.iter().enumerate() {
+            let hei = hei as u32;
+            for &v in he {
+                let slot = &mut cursor[v as usize];
+                incident_hyperedges[*slot as usize] = hei;
+                *slot += 1;
+            }
         }
 
         Hypergraph {

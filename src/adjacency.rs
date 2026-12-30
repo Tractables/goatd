@@ -28,14 +28,17 @@ impl Adjacency {
         for vertex in 0..vertex_count {
             starts[vertex + 1] += starts[vertex];
         }
-        let mut cursor = starts[..vertex_count].to_vec();
         let mut targets = vec![0u32; graph.edges().len() * 2];
         for &(left, right) in graph.edges() {
-            targets[cursor[left as usize]] = right;
-            cursor[left as usize] += 1;
-            targets[cursor[right as usize]] = left;
-            cursor[right as usize] += 1;
+            let slot = starts[left as usize];
+            targets[slot] = right;
+            starts[left as usize] = slot + 1;
+            let slot = starts[right as usize];
+            targets[slot] = left;
+            starts[right as usize] = slot + 1;
         }
+        starts.copy_within(0..vertex_count, 1);
+        starts[0] = 0;
         Adjacency { starts, targets }
     }
 

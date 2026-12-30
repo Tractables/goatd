@@ -72,8 +72,14 @@ pub(crate) fn local_merge(
     let mut list = List::new(bags_of(start, &adjacency), pool.limits);
     for source in &sources {
         for bag in source {
+            if list.full() {
+                return None;
+            }
             list.add(bag.clone());
         }
+    }
+    if list.full() {
+        return None;
     }
     let mut best = start.clone();
     // The anchors, and for each of them the reach a partner has to lie in, are
@@ -84,13 +90,13 @@ pub(crate) fn local_merge(
     for _ in 0..ROUNDS {
         let mut round_moved = false;
         for partners in &sources {
-            if expired(deadline) {
+            if expired(deadline) || list.full() {
                 break;
             }
             let width = best.treewidth();
             let mut fresh = false;
             for (anchor, inside) in &reaches {
-                if expired(deadline) {
+                if expired(deadline) || list.full() {
                     break;
                 }
                 let focuses = state.focuses_against(
@@ -136,10 +142,13 @@ pub(crate) fn local_merge(
                 // k + 2 vertices, so the list drops them: they are what the
                 // merges would otherwise pile up.
                 list.trim(best.treewidth() as usize + 2);
+                if list.full() {
+                    break;
+                }
                 reaches = anchor_reaches(&state, &best, &adjacency, &mut scratch);
             }
         }
-        if !round_moved {
+        if !round_moved || list.full() {
             break;
         }
     }

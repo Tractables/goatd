@@ -225,13 +225,22 @@ pub(super) fn fm_refine_pass(
         // O(hyperedge_size × avg_degree) for full recomputation.
         for &hei in hg.vertex_hyperedges(v) {
             let hei = hei as usize;
-            let w = i64::from(hg.hyperedge_weights[hei]);
             let old_from = pin_counts[hei][from];
             let old_to = pin_counts[hei][to];
 
             pin_counts[hei][from] -= 1;
             pin_counts[hei][to] += 1;
 
+            // Critical-net rule: with at least 3 pins on `from` and 2 on `to`
+            // before the move, both sides keep at least 2 pins after it, so the
+            // cut state is unchanged and every pin's gain delta is 0. Keep the
+            // pin-walk charge so metered runs stay identical.
+            if old_from > 2 && old_to > 1 {
+                crate::meter::charge(u64::from(hg.hyperedge_size(hei)));
+                continue;
+            }
+
+            let w = i64::from(hg.hyperedge_weights[hei]);
             let hyperedge_is_cut = pin_counts[hei][0] > 0 && pin_counts[hei][1] > 0;
             let cut_changed = hyperedge_is_cut != (old_from > 0 && old_to > 0);
 
@@ -303,16 +312,17 @@ pub(super) fn localized_fm_pass(
     let region_queue = &mut scratch.queue;
 
     let max_region = (n / 4).max(20).min(n);
+    let region_list = &mut scratch.region_list;
     in_region[seed] = true;
     region_queue.push_back(seed);
-    let mut region_size = 1usize;
+    region_list.push(seed);
 
     // Growing along cut hyperedges only, and taking every pin of one, picks up
     // both sides of the cut in a single rule — a hyperedge is only cut if it
     // has pins on both. The graph sibling needs a second sweep to reach the
     // same-side vertices FM wants room to move.
     while let Some(v) = region_queue.pop_front() {
-        if region_size >= max_region {
+        if region_list.len() >= max_region {
             break;
         }
         for &hei in hg.vertex_hyperedges(v) {
@@ -322,10 +332,10 @@ pub(super) fn localized_fm_pass(
             }
             for &u in hg.charged_hyperedge_pins(hei_idx) {
                 let u = u as usize;
-                if !in_region[u] && region_size < max_region {
+                if !in_region[u] && region_list.len() < max_region {
                     in_region[u] = true;
                     region_queue.push_back(u);
-                    region_size += 1;
+                    region_list.push(u);
                 }
             }
         }
@@ -334,9 +344,7 @@ pub(super) fn localized_fm_pass(
     // Ascending index order (not BFS discovery order) preserves the lowest-index
     // tie-break in the move loop: `gain[v] > best_gain` keeps the first vertex
     // reaching the max.
-    let region_list = &mut scratch.region_list;
-    region_list.extend((0..n).filter(|&v| in_region[v]));
-    debug_assert_eq!(region_list.len(), region_size);
+    region_list.sort_unstable();
     let active = &mut scratch.active;
     let gain = scratch.gain.as_mut_slice();
     let locked = scratch.locked.as_mut_slice();
@@ -376,11 +384,18 @@ pub(super) fn localized_fm_pass(
 
         for &hei in hg.vertex_hyperedges(v) {
             let hei = hei as usize;
-            let w = i64::from(hg.hyperedge_weights[hei]);
             let old_from = pin_counts[hei][from];
             let old_to = pin_counts[hei][to];
             pin_counts[hei][from] -= 1;
             pin_counts[hei][to] += 1;
+
+            // Critical-net rule: same condition as `fm_refine_pass`.
+            if old_from > 2 && old_to > 1 {
+                crate::meter::charge(u64::from(hg.hyperedge_size(hei)));
+                continue;
+            }
+
+            let w = i64::from(hg.hyperedge_weights[hei]);
 
             // The same four transitions as `fm_refine_pass`, applied to
             // region pins only.
