@@ -104,6 +104,183 @@ fn a_subsumed_bag_plan_reports_and_applies_the_compacted_size() {
         .expect("applying a subsumed-bag plan preserves validity");
 }
 
+fn assert_no_adjacent_subsumed_bags(td: &TreeDecomposition) {
+    for (bag, neighbours) in td.adj.iter().enumerate() {
+        for &neighbour in neighbours {
+            if neighbour <= bag {
+                continue;
+            }
+            assert!(
+                !bag_is_subset(&td.bags[bag], &td.bags[neighbour])
+                    && !bag_is_subset(&td.bags[neighbour], &td.bags[bag]),
+                "adjacent bags {bag} ({:?}) and {neighbour} ({:?}) are still subsumed",
+                td.bags[bag].vertices,
+                td.bags[neighbour].vertices,
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_subsumed_bags_folds_equal_bag_chains_into_a_superset_in_one_pass() {
+    // B0={0,1} — B1={0,1} — B2={0,1,2}: one pass must fold both B0 and B1 into B2.
+    let k3 = Graph::new(3, [(0, 1), (1, 2), (0, 2)]);
+    let td = make_td_for(
+        3,
+        vec![vec![0, 1], vec![0, 1], vec![0, 1, 2]],
+        vec![(0, 1), (1, 2)],
+    );
+    let plan = td.subsumed_bag_compaction();
+    assert_eq!(plan.total_bag_size(), 3);
+    let compacted = plan.apply(td);
+    assert_eq!(compacted.bags.len(), 1);
+    assert_eq!(compacted.total_bag_size(), 3);
+    assert_no_adjacent_subsumed_bags(&compacted);
+    compacted.validate(&k3).expect("valid compacted K_3");
+
+    // Out-of-order equal-bag chain B0={0,1} — B2={0,1} — B1={0,1}.
+    let k2 = Graph::new(2, [(0, 1)]);
+    let chain = make_td_for(
+        2,
+        vec![vec![0, 1], vec![0, 1], vec![0, 1]],
+        vec![(0, 2), (2, 1)],
+    );
+    let plan = chain.subsumed_bag_compaction();
+    assert_eq!(plan.total_bag_size(), 2);
+    let compacted = plan.apply(chain);
+    assert_eq!(compacted.bags.len(), 1);
+    assert_eq!(compacted.total_bag_size(), 2);
+    assert_no_adjacent_subsumed_bags(&compacted);
+    compacted.validate(&k2).expect("valid compacted K_2");
+
+    // Longer out-of-order equal-bag chain feeding into a strict superset:
+    // B0={0,1} — B3={0,1} — B1={0,1} — B4={0,1} — B2={0,1,2}.
+    let long = make_td_for(
+        3,
+        vec![
+            vec![0, 1],
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![0, 1],
+            vec![0, 1],
+        ],
+        vec![(0, 3), (3, 1), (1, 4), (4, 2)],
+    );
+    let plan = long.subsumed_bag_compaction();
+    assert_eq!(plan.total_bag_size(), 3);
+    let compacted = plan.apply(long);
+    assert_eq!(compacted.bags.len(), 1);
+    assert_eq!(compacted.total_bag_size(), 3);
+    assert_no_adjacent_subsumed_bags(&compacted);
+    compacted.validate(&k3).expect("valid compacted long chain");
+
+    // Multi-level nested equal-bag chains:
+    // B0={0} — B1={0} — B2={0,1} — B3={0,1} — B4={0,1,2} — B5={0,1,2}.
+    let tiered = make_td_for(
+        3,
+        vec![
+            vec![0],
+            vec![0],
+            vec![0, 1],
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![0, 1, 2],
+        ],
+        vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)],
+    );
+    let plan = tiered.subsumed_bag_compaction();
+    assert_eq!(plan.total_bag_size(), 3);
+    let compacted = plan.apply(tiered);
+    assert_eq!(compacted.bags.len(), 1);
+    assert_eq!(compacted.total_bag_size(), 3);
+    assert_no_adjacent_subsumed_bags(&compacted);
+    compacted
+        .validate(&k3)
+        .expect("valid compacted tiered chain");
+}
+
+#[test]
+fn subsumed_bag_compaction_is_idempotent_across_random_equal_and_subsumed_trees() {
+    let mut rng = crate::rng::search_stream(0xC049_AC71);
+    for case in 0..40 {
+        let n = 6 + (case % 8) as u32;
+        let mut edges = Vec::new();
+        for u in 0..n {
+            for v in u + 1..n {
+                if rng.next_u32().is_multiple_of(4) {
+                    edges.push((u, v));
+                }
+            }
+        }
+        let graph = Graph::new(n, edges);
+        let base =
+            crate::elimination::decompose(&graph, crate::elimination::Order::MinFill, 0, None)
+                .unwrap();
+        // Inflate the decomposition with cloned equal-bag chains and proper
+        // subset leaves, shuffling bag indices to stress index-order ties.
+        let mut bags: Vec<Vec<u32>> = base.bags().iter().map(|b| b.vertices().to_vec()).collect();
+        let mut tree_edges: Vec<(usize, usize)> = base.tree_edges().collect();
+        for _ in 0..25 {
+            let host = (rng.next_u32() as usize) % bags.len();
+            let mut copy = bags[host].clone();
+            if rng.next_u32().is_multiple_of(3) && copy.len() > 1 {
+                let drop_idx = (rng.next_u32() as usize) % copy.len();
+                copy.remove(drop_idx);
+            }
+            let new_id = bags.len();
+            bags.push(copy);
+            if rng.next_u32().is_multiple_of(2) && !tree_edges.is_empty() {
+                // Subdivide an edge incident to `host` with a copy of `host`
+                // so equal bags sit in the middle of paths.
+                if let Some(edge) = tree_edges
+                    .iter_mut()
+                    .find(|(a, b)| *a == host || *b == host)
+                {
+                    let other = if edge.0 == host { edge.1 } else { edge.0 };
+                    // Only subdivide if the new bag preserves RIP (i.e. equals host).
+                    if bags[new_id].len() == bags[host].len() {
+                        *edge = (host, new_id);
+                        tree_edges.push((new_id, other));
+                        continue;
+                    }
+                }
+            }
+            tree_edges.push((host, new_id));
+        }
+
+        // Permute bag ids so equal-bag chains cross arbitrary index orders.
+        let m = bags.len();
+        let mut perm: Vec<usize> = (0..m).collect();
+        for i in (1..m).rev() {
+            let j = (rng.next_u32() as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        let mut inv = vec![0usize; m];
+        for (new_i, &old_i) in perm.iter().enumerate() {
+            inv[old_i] = new_i;
+        }
+        let perm_bags: Vec<Vec<u32>> = perm.iter().map(|&old_i| bags[old_i].clone()).collect();
+        let perm_edges: Vec<(usize, usize)> =
+            tree_edges.iter().map(|&(a, b)| (inv[a], inv[b])).collect();
+        let inflated = TreeDecomposition::new(&graph, perm_bags, perm_edges).unwrap();
+
+        let plan = inflated.subsumed_bag_compaction();
+        let predicted = plan.total_bag_size();
+        let compacted = plan.apply(inflated);
+        compacted
+            .validate(&graph)
+            .expect("compacted TD stays valid");
+        assert_eq!(predicted, compacted.total_bag_size());
+        assert_no_adjacent_subsumed_bags(&compacted);
+
+        // One pass must already be at fixpoint.
+        let second = compacted.subsumed_bag_compaction();
+        assert_eq!(second.total_bag_size(), compacted.total_bag_size());
+        let again = second.apply(compacted.clone());
+        assert_eq!(again.bags.len(), compacted.bags.len());
+    }
+}
+
 fn covered_vertices(td: &TreeDecomposition) -> FxHashSet<u32> {
     td.bags
         .iter()

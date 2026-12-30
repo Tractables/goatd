@@ -197,7 +197,7 @@ fn multilevel_bisect_once(
         let old_cut = hyperedge_cut(hg, &part);
         let new_part = multilevel_pass(hg, Some(&part), rng, max_imbalance, scratch, stop);
         if stop.stopped() {
-            return None;
+            break;
         }
         let new_cut = hyperedge_cut(hg, &new_part);
         if new_cut < old_cut {
@@ -258,8 +258,9 @@ pub fn multilevel_hypergraph_bisect(
     let mut stop = BisectionStop::new(None);
     for restart in 0..restarts {
         let mut rng = bisector_stream(restart_seed(config.seed, restart));
-        // A stopped restart is half-refined, so it comes back as `None` and is
-        // dropped rather than ranked against the restarts that finished.
+        // A restart stopped before its first pass finishes is half-refined, so
+        // it comes back as `None` and is dropped; one stopped during a V-cycle
+        // keeps its last completed pass.
         let Some(part) = multilevel_bisect_once(
             hg,
             &mut rng,
@@ -274,6 +275,9 @@ pub fn multilevel_hypergraph_bisect(
         if candidate_cut < best_cut {
             best_cut = candidate_cut;
             best_part = part;
+        }
+        if stop.stopped() {
+            break;
         }
     }
 

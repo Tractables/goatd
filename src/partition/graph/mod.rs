@@ -182,7 +182,7 @@ fn multilevel_graph_bisect_once(
         let old_cut = edge_cut(graph, &part);
         let new_part = multilevel_pass(graph, Some(&part), rng, max_imbalance, scratch, stop);
         if stop.stopped() {
-            return None;
+            break;
         }
         let new_cut = edge_cut(graph, &new_part);
         if new_cut < old_cut {
@@ -206,9 +206,9 @@ fn multilevel_graph_bisect_once(
 /// correlate with minimum separator width, so ranking whole restarts by edge
 /// cut does not give a better separator.
 ///
-/// A caller that sets [`crate::stop_flag`] gets the index split — the first
-/// half of the vertices against the second — rather than a half-refined
-/// partition.
+/// A caller that sets [`crate::stop_flag`] gets the last completed pass, or the
+/// index split — the first half of the vertices against the second — if the
+/// first pass did not finish.
 ///
 /// # Errors
 ///

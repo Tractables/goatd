@@ -879,6 +879,17 @@ fn charge_completion(decomposition: &TreeDecomposition, deadline: Option<Instant
     Some(())
 }
 
+/// Subtract `reserve` from an optional cutoff. Returns `None` when subtracting
+/// `reserve` underflows the `Instant` epoch (meaning the reserved cutoff has
+/// already passed), `Some(None)` when no cutoff was set, and `Some(Some(earlier))`
+/// otherwise.
+fn reserve_cutoff(cutoff: Option<Instant>, reserve: Duration) -> Option<Option<Instant>> {
+    match cutoff {
+        None => Some(None),
+        Some(end) => end.checked_sub(reserve).map(Some),
+    }
+}
+
 /// Drop the removable fill edges of `completion` and rebuild the bags.
 fn refine_completion(
     work: &mut Workspace,
@@ -904,17 +915,30 @@ fn refine_completion(
         crate::meter::milliseconds_for_units(rebuild_units(vertices as u64, completion.edges()))
             .saturating_add(1),
     );
-    let sweep_deadline = deadline.map(|deadline| deadline.checked_sub(rebuild).unwrap_or(deadline));
-    if minimalize(
-        completion,
-        edge_count,
-        original,
-        raise,
-        witnesses,
-        scratch,
-        sweep_deadline,
-    ) == 0
-    {
+    let sweep_deadline = reserve_cutoff(deadline, rebuild)?;
+    // Public `vertex_rebuild::Session::advance` carries its real-time deadline
+    // only through `WallGuard` (with `deadline == None`), even when the work
+    // meter is armed. Tightening `WallGuard` for the sweep reserves rebuild
+    // time on the wall clock without mixing clocks. When a metered run supplies
+    // its own explicit `deadline`, an enclosing `WallGuard` stays untouched so
+    // the run remains repeatable up to the wall cutoff.
+    let wall = (deadline.is_none() || !crate::meter::is_armed())
+        .then(crate::deadline::wall_cutoff)
+        .flatten();
+    let sweep_wall = reserve_cutoff(wall, rebuild)?;
+    let removed = {
+        let _sweep_wall = crate::deadline::WallGuard::new(sweep_wall);
+        minimalize(
+            completion,
+            edge_count,
+            original,
+            raise,
+            witnesses,
+            scratch,
+            sweep_deadline,
+        )
+    };
+    if removed == 0 {
         return None;
     }
     decompose_completion(completion, vertices, scratch, deadline)
