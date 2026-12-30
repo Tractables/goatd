@@ -165,23 +165,23 @@ impl FillScratch {
         }
         // Each edge in the induced subgraph is counted from both endpoints,
         // so `doubled` sums to 2× the true edge count.
-        //
-        // SAFETY: every index below is a vertex id in [0, graph.len()) — the
-        // graph only ever stores ids it was built with, and elimination
-        // deactivates vertices rather than renumbering or removing them, so
-        // that bound holds for the whole run. `marker` has an entry for every
-        // vertex of the graph the scratch was sized for, which is the graph it
-        // is used with or a larger one it is being reused after; the
-        // bounds-checked store into `marker[u]` a few lines above has already
-        // proved that for every `u` this loop visits. Bounds checks cost ~30%
-        // of this loop's instructions (a scalar gather on a u16 marker LLVM
-        // won't vectorize).
+        assert!(self.marker.len() >= graph.len());
+        // SAFETY: every vertex id stored in `graph.adj` lies in
+        // [0, graph.len()) because `EliminationGraph` only stores ids from its
+        // vertex range and deactivates vertices rather than renumbering them.
+        // `graph.adj.len() == graph.len()`, and the assertion above guarantees
+        // `self.marker.len() >= graph.len()`, so both `graph.adj.get_unchecked(u)`
+        // and `marker.add(w)` are in bounds. Bounds checks cost ~30% of this
+        // loop's instructions (a scalar gather on a u16 marker LLVM won't
+        // vectorize).
         let mut doubled = 0u64;
         let marker = self.marker.as_ptr();
         for &u in nbrs_v {
+            // SAFETY: `u < graph.adj.len()` by the graph invariant above.
             let adj_u = unsafe { graph.adj.get_unchecked(u as usize) };
             for &w in adj_u.iter() {
-                // SAFETY: `w` is a vertex id, under the same bound as above.
+                // SAFETY: `w < graph.len() <= self.marker.len()` by the graph
+                // invariant and assertion above.
                 let m = unsafe { *marker.add(w as usize) };
                 doubled += (m == s) as u64;
             }
@@ -575,11 +575,13 @@ impl FillAffected {
         'neighbours: for &u_raw in nbrs {
             let u = graph.bitset_slot_of(u_raw);
             crate::meter::charge(v_words.len() as u64);
+            let u_word_idx = u / 64;
+            let u_bit = u % 64;
             // u's fill edges are v's other neighbours that u's row lacks:
             // u's own bit leaves v's row while they are read, and is put
             // back after. u is never a common neighbour of its own fill
             // edge, so the pass over each edge does not see the difference.
-            inside[u / 64] &= !(1u64 << (u % 64));
+            inside[u_word_idx] &= !(1u64 << u_bit);
             let u_row = &graph.bitset[u * w..u * w + w];
             let mut gained = 0u32;
             let mut masked = false;
@@ -591,44 +593,53 @@ impl FillAffected {
                 // and u's row both hold `w` words.
                 let (inside_word, u_word) =
                     unsafe { (*inside.get_unchecked(j), *u_row.get_unchecked(j)) };
-                let mut mask = inside_word & !u_word;
-                while mask != 0 {
-                    let other = j * 64 + mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    gained += 1;
-                    if u < other {
-                        if pacer.due() && crate::deadline::expired(deadline) {
-                            inside[u / 64] |= 1u64 << (u % 64);
-                            done = false;
-                            break 'neighbours;
-                        }
-                        if !masked {
-                            // u's row split by v's, once for all the fill
-                            // edges read from u, keeping the words that
-                            // hold a bit of either part. The words left
-                            // stale are never read.
-                            masked = true;
-                            crate::meter::charge(w as u64);
-                            x_words.clear();
-                            let rows = u_row.iter().zip(&inside[..w]).zip(&outside[..w]);
-                            let splits = x_inside[..w].iter_mut().zip(x_outside[..w].iter_mut());
-                            for (j, (((&x_word, &in_word), &out_word), (x_in, x_out))) in
-                                rows.zip(splits).enumerate()
-                            {
-                                let split_in = x_word & in_word;
-                                let split_out = x_word & out_word;
-                                if (split_in | split_out) != 0 {
-                                    x_words.push(j as u32);
-                                    *x_in = split_in;
-                                    *x_out = split_out;
-                                }
+                let mask = inside_word & !u_word;
+                gained += mask.count_ones();
+                // Each fill pair is processed once from its smaller slot: for
+                // words strictly below `u_word_idx` every bit has `other < u`,
+                // and in `u_word_idx` only bits strictly above `u_bit` qualify.
+                if j < u_word_idx {
+                    continue;
+                }
+                let mut above = if j == u_word_idx {
+                    mask & !(u64::MAX >> (63 - u_bit))
+                } else {
+                    mask
+                };
+                while above != 0 {
+                    let other = j * 64 + above.trailing_zeros() as usize;
+                    above &= above - 1;
+                    if pacer.due() && crate::deadline::expired(deadline) {
+                        inside[u_word_idx] |= 1u64 << u_bit;
+                        done = false;
+                        break 'neighbours;
+                    }
+                    if !masked {
+                        // u's row split by v's, once for all the fill
+                        // edges read from u, keeping the words that
+                        // hold a bit of either part. The words left
+                        // stale are never read.
+                        masked = true;
+                        crate::meter::charge(w as u64);
+                        x_words.clear();
+                        let rows = u_row.iter().zip(&inside[..w]).zip(&outside[..w]);
+                        let splits = x_inside[..w].iter_mut().zip(x_outside[..w].iter_mut());
+                        for (j, (((&x_word, &in_word), &out_word), (x_in, x_out))) in
+                            rows.zip(splits).enumerate()
+                        {
+                            let split_in = x_word & in_word;
+                            let split_out = x_word & out_word;
+                            if (split_in | split_out) != 0 {
+                                x_words.push(j as u32);
+                                *x_in = split_in;
+                                *x_out = split_out;
                             }
                         }
-                        self.fill_edge_bs(graph, &x_words, &x_inside, &x_outside, u, other);
                     }
+                    self.fill_edge_bs(graph, &x_words, &x_inside, &x_outside, u, other);
                 }
             }
-            inside[u / 64] |= 1u64 << (u % 64);
+            inside[u_word_idx] |= 1u64 << u_bit;
             // The fill edges at u are B \ A. A ∩ B is the rest of B, and
             // A \ B the rest of A, whose size is u's degree less v.
             self.gained[u_raw as usize] = gained;
@@ -1095,15 +1106,16 @@ impl BucketStorage {
 
     /// Empty the storage and size it for a graph of `vertex_count` vertices.
     ///
-    /// A run that stopped at its deadline leaves its remaining vertices filed,
-    /// so the buckets are emptied here rather than assumed empty. A run that
-    /// finished has already given every bucket back, which is why the sweep
-    /// over the slots only happens when one is still out.
+    /// A run that stopped at its deadline or width bound leaves its remaining
+    /// vertices filed, so the buckets are emptied here rather than assumed
+    /// empty. `slots` is always cleared in O(1) while retaining its allocation:
+    /// [`PriorityBuckets::get_or_insert`] resizes lazily to the highest key a
+    /// run actually uses, so a low-key restart neither zeroes nor scans a wide
+    /// slot table left by an earlier run.
     fn reset(&mut self, vertex_count: usize) {
         let live =
             self.buckets.buckets.len() - self.buckets.free.len() + self.buckets.overflow.len();
         if live > 0 {
-            self.buckets.slots.fill(NO_BUCKET);
             for bucket in &mut self.buckets.buckets {
                 bucket.vertices.clear();
                 bucket.masses.clear();
@@ -1128,9 +1140,7 @@ impl BucketStorage {
             "spare bucket storage holds no vertices"
         );
         self.buckets.dense_keys = PriorityBuckets::dense_keys_for(vertex_count);
-        // Every slot is free by now, so the ones a wider graph left behind
-        // hold nothing and can go.
-        self.buckets.slots.truncate(self.buckets.dense_keys);
+        self.buckets.slots.clear();
         // A position for every vertex of the graph, not of the residual: on a
         // graph that preprocessing has mostly reduced away this refill is a
         // large share of a restart.

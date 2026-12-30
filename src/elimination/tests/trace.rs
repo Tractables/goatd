@@ -2,8 +2,11 @@
 //! elimination recomputed from scratch at every step.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
-use crate::elimination::{Order, RunConfig, Trace, TraceOutcome, trace};
+use crate::elimination::{
+    Cutoff, Order, Prepared, RunConfig, RunOutcome, Trace, TraceOutcome, trace,
+};
 use crate::{Error, Graph};
 
 /// Edges of a graph on `n` vertices, each pair joined with odds
@@ -286,4 +289,201 @@ fn weighted_min_fill_refuses_weights_that_do_not_fit() {
             Err(Error::InvalidInput(_))
         ));
     }
+}
+
+#[test]
+fn weighted_min_fill_oracle_separates_heavy_and_light_fill_pairs() {
+    // Irreducible 7-vertex graph (every vertex has degree >= 3 and fill >= 1):
+    // vertex 0 has 1 missing edge (1, 2) of weight 10*10 = 100;
+    // vertex 3 has 2 missing edges (4, 6) and (5, 6) of weight 1*1 + 1*1 = 2.
+    let n = 7u32;
+    let edges = vec![
+        (0, 1),
+        (0, 2),
+        (0, 4),
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (3, 5),
+        (3, 6),
+        (4, 5),
+        (1, 5),
+        (2, 5),
+        (1, 6),
+        (2, 6),
+    ];
+    let graph = Graph::new(n, edges.clone());
+    let ranks = [0, 1, 2, 3, 4, 5, 6];
+    let weights = [1, 10, 10, 1, 1, 1, 1];
+
+    let unweighted = completed(
+        trace(
+            &graph,
+            Order::MinFillRanked { ranks: &ranks },
+            0,
+            RunConfig::default(),
+        )
+        .unwrap(),
+    );
+    let weighted = completed(
+        trace(
+            &graph,
+            Order::MinFillWeighted {
+                ranks: &ranks,
+                weights: &weights,
+            },
+            0,
+            RunConfig::default(),
+        )
+        .unwrap(),
+    );
+    let oracle = reference(n, &edges, &ranks, &weights);
+
+    assert_eq!(unweighted.order()[0], 0, "unweighted picks 1-edge fill");
+    assert_eq!(weighted.order()[0], 3, "weighted picks 2-unit light fill");
+    assert_eq!(weighted, oracle);
+
+    // `decompose` and `Prepared::unreduced` emit the same multiset of bags.
+    let mut expected_bags: Vec<Vec<u32>> = oracle
+        .order()
+        .iter()
+        .zip(oracle.neighbours())
+        .map(|(&v, around)| {
+            let mut bag: Vec<u32> = around.iter().copied().chain([v]).collect();
+            bag.sort_unstable();
+            bag
+        })
+        .collect();
+    expected_bags.sort();
+
+    let order = Order::MinFillWeighted {
+        ranks: &ranks,
+        weights: &weights,
+    };
+    let td_decompose = crate::elimination::decompose(&graph, order, 0, None).unwrap();
+    td_decompose.validate(&graph).unwrap();
+    let mut got_decompose: Vec<Vec<u32>> = td_decompose
+        .bags()
+        .iter()
+        .map(|b| b.vertices().to_vec())
+        .collect();
+    got_decompose.sort();
+    assert_eq!(got_decompose, expected_bags);
+
+    let RunOutcome::Completed(td_prepared) = Prepared::unreduced(&graph)
+        .run(order, 0, RunConfig::default())
+        .unwrap()
+    else {
+        panic!("unreduced weighted min-fill did not complete");
+    };
+    td_prepared.validate(&graph).unwrap();
+    let mut got_prepared: Vec<Vec<u32>> = td_prepared
+        .bags()
+        .iter()
+        .map(|b| b.vertices().to_vec())
+        .collect();
+    got_prepared.sort();
+    assert_eq!(got_prepared, expected_bags);
+}
+
+#[test]
+fn a_trace_decomposition_on_an_empty_graph_has_no_bags() {
+    let graph = Graph::new(0, vec![]);
+    let traced = completed(trace(&graph, Order::MinFill, 0, RunConfig::default()).unwrap());
+    assert!(traced.order().is_empty());
+    assert!(traced.neighbours().is_empty());
+    let td = traced.decomposition(&graph).unwrap();
+    td.validate(&graph).unwrap();
+    assert!(td.bags().is_empty());
+    assert_eq!(td.treewidth(), 0);
+}
+
+#[test]
+fn a_partial_deadline_trace_builds_a_valid_decomposition() {
+    let _meter = crate::meter::arm(Instant::now());
+
+    // Immediate cutoff: `exact == 0 < n`, every vertex lands in bag 0.
+    let small = Graph::new(6, vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]);
+    let small_ranks = [5, 4, 3, 2, 1, 0];
+    let zero = RunConfig::default().with_budgets(Some(Duration::ZERO), Some(Duration::ZERO));
+    let TraceOutcome::CompletedAtDeadline(Cutoff::Hard, empty_prefix) = trace(
+        &small,
+        Order::Ranked {
+            ranks: &small_ranks,
+        },
+        0,
+        zero,
+    )
+    .unwrap() else {
+        panic!("zero budget did not stop at deadline");
+    };
+    assert!(empty_prefix.neighbours().is_empty());
+    assert_eq!(empty_prefix.order(), &[5, 4, 3, 2, 1, 0]);
+    let td_zero = empty_prefix.decomposition(&small).unwrap();
+    td_zero.validate(&small).unwrap();
+    assert_eq!(td_zero.bags().len(), 1);
+    assert_eq!(td_zero.bags()[0].vertices(), &[0, 1, 2, 3, 4, 5]);
+
+    // Mid-run cutoff on a 40x40 grid: `0 < exact < n` with a non-empty tail bag.
+    let side = 40u32;
+    let n = side * side;
+    let mut edges = Vec::new();
+    for r in 0..side {
+        for c in 0..side {
+            let v = r * side + c;
+            if c + 1 < side {
+                edges.push((v, v + 1));
+            }
+            if r + 1 < side {
+                edges.push((v, v + side));
+            }
+        }
+    }
+    let grid = Graph::new(n, edges);
+    let ranks: Vec<u32> = (0..n).collect();
+    let tight = RunConfig::default().with_budgets(
+        Some(Duration::from_millis(1)),
+        Some(Duration::from_millis(1)),
+    );
+    let TraceOutcome::CompletedAtDeadline(Cutoff::Hard, partial) =
+        trace(&grid, Order::Ranked { ranks: &ranks }, 0, tight).unwrap()
+    else {
+        panic!("1 ms metered budget on 40x40 grid did not stop mid-run");
+    };
+    let exact = partial.neighbours().len();
+    assert!(
+        exact > 0 && exact < n as usize,
+        "expected partial trace, got exact={exact} of n={n}"
+    );
+    assert_eq!(partial.order().len(), n as usize);
+    let td = partial.decomposition(&grid).unwrap();
+    td.validate(&grid).unwrap();
+    assert_eq!(td.bags().len(), exact + 1);
+    let mut tail = partial.order()[exact..].to_vec();
+    tail.sort_unstable();
+    assert_eq!(td.bags()[0].vertices(), tail.as_slice());
+}
+
+#[test]
+fn a_u32_max_width_bound_does_not_abort_a_trace() {
+    let graph = Graph::new(4, vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]);
+    let ranks = [0, 1, 2, 3];
+    let config = RunConfig::default().with_width_bound(Some(u32::MAX));
+    assert!(matches!(
+        trace(&graph, Order::MinFill, 0, config).unwrap(),
+        TraceOutcome::Completed(_)
+    ));
+
+    let _meter = crate::meter::arm(Instant::now());
+    let zero_with_max_bound = config.with_budgets(Some(Duration::ZERO), Some(Duration::ZERO));
+    assert!(matches!(
+        trace(
+            &graph,
+            Order::Ranked { ranks: &ranks },
+            0,
+            zero_with_max_bound
+        )
+        .unwrap(),
+        TraceOutcome::CompletedAtDeadline(Cutoff::Hard, _)
+    ));
 }

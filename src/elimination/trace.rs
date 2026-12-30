@@ -156,10 +156,7 @@ pub fn trace(
         ElimExit::DeadlineReached(cutoff) => Some(cutoff),
         ElimExit::Complete => None,
     };
-    if config
-        .width_bound
-        .is_some_and(|bound| rest.len() > bound as usize + 1)
-    {
+    if execution::exceeds_width_bound(rest.len(), config.width_bound) {
         return Ok(TraceOutcome::WidthAborted);
     }
     match order.tie_ranks() {

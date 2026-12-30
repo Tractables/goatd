@@ -105,6 +105,9 @@ fn preprocess_with_stop(mut graph: EliminationGraph, stop: &mut PreprocessStop) 
             &mut treewidth_lower_bound,
             stop,
         );
+        if stop.stopped {
+            break;
+        }
         fired |= eliminate_simplicial_vertices(
             &mut graph,
             &mut prefix,
@@ -112,6 +115,9 @@ fn preprocess_with_stop(mut graph: EliminationGraph, stop: &mut PreprocessStop) 
             &mut treewidth_lower_bound,
             stop,
         );
+        if stop.stopped {
+            break;
+        }
         // A higher bound admits vertices whose neighbourhoods did not change.
         if treewidth_lower_bound > almost_bound {
             marked.rules[ALMOST_SIMPLICIAL].mark_all();
@@ -181,22 +187,30 @@ impl Marked {
 }
 
 /// A set of vertices as a bitset.
-struct MarkSet {
+///
+/// `min_word..end_word` brackets every non-zero word (when `min_word >=
+/// end_word`, the set is empty): every word strictly below `min_word` or at
+/// or above `end_word` is zero.
+pub(super) struct MarkSet {
     words: Vec<u64>,
     len: usize,
+    min_word: usize,
+    end_word: usize,
 }
 
 impl MarkSet {
-    fn all(len: usize) -> Self {
+    pub(super) fn all(len: usize) -> Self {
         let mut set = Self {
             words: Vec::new(),
             len,
+            min_word: 0,
+            end_word: 0,
         };
         set.mark_all();
         set
     }
 
-    fn mark_all(&mut self) {
+    pub(super) fn mark_all(&mut self) {
         self.words.clear();
         self.words.resize(self.len.div_ceil(64), !0);
         if !self.len.is_multiple_of(64)
@@ -204,24 +218,67 @@ impl MarkSet {
         {
             *last = (1u64 << (self.len % 64)) - 1;
         }
+        self.min_word = 0;
+        self.end_word = self.words.len();
     }
 
-    fn mark(&mut self, vertex: u32) {
-        self.words[vertex as usize / 64] |= 1 << (vertex % 64);
+    pub(super) fn mark(&mut self, vertex: u32) {
+        let word = vertex as usize / 64;
+        self.words[word] |= 1 << (vertex % 64);
+        if self.min_word >= self.end_word {
+            self.min_word = word;
+            self.end_word = word + 1;
+        } else {
+            if word < self.min_word {
+                self.min_word = word;
+            }
+            if word >= self.end_word {
+                self.end_word = word + 1;
+            }
+        }
     }
 
     /// The least marked vertex at `from` or past it, taken out of the set.
-    fn take_from(&mut self, from: usize) -> Option<u32> {
-        let mut index = from / 64;
-        let mut word = *self.words.get(index)? & (!0u64 << (from % 64));
+    pub(super) fn take_from(&mut self, from: usize) -> Option<u32> {
+        if self.min_word >= self.end_word {
+            return None;
+        }
+        let from_word = from / 64;
+        if from_word >= self.end_word {
+            return None;
+        }
+        let (mut index, mut word, leading_clear) = if from_word < self.min_word {
+            let idx = self.min_word;
+            (idx, self.words[idx], true)
+        } else {
+            let low_mask = (1u64 << (from % 64)) - 1;
+            let full = self.words[from_word];
+            let leading_clear = from_word == self.min_word && (full & low_mask) == 0;
+            (from_word, full & !low_mask, leading_clear)
+        };
         loop {
             if word != 0 {
                 let bit = word.trailing_zeros() as usize;
-                self.words[index] &= !(1u64 << bit);
+                let remaining = self.words[index] & !(1u64 << bit);
+                self.words[index] = remaining;
+                if leading_clear {
+                    self.min_word = index + usize::from(remaining == 0);
+                }
+                if remaining == 0 && index + 1 == self.end_word {
+                    self.end_word = index;
+                }
                 return Some((index * 64 + bit) as u32);
             }
             index += 1;
-            word = *self.words.get(index)?;
+            if index >= self.end_word {
+                if leading_clear {
+                    self.min_word = self.end_word;
+                } else {
+                    self.end_word = from_word + usize::from(self.words[from_word] != 0);
+                }
+                return None;
+            }
+            word = self.words[index];
         }
     }
 }
