@@ -652,27 +652,38 @@ function layoutTree(bags, edges) {
   }
 
   const spans = new Map();
-  const measure = (id) => {
-    const node = nodes.get(id);
-    let children = 0;
-    for (const child of node.children) children += measure(child) + BAG_GAP;
-    const span = Math.max(node.width, Math.max(0, children - BAG_GAP));
-    spans.set(id, span);
-    return span;
+  const measure = (root) => {
+    const order = [];
+    const stack = [root];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      order.push(id);
+      for (const child of nodes.get(id).children) stack.push(child);
+    }
+    for (let i = order.length - 1; i >= 0; i--) {
+      const node = nodes.get(order[i]);
+      let children = 0;
+      for (const child of node.children) children += spans.get(child) + BAG_GAP;
+      spans.set(node.id, Math.max(node.width, Math.max(0, children - BAG_GAP)));
+    }
   };
 
   let depth = 0;
-  const place = (id, left, row) => {
-    const node = nodes.get(id);
-    node.y = row * ROW_HEIGHT;
-    node.x = left + (spans.get(id) - node.width) / 2;
-    depth = Math.max(depth, row);
-    let children = 0;
-    for (const child of node.children) children += spans.get(child) + BAG_GAP;
-    let cursor = left + (spans.get(id) - Math.max(0, children - BAG_GAP)) / 2;
-    for (const child of node.children) {
-      place(child, cursor, row + 1);
-      cursor += spans.get(child) + BAG_GAP;
+  const place = (root, startLeft, startRow) => {
+    const stack = [[root, startLeft, startRow]];
+    while (stack.length > 0) {
+      const [id, left, row] = stack.pop();
+      const node = nodes.get(id);
+      node.y = row * ROW_HEIGHT;
+      node.x = left + (spans.get(id) - node.width) / 2;
+      depth = Math.max(depth, row);
+      let children = 0;
+      for (const child of node.children) children += spans.get(child) + BAG_GAP;
+      let cursor = left + (spans.get(id) - Math.max(0, children - BAG_GAP)) / 2;
+      for (const child of node.children) {
+        stack.push([child, cursor, row + 1]);
+        cursor += spans.get(child) + BAG_GAP;
+      }
     }
   };
 
@@ -787,12 +798,12 @@ function treeSvg(tree) {
 }
 
 // "s td <bags> <largest bag> <vertices>"; the width is one less than the
-// largest bag.
+// largest bag, clamped at zero for an empty graph whose single bag is empty.
 // The three figures of a result, each a number with its word beside it.
 function summarise(header, elapsed) {
   const stat = (figure, word) => `<span class="stat"><b>${figure}</b>${word}</span>`;
   const ms = elapsed < 1 ? "&lt;1" : String(Math.round(elapsed));
-  return stat(header.largest - 1, "width") + stat(header.bags, "bags") + stat(ms, "ms");
+  return stat(Math.max(header.largest - 1, 0), "width") + stat(header.bags, "bags") + stat(ms, "ms");
 }
 
 // ----------------------------------------------------------------- examples
@@ -937,6 +948,18 @@ function randomGraph(count, size, seed) {
   return gr(comment, count, edges);
 }
 
+// Reads an unsigned integer setting from an input or select element. An empty
+// optional number field means zero, while unparseable text (`validity.badInput`)
+// is rejected rather than falling through as blank.
+function readUnsignedField(field, id, allowBlank = false) {
+  if (field.validity?.badInput) {
+    throw new Error(`${id} must be an integer from 0 to 4294967295`);
+  }
+  if (allowBlank && field.value === "") return 0;
+  const runtime = typeof goatdRuntime !== "undefined" ? goatdRuntime : require("./runtime.js");
+  return runtime.unsigned(field.value, id);
+}
+
 // --------------------------------------------------------------- the page
 
 if (typeof document !== "undefined") {
@@ -959,10 +982,11 @@ if (typeof document !== "undefined") {
   const note = (text, anyway = false) =>
     `<p class="note">${text}${anyway ? ' <button type="button" class="anyway">Draw it anyway</button>' : ""}</p>`;
 
-  function drawGraph() {
+  function drawGraph(resetStatus = true) {
     const text = element("graph").value;
     if (text === drawnGraph) return;
     drawnGraph = text;
+    activeRun = 0;
     clearHighlight();
     // Whatever is on show belongs to the graph that was there before.
     treeView.innerHTML = note("Press Decompose.");
@@ -977,7 +1001,7 @@ if (typeof document !== "undefined") {
     element("raw").open = false;
     element("copy").disabled = true;
     element("save").disabled = true;
-    if (ready && !running) element("status").textContent = "ready";
+    if (resetStatus && ready && !running) element("status").textContent = "ready";
 
     parsedGraph = null;
     vertexElements = new Map();
@@ -1235,7 +1259,7 @@ if (typeof document !== "undefined") {
   // buttons is to see what comes out. An example may come from a file next
   // to the page rather than a recipe, so the text may take a moment.
   let loading = 0;
-  async function loadExample(i) {
+  async function loadExample(i, autoRun = true) {
     markExample(i);
     const ticket = ++loading;
     let text;
@@ -1249,8 +1273,8 @@ if (typeof document !== "undefined") {
     showFile(null);
     element("graph").value = text;
     clearTimeout(pending);
-    drawGraph();
-    requestRun();
+    drawGraph(autoRun);
+    if (autoRun) requestRun();
   }
   examples.addEventListener("click", (event) => {
     const chip = event.target.closest("button");
@@ -1261,9 +1285,16 @@ if (typeof document !== "undefined") {
   // edited, the text is no longer the example or the file it started from.
   let pending = 0;
   element("graph").addEventListener("input", () => {
+    loading += 1;
     markExample(-1);
     showFile(null);
     element("link").hidden = true;
+    activeRun = 0;
+    runWhenReady = false;
+    if (running) {
+      stop();
+      element("status").textContent = "stopped; loading the solver";
+    }
     clearTimeout(pending);
     pending = setTimeout(drawGraph, 300);
   });
@@ -1366,11 +1397,20 @@ if (typeof document !== "undefined") {
     const params = new URLSearchParams(location.search);
     const order = [...element("order").options].find((option) => orderKey(option) === params.get("order"));
     if (order !== undefined) element("order").value = order.value;
+    let error = null;
     for (const id of ["seed", "budget"]) {
       const value = params.get(id);
-      if (value !== null) element(id).value = value;
+      if (value === null) continue;
+      try {
+        element(id).value = String(goatdRuntime.unsigned(value, id));
+      } catch (failure) {
+        if (error === null) error = failure.message;
+      }
     }
-    return EXAMPLES.findIndex(([key]) => key === params.get("graph"));
+    return {
+      example: EXAMPLES.findIndex(([key]) => key === params.get("graph")),
+      error,
+    };
   }
   function writeAddress() {
     const chosen = examples.querySelector(".chosen");
@@ -1402,18 +1442,27 @@ if (typeof document !== "undefined") {
   let ready = false;
   let running = false;
   let runWhenReady = false;
+  let runId = 0;
+  let activeRun = 0;
+  let statusAfterReady = null;
   let ticking = 0;
 
-  function startSolver() {
+  function startSolver(retainedStatus = null) {
     ready = false;
+    statusAfterReady = retainedStatus;
     element("run").disabled = true;
-    element("status").textContent = "loading the solver";
-    worker = new Worker("worker.js" + stamp);
-    worker.onmessage = (event) => {
+    element("status").textContent =
+      retainedStatus === null ? "loading the solver" : `${retainedStatus}; loading the solver`;
+    const current = new Worker("worker.js" + stamp);
+    worker = current;
+    current.onmessage = (event) => {
+      if (worker !== current) return;
       if (event.data.ready === true) {
         ready = true;
         element("run").disabled = false;
-        element("status").textContent = "ready";
+        const status = statusAfterReady ?? "ready";
+        statusAfterReady = null;
+        element("status").textContent = status;
         if (runWhenReady) {
           runWhenReady = false;
           run();
@@ -1424,19 +1473,32 @@ if (typeof document !== "undefined") {
         // A call that threw may have left the module aborted, and an aborted
         // module fails every call after it, so replace the worker as Cancel
         // does instead of running again in this one.
-        stop();
-        element("status").textContent =
-          `the solver failed: ${event.data.error}; loading the solver`;
+        runtimeFailed(event.data.error);
       } else {
+        if (event.data.id !== activeRun) return;
+        activeRun = 0;
+        if (element("graph").value !== drawnGraph) {
+          settle();
+          return;
+        }
         finish(event.data.td, event.data.elapsed);
       }
     };
-    worker.onerror = (event) => {
-      loadFailed(event.message);
+    current.onerror = (event) => {
+      if (worker !== current) return;
+      if (!ready) loadFailed(event.message);
+      else runtimeFailed(event.message);
     };
   }
 
+  function runtimeFailed(message) {
+    const detail = message ? `the solver failed: ${message}` : "the solver failed";
+    stop(detail);
+  }
+
   function loadFailed(message) {
+    activeRun = 0;
+    statusAfterReady = null;
     worker.terminate();
     ready = false;
     runWhenReady = false;
@@ -1457,10 +1519,12 @@ if (typeof document !== "undefined") {
     }
   }
 
-  function stop() {
+  function stop(retainedStatus = null) {
+    activeRun = 0;
+    runWhenReady = false;
     worker.terminate();
     settle();
-    startSolver();
+    startSolver(retainedStatus);
   }
 
   function settle() {
@@ -1471,7 +1535,7 @@ if (typeof document !== "undefined") {
     element("run").hidden = false;
   }
 
-  const setting = (id) => goatdRuntime.unsigned(element(id).value, id);
+  const setting = (id) => readUnsignedField(element(id), id, id !== "order");
 
   function run() {
     let settings;
@@ -1484,6 +1548,8 @@ if (typeof document !== "undefined") {
     clearTimeout(pending);
     drawGraph();
     writeAddress();
+    const id = ++runId;
+    activeRun = id;
     running = true;
     const started = performance.now();
     element("status").textContent = "running";
@@ -1494,6 +1560,7 @@ if (typeof document !== "undefined") {
     element("cancel").hidden = false;
     document.body.classList.add("busy");
     worker.postMessage({
+      id,
       graph: element("graph").value,
       ...settings,
     });
@@ -1536,8 +1603,21 @@ if (typeof document !== "undefined") {
 
   // A browser that brings the text back on reload keeps it; otherwise the
   // page opens on the first example.
-  startSolver();
   const opening = readAddress();
-  if (element("graph").value === "") loadExample(opening === -1 ? 0 : opening);
-  else drawGraph();
+  startSolver(opening.error);
+  if (element("graph").value === "") {
+    loadExample(opening.example === -1 ? 0 : opening.example, opening.error === null);
+  } else {
+    drawGraph(opening.error === null);
+  }
+}
+
+if (typeof module !== "undefined") {
+  module.exports = {
+    parseGr,
+    parseTd,
+    layoutTree,
+    summarise,
+    readUnsignedField,
+  };
 }

@@ -3,11 +3,18 @@
 // Shared by the page, worker and module smoke test.
 const goatdRuntime = {
   unsigned(value, name) {
-    const number = Number(value);
+    let number;
+    if (typeof value === "number") {
+      number = value;
+    } else if (typeof value === "string" && /^\d+$/.test(value)) {
+      number = Number(value);
+    } else {
+      number = NaN;
+    }
     if (!Number.isInteger(number) || number < 0 || number > 0xffffffff) {
       throw new Error(`${name} must be an integer from 0 to 4294967295`);
     }
-    return number;
+    return number === 0 ? 0 : number;
   },
 
   decompose(solver, graph, order, seed, budget) {
