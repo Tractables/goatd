@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use crate::decomposition::{TdBag, TreeDecomposition};
 use crate::error::Error;
-use crate::graph::Graph;
+use crate::graph::{CanonicalEdges, Graph};
 
 impl Graph {
     /// Render as a PACE `.gr` graph (1-indexed vertices).
@@ -42,7 +42,7 @@ impl Graph {
         let mut num_vertices: Option<u32> = None;
         let mut declared_edge_lines = 0u64;
         let mut num_edge_lines = 0u64;
-        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut edges = CanonicalEdges::with_capacity(0);
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('c') {
@@ -83,7 +83,7 @@ impl Graph {
             let u: u32 = parse_zero_based("vertex", "vertex id", first, u64::from(n))?;
             let v: u32 = parse_zero_based("vertex", "vertex id", second, u64::from(n))?;
             num_edge_lines += 1;
-            edges.push((u, v));
+            edges.push(u, v);
         }
         let Some(num_vertices) = num_vertices else {
             return Err(Error::Parse("no problem line".into()));
@@ -94,7 +94,10 @@ impl Graph {
                  {num_edge_lines}"
             )));
         }
-        Ok(Graph::new(num_vertices, edges))
+        Ok(Graph {
+            num_vertices,
+            edges: edges.finish(),
+        })
     }
 }
 

@@ -173,13 +173,57 @@ pub(super) fn lift_to_fine(coarse: &[u8], mapping: &[u32], fine: &mut Vec<u8>) {
 }
 
 /// `ceil((0.5 + max_imbalance) * total)`, the most either side of a bisection
-/// may hold, with `max_imbalance` read to nine decimal places. In floating
-/// point `(0.5 + 0.05) * 100.0` is a little above 55 and its ceiling is 56, so
-/// the product is taken in integers. `max_imbalance` is in `0.0..=0.5`.
+/// may hold, for `max_imbalance` in `0.0..=0.5`.
+///
+/// Evaluated in exact integer arithmetic at the lower boundary of
+/// `max_imbalance`'s IEEE-754 round-to-nearest-even interval, so any real
+/// imbalance `r` (decimal such as `0.05` or rational such as `1/6`, `2/7`,
+/// `1/15`, `1/11`) that rounds to `max_imbalance` never produces a bound above
+/// `ceil((0.5 + r) * total)`.
 pub(super) fn max_side_weight(total: u64, max_imbalance: f64) -> u64 {
-    const SCALE: u128 = 1_000_000_000;
-    let fraction = SCALE / 2 + (max_imbalance * SCALE as f64).round() as u128;
-    (u128::from(total) * fraction).div_ceil(SCALE) as u64
+    if total == 0 {
+        return 0;
+    }
+    if max_imbalance <= 0.0 {
+        return total.div_ceil(2);
+    }
+    if max_imbalance >= 0.5 {
+        return total;
+    }
+
+    // Lower midpoint `p / 2^k` of `max_imbalance`'s IEEE-754 rounding interval
+    // (`1 <= p < 2^55`, `55 <= k <= 1075`). Under round-to-nearest-even, an odd
+    // trailing bit excludes the midpoint (`r > p / 2^k`); an even bit includes
+    // it (`r >= p / 2^k`).
+    let bits = max_imbalance.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (p, k) = if exp_bits == 0 {
+        (2 * frac - 1, 1075)
+    } else if frac == 0 && exp_bits > 1 {
+        ((1u64 << 54) - 1, 1077 - exp_bits)
+    } else {
+        let mantissa = (1u64 << 52) | frac;
+        (2 * mantissa - 1, 1076 - exp_bits)
+    };
+
+    let half = total / 2;
+    // For `k >= 120`, `total * p < 2^64 * 2^55 = 2^119 < 2^(k - 1)`, so
+    // `0 < total * (p / 2^k) < 0.5` and `total * (0.5 + p / 2^k)` lies
+    // strictly inside `(half, half + 1)` whether `total` is even or odd.
+    if k >= 120 {
+        return half + 1;
+    }
+
+    let prod = u128::from(total) * u128::from(p);
+    let num = prod + (u128::from(total & 1) << (k - 1));
+    let extra = if bits & 1 == 1 {
+        (num >> k) + 1
+    } else {
+        let denom = 1u128 << k;
+        (num + denom - 1) >> k
+    };
+    half + extra as u64
 }
 
 /// Enforce the public bisection contract after uncoarsening. At the finest

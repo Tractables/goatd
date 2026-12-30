@@ -37,6 +37,42 @@ fn a_gr_file_parses_to_a_canonical_graph_and_writes_back_the_same() {
 }
 
 #[test]
+fn a_gr_file_handles_already_sorted_self_loop_and_duplicate_edge_lines() {
+    // Already strictly ascending edge lines (e.g. to_gr output).
+    let sorted = Graph::from_gr("p tw 5 4\n1 2\n1 5\n2 3\n4 5\n").expect("sorted .gr");
+    assert_eq!(sorted.edges(), [(0, 1), (0, 4), (1, 2), (3, 4)]);
+
+    // Reversed endpoints that are strictly ascending once oriented.
+    let reversed = Graph::from_gr("p tw 5 4\n2 1\n5 1\n3 2\n5 4\n").expect("reversed sorted .gr");
+    assert_eq!(reversed.edges(), sorted.edges());
+
+    // Self-loops count toward the declared edge-line count while being dropped.
+    let with_loops =
+        Graph::from_gr("p tw 5 5\n1 1\n1 2\n3 3\n2 3\n5 5\n").expect("sorted with self-loops");
+    assert_eq!(with_loops.edges(), [(0, 1), (1, 2)]);
+
+    let loops_only = Graph::from_gr("p tw 3 2\n1 1\n3 3\n").expect("self-loops only");
+    assert_eq!(loops_only.num_vertices(), 3);
+    assert!(loops_only.edges().is_empty());
+
+    // Adjacent and non-adjacent duplicates in both orientations.
+    let dups = Graph::from_gr("p tw 4 5\n1 2\n1 2\n3 4\n2 1\n4 3\n").expect("duplicates");
+    assert_eq!(dups.edges(), [(0, 1), (2, 3)]);
+
+    // Self-loops still validate vertex bounds and edge-line count.
+    assert_rejection_mentions(
+        Graph::from_gr("p tw 3 1\n4 4\n"),
+        "an out-of-range self-loop",
+        &["vertex 4", "declares 3"],
+    );
+    assert_rejection_mentions(
+        Graph::from_gr("p tw 3 1\n1 1\n1 2\n"),
+        "a self-loop pushing edge lines over the declared count",
+        &["declares 1 edge lines", "contains 2"],
+    );
+}
+
+#[test]
 fn a_rejected_gr_names_what_is_wrong() {
     let cases: &[(&str, &str, &[&str])] = &[
         (

@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use super::execution::{
-    ElimExit, ElimSink, ElimSteps, ElimStop, eliminate_in_order, residual_edges,
+    Cutoff, ElimExit, ElimSink, ElimSteps, ElimStop, eliminate_in_order, residual_edges,
 };
 use super::graph::EliminationGraph;
 use super::greedy::eliminate_min_fill;
@@ -64,7 +64,14 @@ pub(super) fn eliminate_nested_dissection(
     seed: u64,
     mut sink: ElimSink<'_>,
     stop: ElimStop,
+    complete_on_deadline: bool,
 ) -> ElimExit {
+    if graph.num_active == 0 {
+        return ElimExit::Complete;
+    }
+    if !complete_on_deadline && expired(stop.hard_deadline) {
+        return ElimExit::DeadlineReached(Cutoff::Hard);
+    }
     let (active, adjacency) = residual_edges(graph);
     // The active vertices are in index order, so a neighbour later in that list
     // is also the larger of the two original ids and each edge is emitted once.
@@ -78,7 +85,7 @@ pub(super) fn eliminate_nested_dissection(
     }
 
     let mut local = LocalIds::new(graph.len());
-    let order = nested_dissection_order(
+    let Some(order) = nested_dissection_order_inner(
         &active,
         &edges,
         &NestedDissectionParams {
@@ -90,20 +97,27 @@ pub(super) fn eliminate_nested_dissection(
         },
         &mut local,
         0,
-    );
+        !complete_on_deadline,
+    ) else {
+        return ElimExit::DeadlineReached(Cutoff::Hard);
+    };
 
-    // The order covers the residual whether or not the recursion finished: the
-    // levels that got their bisection keep it and the rest are in salt order.
-    // Building the bags from it is one pass over the residual, so a run the
-    // cutoff stopped is left that much time to finish rather than dropping
-    // everything the recursion did.
-    let stop = ElimStop {
-        hard_deadline: stop.hard_deadline.map(|deadline| {
-            deadline
-                .checked_add(elimination_allowance(active.len(), edges.len()))
-                .unwrap_or(deadline)
-        }),
-        ..stop
+    // When completing on deadline, the order covers the residual whether or
+    // not the recursion finished: the levels that got their bisection keep it
+    // and the rest are in salt order. Building the bags from it is one pass
+    // over the residual, so a completing run is left that much time to finish.
+    // When not completing on deadline, the hard deadline is not extended.
+    let stop = if complete_on_deadline {
+        ElimStop {
+            hard_deadline: stop.hard_deadline.map(|deadline| {
+                deadline
+                    .checked_add(elimination_allowance(active.len(), edges.len()))
+                    .unwrap_or(deadline)
+            }),
+            ..stop
+        }
+    } else {
+        stop
     };
     eliminate_in_order(graph, order, &mut sink, stop)
 }
@@ -130,6 +144,7 @@ fn elimination_allowance(vertices: usize, edges: usize) -> Duration {
 ///
 /// `local` is the scratch index every level renumbers through; it comes back
 /// with no vertex marked.
+#[cfg(test)]
 pub(super) fn nested_dissection_order(
     active: &[u32],
     edges: &[(u32, u32)],
@@ -137,16 +152,28 @@ pub(super) fn nested_dissection_order(
     local: &mut LocalIds,
     depth: u32,
 ) -> Vec<u32> {
+    nested_dissection_order_inner(active, edges, params, local, depth, false)
+        .expect("complete fallback always produces a full order")
+}
+
+fn nested_dissection_order_inner(
+    active: &[u32],
+    edges: &[(u32, u32)],
+    params: &NestedDissectionParams<'_>,
+    local: &mut LocalIds,
+    depth: u32,
+    stop_on_deadline: bool,
+) -> Option<Vec<u32>> {
     let salt = params.salt;
     let n = active.len();
     if n == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     if expired(params.hard_deadline) {
-        return salt_order(active, salt);
+        return (!stop_on_deadline).then(|| salt_order(active, salt));
     }
     if n <= params.base_case_size || depth >= MAX_RECURSION_DEPTH {
-        return base_min_fill_order(active, edges, params, local);
+        return base_min_fill_order(active, edges, params, local, stop_on_deadline);
     }
 
     // Relabel active into dense 0..n so multilevel bisection and separator
@@ -169,7 +196,7 @@ pub(super) fn nested_dissection_order(
     // when that passes. Same answer as a level that finds the cutoff already
     // reached on the way in.
     let Some(bisection) = bisection else {
-        return salt_order(active, salt);
+        return (!stop_on_deadline).then(|| salt_order(active, salt));
     };
     let sep =
         vertex_cover_separator::minimum_vertex_cover_separator(n, &local_edges, bisection.parts());
@@ -181,7 +208,7 @@ pub(super) fn nested_dissection_order(
 
     // Degenerate partition — nothing to recurse on. Fall back to local min-fill.
     if sep.side_a.is_empty() || sep.side_b.is_empty() || sep.separator.len() >= n {
-        return base_min_fill_order(active, edges, params, local);
+        return base_min_fill_order(active, edges, params, local, stop_on_deadline);
     }
 
     let side_a_global = local_to_global(&sep.side_a, active);
@@ -191,21 +218,29 @@ pub(super) fn nested_dissection_order(
     let edges_a = edges_induced_on(edges, &side_a_global, local);
     let edges_b = edges_induced_on(edges, &side_b_global, local);
 
-    let mut order = nested_dissection_order(&side_a_global, &edges_a, params, local, depth + 1);
-    order.extend(nested_dissection_order(
+    let mut order = nested_dissection_order_inner(
+        &side_a_global,
+        &edges_a,
+        params,
+        local,
+        depth + 1,
+        stop_on_deadline,
+    )?;
+    order.extend(nested_dissection_order_inner(
         &side_b_global,
         &edges_b,
         params,
         local,
         depth + 1,
-    ));
+        stop_on_deadline,
+    )?);
 
     // Order the separator by salt. In a valid TD every separator vertex sits
     // in the root bag above both sides, so their internal order only breaks
     // ties among bags of equal size.
     order.extend(salt_order(&sep_global, salt));
 
-    order
+    Some(order)
 }
 
 /// The fallback order for a stretch of vertices the recursion has no time to
@@ -229,7 +264,8 @@ fn base_min_fill_order(
     edges: &[(u32, u32)],
     params: &NestedDissectionParams<'_>,
     local: &mut LocalIds,
-) -> Vec<u32> {
+    stop_on_deadline: bool,
+) -> Option<Vec<u32>> {
     let salt = params.salt;
     let n = active.len();
     let local_edges = local_edges_for(active, edges, local);
@@ -251,6 +287,9 @@ fn base_min_fill_order(
         .map(|(l, _)| active[l as usize])
         .collect();
     if exit != ElimExit::Complete {
+        if stop_on_deadline {
+            return None;
+        }
         let mut rest: Vec<u32> = (0..n)
             .filter(|&local| local_graph.active[local])
             .map(|local| active[local])
@@ -258,7 +297,7 @@ fn base_min_fill_order(
         rest.sort_by_key(|&v| salt[v as usize]);
         order.extend(rest);
     }
-    order
+    Some(order)
 }
 
 /// Translate `edges` (global IDs) into dense 0..n local IDs where position `i`

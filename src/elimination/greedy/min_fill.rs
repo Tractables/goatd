@@ -111,7 +111,7 @@ impl<const RELATIVE: bool> ElimEntry for HeapEntry<RELATIVE> {
 fn scan_fill(
     scratch: &mut FillScratch,
     graph: &EliminationGraph,
-    weights: Option<&[u64]>,
+    mut weights: Option<(&[u64], &mut [u64])>,
     fill_count: &mut [u64],
     deadline: Option<Instant>,
     hard_deadline: Option<Instant>,
@@ -122,8 +122,13 @@ fn scan_fill(
         if !graph.active[v] {
             continue;
         }
-        *slot = match weights {
-            Some(weights) => scratch.weighted_fill_of(graph, v as u32, weights, &mut nbrs),
+        *slot = match weights.as_mut() {
+            Some((weights, nbr_weight_sum)) => {
+                let (fill, nbr_w) =
+                    scratch.weighted_fill_and_nbr_weight(graph, v as u32, weights, &mut nbrs);
+                nbr_weight_sum[v] = nbr_w;
+                fill
+            }
             None => scratch.fill_count_of(graph, v as u32),
         };
         // Paced by what the scores have cost, not by how many were taken: one
@@ -133,7 +138,7 @@ fn scan_fill(
             if expired(hard_deadline) {
                 return Seeded::Bailed;
             }
-            if expired(deadline) {
+            if deadline.is_some() && expired(deadline) {
                 return Seeded::CheapMode;
             }
         }
@@ -156,6 +161,9 @@ struct MinFill<'a, const RELATIVE: bool> {
     scratch: FillScratch,
     generation: Vec<u64>,
     score: Vec<u64>,
+    /// Sum of live neighbour weights per vertex for incremental weighted fill;
+    /// empty for unweighted runs.
+    nbr_weight_sum: Vec<u64>,
     affected: FillAffected,
     /// Whether `affected` holds what the last elimination disturbed. A
     /// `prepare` that reaches the deadline part way through clears itself and
@@ -171,22 +179,12 @@ struct MinFill<'a, const RELATIVE: bool> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FillOptions<'a> {
     /// Per-vertex weights: a missing pair counts the product of its ends'
-    /// weights rather than one. Each fill that changes is then counted again
-    /// rather than corrected, which is slower.
+    /// weights rather than one, maintained incrementally as fill edges are
+    /// added.
     pub(crate) weights: Option<&'a [u64]>,
     /// Whether the vertices found left as one clique go by salt and then
     /// number, as the ties do, rather than in their entries' order.
     pub(crate) ranked_tail: bool,
-}
-
-impl<const RELATIVE: bool> MinFill<'_, RELATIVE> {
-    fn deadline_outcome(&mut self, graph: &EliminationGraph) -> AfterElim {
-        if graph.num_active > CHEAP_MODE_MAX_ACTIVE {
-            AfterElim::Bail
-        } else {
-            AfterElim::EnterCheapMode
-        }
-    }
 }
 
 impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
@@ -238,10 +236,14 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
         hard_deadline: Option<Instant>,
     ) -> Seeded {
         let mut fill_count: Vec<u64> = vec![0; graph.len()];
+        let weighted = self
+            .options
+            .weights
+            .map(|weights| (weights, self.nbr_weight_sum.as_mut_slice()));
         let outcome = scan_fill(
             &mut self.scratch,
             graph,
-            self.options.weights,
+            weighted,
             &mut fill_count,
             deadline,
             hard_deadline,
@@ -268,7 +270,12 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
         nbrs: &[u32],
         deadline: Option<Instant>,
     ) {
-        self.prepared = self.affected.prepare(graph, v, nbrs, true, deadline);
+        self.prepared = match self.options.weights {
+            Some(weights) => self
+                .affected
+                .prepare_weighted(graph, v, nbrs, true, weights, deadline),
+            None => self.affected.prepare(graph, v, nbrs, true, deadline),
+        };
         if self.prepared {
             graph.eliminate_prepared(v, nbrs, &self.affected.fill_edges());
         } else {
@@ -277,13 +284,19 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
     }
 
     fn eliminate_simplicial(&mut self, graph: &mut EliminationGraph, v: u32, nbrs: &[u32]) {
-        self.prepared = self.affected.prepare(graph, v, nbrs, false, None);
+        self.prepared = match self.options.weights {
+            Some(weights) => self
+                .affected
+                .prepare_weighted(graph, v, nbrs, false, weights, None),
+            None => self.affected.prepare(graph, v, nbrs, false, None),
+        };
         graph.remove_without_fill_nbrs(v, nbrs);
     }
 
     fn after_eliminate(
         &mut self,
         graph: &EliminationGraph,
+        v: u32,
         nbrs: &[u32],
         cheap_mode: bool,
         deadline: Option<Instant>,
@@ -301,32 +314,12 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
         }
 
         if !self.prepared {
-            return self.deadline_outcome(graph);
+            return AfterElim::DeadlineReached;
         }
-        if let Some(weights) = self.options.weights {
-            // The prepare found the vertices outside N(v) whose fill changed;
-            // weighted, each is counted again, as is each neighbour of v.
-            while let Some((vertex, _)) = self.affected.pop_delta(graph) {
-                let score = self
-                    .scratch
-                    .weighted_fill_of(graph, vertex, weights, &mut self.nbrs);
-                self.push(graph, vertex, score);
-            }
-            self.affected.clear_neighbours(graph, nbrs);
-            for &vertex in nbrs {
-                if graph.active[vertex as usize] {
-                    let score =
-                        self.scratch
-                            .weighted_fill_of(graph, vertex, weights, &mut self.nbrs);
-                    self.push(graph, vertex, score);
-                }
-            }
-            return AfterElim::Continue;
-        }
+        let mut pacer = DeadlinePacer::new();
         if filled_neighbourhood {
-            // Applying one delta is a bucket move, so this loop reads the
+            // Applying one delta is a heap push, so this loop reads the
             // deadline on the pacer's stride.
-            let mut pacer = DeadlinePacer::new();
             while let Some((vertex, delta)) = self.affected.pop_delta(graph) {
                 if pacer.due() && expired(deadline) {
                     // The neighbour terms this prepare left are never read now.
@@ -334,7 +327,7 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
                     // core pools its own, so they go back to zero here.
                     self.affected.clear();
                     self.affected.clear_neighbours(graph, nbrs);
-                    return self.deadline_outcome(graph);
+                    return AfterElim::DeadlineReached;
                 }
                 debug_assert!(delta <= self.score[vertex as usize]);
                 let score = self.score[vertex as usize].saturating_sub(delta);
@@ -342,12 +335,43 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
             }
         }
 
-        for &vertex in nbrs {
-            if graph.active[vertex as usize] {
-                let live = self
-                    .affected
-                    .neighbour_fill(graph, vertex, self.score[vertex as usize]);
-                self.push(graph, vertex, live);
+        if let Some(weights) = self.options.weights {
+            let elim = WeightedElim {
+                v_weight: weights[v as usize],
+                v_nbr_weight: self.nbr_weight_sum[v as usize],
+            };
+            for &vertex in nbrs {
+                if pacer.due() && expired(deadline) {
+                    self.affected.clear_neighbours(graph, nbrs);
+                    return AfterElim::DeadlineReached;
+                }
+                if graph.active[vertex as usize] {
+                    let u = vertex as usize;
+                    let old_nbr_w = self.nbr_weight_sum[u];
+                    let (live, gained_w) = self.affected.weighted_neighbour_fill(
+                        graph,
+                        vertex,
+                        self.score[u],
+                        weights[u],
+                        old_nbr_w,
+                        elim,
+                    );
+                    self.nbr_weight_sum[u] = old_nbr_w + gained_w - elim.v_weight;
+                    self.push(graph, vertex, live);
+                }
+            }
+        } else {
+            for &vertex in nbrs {
+                if pacer.due() && expired(deadline) {
+                    self.affected.clear_neighbours(graph, nbrs);
+                    return AfterElim::DeadlineReached;
+                }
+                if graph.active[vertex as usize] {
+                    let live =
+                        self.affected
+                            .neighbour_fill(graph, vertex, self.score[vertex as usize]);
+                    self.push(graph, vertex, live);
+                }
             }
         }
         AfterElim::Continue
@@ -384,6 +408,11 @@ pub(crate) fn eliminate_min_fill_with<const RELATIVE: bool>(
         scratch: FillScratch::new(n),
         generation: vec![0; n],
         score: vec![0; n],
+        nbr_weight_sum: if options.weights.is_some() {
+            vec![0; n]
+        } else {
+            Vec::new()
+        },
         affected: FillAffected::new(n),
         prepared: false,
         salt,

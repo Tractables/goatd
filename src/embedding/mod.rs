@@ -117,9 +117,8 @@ impl Embedding {
     ///
     /// `dim` is clamped to `1..=`[`MAX_DIM`] and `patience` of 0 is raised to
     /// 1, so a settled round always ends the loop. `seed` selects the stream
-    /// the starting positions are drawn from. A vertex with no neighbour is never
-    /// averaged and takes no part in the whitening statistics; the whitening
-    /// the rest of the cloud decides on still moves it.
+    /// the starting positions are drawn from. A vertex with no neighbour stays
+    /// at the origin and takes no part in averaging, whitening, or settling.
     ///
     /// The work is charged to the construction meter, so a budget stated in
     /// charged work covers the embedding as it covers everything else.
@@ -161,8 +160,14 @@ impl Embedding {
         let dim = dim.clamp(1, MAX_DIM);
         let mut rng = search_stream(seed);
         let mut coords = vec![0.0f32; adjacency.vertex_count() * dim];
-        for slot in &mut coords {
-            *slot = unit_interval(&mut rng);
+        let (starts, _) = adjacency.rows();
+        for vertex in 0..adjacency.vertex_count() {
+            if starts[vertex + 1] > starts[vertex] {
+                let base = vertex * dim;
+                for slot in &mut coords[base..base + dim] {
+                    *slot = unit_interval(&mut rng);
+                }
+            }
         }
         run_rounds(
             &mut coords,
@@ -314,9 +319,8 @@ fn run_rounds_dim<const D: usize>(
     // Building the adjacency, charged here whether this run built it or was
     // handed one, so that an embedding costs the meter the same either way.
     crate::meter::charge((vertex_count + targets.len()) as u64);
-    // The whitening statistics ignore vertices with no neighbour: they never
-    // move, so they would only add an isotropic cloud of starting positions to
-    // the covariance.
+    // Vertices with no neighbour stay at the origin and take no part in
+    // whitening or settling.
     let moving: Vec<u32> = (0..vertex_count as u32)
         .filter(|&vertex| starts[vertex as usize + 1] > starts[vertex as usize])
         .collect();
@@ -342,7 +346,7 @@ fn run_rounds_dim<const D: usize>(
 
         // The leading axis settles long before the whole cloud does, so a
         // consumer that reads only one axis can stop much earlier than this.
-        if is_settled_dim::<D>(coords, &next, starts, targets, budget.tolerance) {
+        if is_settled_dim::<D>(coords, &next, &moving, starts, targets, budget.tolerance) {
             settled += 1;
             if settled >= patience {
                 break;
@@ -409,6 +413,13 @@ fn row_at<const D: usize>(coords: &[f32], base: usize) -> &[f32; D] {
     row.try_into().expect("a row is D coordinates wide")
 }
 
+/// The mutable row of `D` coordinates that starts at `base`.
+#[inline(always)]
+fn row_at_mut<const D: usize>(coords: &mut [f32], base: usize) -> &mut [f32; D] {
+    let row: &mut [f32] = &mut coords[base..base + D];
+    row.try_into().expect("a row is D coordinates wide")
+}
+
 /// Run `body` on the row of every vertex the statistics are taken over.
 ///
 /// When every vertex moves, `moving` is `0..vertex_count` in order, which is
@@ -432,9 +443,31 @@ fn for_moving_rows<const D: usize>(
     }
 }
 
+/// Run `body` on the mutable row of every vertex with a neighbour.
+///
+/// Mirrors [`for_moving_rows`]: walks the rows directly when every vertex
+/// moves, and gathers through `moving` otherwise, leaving isolated vertices
+/// untouched.
+#[inline(always)]
+fn for_moving_rows_mut<const D: usize>(
+    coords: &mut [f32],
+    moving: &[u32],
+    mut body: impl FnMut(&mut [f32; D]),
+) {
+    if moving.len() * D == coords.len() {
+        for row in coords.as_chunks_mut::<D>().0 {
+            body(row);
+        }
+    } else {
+        for &vertex in moving {
+            body(row_at_mut::<D>(coords, vertex as usize * D));
+        }
+    }
+}
+
 /// Whether two whitened clouds agree to `tolerance` in the quantities read
-/// back out of one: the squared distance of a vertex from the centre, and the
-/// squared length of an edge.
+/// back out of one: the squared distance of a moving vertex from the centre,
+/// and the squared length of an edge.
 ///
 /// Whitening fixes the frame only up to a rotation — two axes with close
 /// eigenvalues can come back swapped or flipped — so comparing coordinates
@@ -448,54 +481,100 @@ fn for_moving_rows<const D: usize>(
 fn is_settled_dim<const D: usize>(
     coords: &[f32],
     previous: &[f32],
+    moving: &[u32],
     starts: &[usize],
     targets: &[u32],
     tolerance: f32,
 ) -> bool {
-    for (row, was) in coords
-        .as_chunks::<D>()
-        .0
-        .iter()
-        .zip(previous.as_chunks::<D>().0)
-    {
-        let mut now = 0.0f32;
-        let mut before = 0.0f32;
-        for (value, earlier) in row.iter().zip(was) {
-            now += value * value;
-            before += earlier * earlier;
-        }
-        if (now - before).abs() > tolerance {
-            return false;
-        }
-    }
-    for vertex in 0..starts.len().saturating_sub(1) {
-        let base = vertex * D;
-        let row = row_at::<D>(coords, base);
-        let was = row_at::<D>(previous, base);
-        for &neighbour in &targets[starts[vertex]..starts[vertex + 1]] {
-            // Every edge is stored from both ends; measure it once.
-            if neighbour as usize <= vertex {
-                continue;
+    if moving.len() * D == coords.len() {
+        for (row, was) in coords
+            .as_chunks::<D>()
+            .0
+            .iter()
+            .zip(previous.as_chunks::<D>().0)
+        {
+            if eccentricity_changed::<D>(row, was, tolerance) {
+                return false;
             }
-            let other = neighbour as usize * D;
-            let other_row = row_at::<D>(coords, other);
-            let other_was = row_at::<D>(previous, other);
-            let mut now = 0.0f32;
-            let mut before = 0.0f32;
-            for (((value, other_value), earlier), other_earlier) in
-                row.iter().zip(other_row).zip(was).zip(other_was)
-            {
-                let offset = value - other_value;
-                now += offset * offset;
-                let earlier = earlier - other_earlier;
-                before += earlier * earlier;
+        }
+        for vertex in 0..starts.len().saturating_sub(1) {
+            if edges_changed::<D>(coords, previous, starts, targets, vertex, tolerance) {
+                return false;
             }
-            if (now - before).abs() > tolerance {
+        }
+    } else {
+        for &vertex in moving {
+            let base = vertex as usize * D;
+            if eccentricity_changed::<D>(
+                row_at::<D>(coords, base),
+                row_at::<D>(previous, base),
+                tolerance,
+            ) {
+                return false;
+            }
+        }
+        for &vertex in moving {
+            if edges_changed::<D>(
+                coords,
+                previous,
+                starts,
+                targets,
+                vertex as usize,
+                tolerance,
+            ) {
                 return false;
             }
         }
     }
     true
+}
+
+#[inline(always)]
+fn eccentricity_changed<const D: usize>(row: &[f32; D], was: &[f32; D], tolerance: f32) -> bool {
+    let mut now = 0.0f32;
+    let mut before = 0.0f32;
+    for (value, earlier) in row.iter().zip(was) {
+        now += value * value;
+        before += earlier * earlier;
+    }
+    (now - before).abs() > tolerance
+}
+
+#[inline(always)]
+fn edges_changed<const D: usize>(
+    coords: &[f32],
+    previous: &[f32],
+    starts: &[usize],
+    targets: &[u32],
+    vertex: usize,
+    tolerance: f32,
+) -> bool {
+    let base = vertex * D;
+    let row = row_at::<D>(coords, base);
+    let was = row_at::<D>(previous, base);
+    for &neighbour in &targets[starts[vertex]..starts[vertex + 1]] {
+        // Every edge is stored from both ends; measure it once.
+        if neighbour as usize <= vertex {
+            continue;
+        }
+        let other = neighbour as usize * D;
+        let other_row = row_at::<D>(coords, other);
+        let other_was = row_at::<D>(previous, other);
+        let mut now = 0.0f32;
+        let mut before = 0.0f32;
+        for (((value, other_value), earlier), other_earlier) in
+            row.iter().zip(other_row).zip(was).zip(other_was)
+        {
+            let offset = value - other_value;
+            now += offset * offset;
+            let earlier = earlier - other_earlier;
+            before += earlier * earlier;
+        }
+        if (now - before).abs() > tolerance {
+            return true;
+        }
+    }
+    false
 }
 
 /// Recentre the cloud, rotate it onto the eigenvectors of its covariance, and
@@ -507,39 +586,36 @@ fn is_settled_dim<const D: usize>(
 /// ascending order of the graph's own spectrum, and the leading axis is the
 /// Fiedler-like one.
 ///
-/// `moving` carries the vertices the statistics are taken over. An axis with
-/// no spread left is jittered from `rng` so that the rescaling has something
-/// to divide by and repeated rounds cannot collapse the cloud.
+/// `moving` carries the vertices with a neighbour; only their rows are
+/// measured and transformed, leaving isolated vertices at the origin. An axis
+/// with no spread left is jittered from `rng` so that the rescaling has
+/// something to divide by and repeated rounds cannot collapse the cloud.
 fn whiten_dim<const D: usize>(coords: &mut [f32], moving: &[u32], rng: &mut Xorshift64) {
     let mut covariance = centre_and_covariance_dim::<D>(coords, moving);
-    rotate_by_principal_axes_dim::<D>(coords, &mut covariance);
+    rotate_by_principal_axes_dim::<D>(coords, moving, &mut covariance);
 
     // Every axis is measured from its own column and rescaled in it, and
     // nothing an axis does reaches another one, so the columns are measured
     // together and rescaled together instead of a strided pass over the whole
-    // cloud per axis. A jittered axis is remeasured where it is jittered, so
-    // the generator is still drawn from in axis order.
+    // cloud per axis. A flat axis is jittered and remeasured on its column
+    // alone, in axis order, so the generator is still drawn from in axis order.
     let (mut means, mut deviations) = axis_spreads_dim::<D>(coords, moving);
     let mut scales = [1.0f64; D];
     for axis in 0..D {
         if deviations[axis] <= FLAT_AXIS_DEVIATION {
             // A flat axis carries no direction to rescale. Spread it from the
             // generator so the cloud keeps its dimension in the next round.
-            for row in coords.as_chunks_mut::<D>().0 {
-                row[axis] += unit_interval(rng) - 0.5;
-            }
-            let (jittered, spread) = axis_spreads_dim::<D>(coords, moving);
-            (means[axis], deviations[axis]) = (jittered[axis], spread[axis]);
+            (means[axis], deviations[axis]) = jitter_axis_dim::<D>(coords, moving, axis, rng);
         }
         if deviations[axis] > FLAT_AXIS_DEVIATION {
             scales[axis] = 1.0 / deviations[axis];
         }
     }
-    for row in coords.as_chunks_mut::<D>().0 {
+    for_moving_rows_mut::<D>(coords, moving, |row| {
         for ((value, mean), scale) in row.iter_mut().zip(&means).zip(&scales) {
             *value = ((f64::from(*value) - mean) * scale) as f32;
         }
-    }
+    });
 }
 
 fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &[u32]) -> [[f64; D]; D] {
@@ -554,35 +630,21 @@ fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &[u32])
     for value in &mut centre {
         *value /= count;
     }
-    // The same shift is taken off every row, so it is rounded to `f32` once
-    // instead of once per row.
+    // The same shift is taken off every moving row, so it is rounded to `f32`
+    // once instead of once per row. Each row's new coordinate is stored first
+    // and read back from the cloud, so the covariance sums the `f32` values
+    // the cloud holds.
     let mut shift = [0.0f32; D];
     for (slot, value) in shift.iter_mut().zip(&centre) {
         *slot = *value as f32;
     }
     let mut covariance = [[0.0f64; D]; D];
-    if moving.len() * D == coords.len() {
-        // Every vertex takes part in the statistics, so the shift comes off
-        // the same rows, in the same order, that the covariance sums over.
-        // The row's new coordinate is stored first and read back from the
-        // cloud, so the covariance still sums the `f32` values the cloud
-        // holds.
-        for row in coords.as_chunks_mut::<D>().0 {
-            for (value, taken) in row.iter_mut().zip(&shift) {
-                *value -= *taken;
-            }
-            accumulate_covariance(&mut covariance, row);
+    for_moving_rows_mut::<D>(coords, moving, |row| {
+        for (value, taken) in row.iter_mut().zip(&shift) {
+            *value -= *taken;
         }
-    } else {
-        for row in coords.as_chunks_mut::<D>().0 {
-            for (value, taken) in row.iter_mut().zip(&shift) {
-                *value -= *taken;
-            }
-        }
-        for_moving_rows::<D>(coords, moving, |row| {
-            accumulate_covariance(&mut covariance, row);
-        });
-    }
+        accumulate_covariance(&mut covariance, row);
+    });
     for i in 0..D {
         let (upper, lower) = covariance.split_at_mut(i + 1);
         let cells = &mut upper[i];
@@ -598,6 +660,7 @@ fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &[u32])
 
 fn rotate_by_principal_axes_dim<const D: usize>(
     coords: &mut [f32],
+    moving: &[u32],
     covariance: &mut [[f64; D]; D],
 ) {
     let mut vectors = [[0.0f64; D]; D];
@@ -612,17 +675,18 @@ fn rotate_by_principal_axes_dim<const D: usize>(
             .then(left.cmp(&right))
     });
 
-    // The rotation reads the eigenvector matrix by column, once per row of the
-    // cloud. Permuting it into the axis order here lets the row loop run `i`
-    // outside and the axis inside: every axis still sums over `i` ascending,
-    // and a coordinate is widened to `f64` once instead of once per axis.
+    // The rotation reads the eigenvector matrix by column, once per moving row
+    // of the cloud. Permuting it into the axis order here lets the row loop run
+    // `i` outside and the axis inside: every axis still sums over `i`
+    // ascending, and a coordinate is widened to `f64` once instead of once per
+    // axis.
     let mut permuted = [[0.0f64; D]; D];
     for (i, weights) in permuted.iter_mut().enumerate() {
         for (weight, &column) in weights.iter_mut().zip(&order) {
             *weight = vectors[i][column];
         }
     }
-    for row in coords.as_chunks_mut::<D>().0 {
+    for_moving_rows_mut::<D>(coords, moving, |row| {
         let mut rotated = [0.0f64; D];
         for (i, weights) in permuted.iter().enumerate() {
             let coordinate = f64::from(row[i]);
@@ -633,7 +697,30 @@ fn rotate_by_principal_axes_dim<const D: usize>(
         for (value, projection) in row.iter_mut().zip(&rotated) {
             *value = *projection as f32;
         }
-    }
+    });
+}
+
+/// Perturb one flat axis over `moving` and return its new mean and standard
+/// deviation.
+fn jitter_axis_dim<const D: usize>(
+    coords: &mut [f32],
+    moving: &[u32],
+    axis: usize,
+    rng: &mut Xorshift64,
+) -> (f64, f64) {
+    let count = moving.len() as f64;
+    let mut mean = 0.0f64;
+    for_moving_rows_mut::<D>(coords, moving, |row| {
+        row[axis] += unit_interval(rng) - 0.5;
+        mean += f64::from(row[axis]);
+    });
+    mean /= count;
+    let mut variance = 0.0f64;
+    for_moving_rows::<D>(coords, moving, |row| {
+        let offset = f64::from(row[axis]) - mean;
+        variance += offset * offset;
+    });
+    (mean, (variance / count).sqrt())
 }
 
 /// Add one recentred row's outer product to the upper triangle of

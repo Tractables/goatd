@@ -2196,3 +2196,149 @@ fn portfolio_config_equality_and_debug_cover_float_fields() {
         "missing field in {debug}"
     );
 }
+
+#[test]
+fn runs_flowcutter_candidate_requires_hard_budget_for_minimum_window() {
+    assert!(!PortfolioConfig::standard().runs_flowcutter_candidate());
+    assert!(
+        !PortfolioConfig::standard_with_budget(Duration::from_millis(10))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        !PortfolioConfig::standard_with_budget(Duration::from_millis(24))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        PortfolioConfig::standard_with_budget(Duration::from_millis(25))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        PortfolioConfig::standard_with_budget(Duration::from_millis(10))
+            .with_hard_budget(Duration::from_millis(50))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        !PortfolioConfig::standard_with_budget(Duration::from_millis(10))
+            .with_hard_budget(Duration::from_millis(49))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        PortfolioConfig::standard()
+            .with_flowcutter(Duration::from_millis(50))
+            .runs_flowcutter_candidate()
+    );
+    assert!(
+        !PortfolioConfig::standard()
+            .with_flowcutter(Duration::from_millis(49))
+            .runs_flowcutter_candidate()
+    );
+}
+
+#[test]
+fn zero_restart_floor_for_sampling_patience_is_rejected() {
+    let config = PortfolioConfig::standard()
+        .with_sampling_patience(SamplingPatience::Halving { min_restarts: 0 });
+    let message = validate(config).unwrap_err().to_string();
+    assert!(
+        message.contains("positive") && message.contains("patience"),
+        "unexpected message: {message}"
+    );
+}
+
+#[test]
+fn variety_draws_honors_wall_guard() {
+    let graph = Graph::new(
+        6,
+        [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 0),
+            (0, 3),
+            (1, 4),
+            (2, 5),
+        ],
+    );
+    let weights = vec![1; 6];
+    let mut prebuilt = crate::elimination::engine::prebuild(&graph, None);
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let _wall = crate::deadline::WallGuard::new(Some(epoch));
+    let mut set =
+        CandidateSet::best_only().collecting_bags(crate::decomposition::BagPoolLimits::standard());
+    let window_end = crate::meter::now() + secs(10);
+    let before = crate::meter::units_spent();
+
+    super::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
+
+    assert!(
+        set.bag_pool().expect("pool present").is_empty(),
+        "an expired WallGuard must stop variety_draws before any draw runs"
+    );
+    assert_eq!(crate::meter::units_spent(), before);
+}
+
+#[test]
+fn variety_draws_reuses_prebuilt_and_populates_pool() {
+    // 6-vertex prism plus a degree-2 chain that prebuild reduces once, so
+    // reusing `prebuilt` avoids re-running reductions four times.
+    let mut edges = vec![
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 0),
+        (0, 3),
+        (1, 4),
+        (2, 5),
+    ];
+    for v in 6..26u32 {
+        edges.push((v - 1, v));
+    }
+    edges.push((25, 0));
+    let graph = Graph::new(26, edges);
+    let weights = vec![1; 26];
+    let epoch = Instant::now();
+
+    let (reused_units, pool_len) = {
+        let mut prebuilt = crate::elimination::engine::prebuild(&graph, None);
+        let _meter = crate::meter::arm(epoch);
+        let mut set = CandidateSet::best_only()
+            .collecting_bags(crate::decomposition::BagPoolLimits::standard());
+        let window_end = crate::meter::now() + secs(10);
+        let start = crate::meter::units_spent();
+        super::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
+        (
+            crate::meter::units_spent() - start,
+            set.bag_pool().expect("pool present").len(),
+        )
+    };
+
+    let fresh_units = {
+        let _meter = crate::meter::arm(epoch);
+        let start = crate::meter::units_spent();
+        for (index, degree_coefficient) in [-6i8, -3, 3, 6].into_iter().enumerate() {
+            let _ = crate::elimination::decompose(
+                &graph,
+                Order::FillDegreeSampled {
+                    weights: &weights,
+                    degree_coefficient,
+                },
+                (index as u64) + 1,
+                Some(Duration::from_millis(312)),
+            )
+            .unwrap();
+        }
+        crate::meter::units_spent() - start
+    };
+
+    assert!(pool_len > 0, "variety_draws should populate the bag pool");
+    assert!(
+        reused_units < fresh_units,
+        "reusing prebuilt should spend fewer units than four fresh prebuilds \
+         ({reused_units} vs {fresh_units})"
+    );
+}

@@ -228,3 +228,74 @@ fn a_used_scratch_decides_what_a_fresh_one_does() {
         assert_eq!(held_part, fresh_part, "{} vertices", hg.vertex_count);
     }
 }
+
+#[test]
+fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
+    use std::time::{Duration, Instant};
+
+    use super::{multilevel_bisect_once, multilevel_pass};
+    use crate::rng::{bisector_stream, restart_seed};
+
+    // 20x20 grid as a hypergraph of 2-pin and 3-pin nets (400 vertices).
+    let side = 20u32;
+    let mut hyperedges = Vec::new();
+    for r in 0..side {
+        for c in 0..side {
+            let v = r * side + c;
+            if c + 1 < side && r + 1 < side {
+                hyperedges.push(vec![v, v + 1, v + side]);
+            } else if c + 1 < side {
+                hyperedges.push(vec![v, v + 1]);
+            } else if r + 1 < side {
+                hyperedges.push(vec![v, v + side]);
+            }
+        }
+    }
+    let hg = Hypergraph::from_hyperedges((side * side) as usize, &hyperedges, None);
+    let seed = restart_seed(7, 0);
+
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let before = crate::meter::units_spent();
+    let pass0_part = multilevel_pass(
+        &hg,
+        None,
+        &mut bisector_stream(seed),
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    );
+    let pass0_units = crate::meter::units_spent() - before;
+
+    let unit_ms = crate::meter::UNITS_PER_MS;
+    let pre = unit_ms - 1 - (pass0_units % unit_ms);
+    let stop_ms = (pre + pass0_units) / unit_ms + 1;
+
+    let epoch2 = Instant::now();
+    let _meter2 = crate::meter::arm(epoch2);
+    crate::meter::charge(pre);
+    let mut stop = BisectionStop::new(Some(epoch2 + Duration::from_millis(stop_ms)));
+    let kept = multilevel_bisect_once(
+        &hg,
+        &mut bisector_stream(seed),
+        0.2,
+        1.0,
+        &mut FmScratch::new(),
+        &mut stop,
+    );
+    assert!(stop.stopped(), "fixture must hit stop during the V-cycle");
+    assert_eq!(kept, Some(pass0_part));
+
+    // A stop during Pass 0 still returns None.
+    let mut immediate = BisectionStop::new(Some(epoch2));
+    let aborted = multilevel_bisect_once(
+        &hg,
+        &mut bisector_stream(seed),
+        0.2,
+        1.0,
+        &mut FmScratch::new(),
+        &mut immediate,
+    );
+    assert!(immediate.stopped());
+    assert_eq!(aborted, None);
+}

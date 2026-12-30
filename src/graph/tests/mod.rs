@@ -64,3 +64,188 @@ fn an_induced_subgraph_rejects_an_ambiguous_vertex_list() {
     assert!(graph.induced_subgraph(&[0, 0]).is_err());
     assert!(graph.induced_subgraph(&[4]).is_err());
 }
+
+#[test]
+fn graph_try_new_handles_sorted_reversed_duplicates_self_loops_and_oob() {
+    // Already strictly ascending.
+    let sorted = Graph::try_new(5, [(0, 1), (0, 3), (1, 2), (3, 4)]).unwrap();
+    assert_eq!(sorted.edges(), [(0, 1), (0, 3), (1, 2), (3, 4)]);
+
+    // Reversed endpoints that become strictly ascending once oriented.
+    let reversed = Graph::try_new(5, [(1, 0), (3, 0), (2, 1), (4, 3)]).unwrap();
+    assert_eq!(reversed.edges(), sorted.edges());
+
+    // Self-loops interleaved with strictly ascending edges.
+    let with_loops = Graph::try_new(5, [(0, 0), (0, 1), (2, 2), (0, 3), (4, 4)]).unwrap();
+    assert_eq!(with_loops.edges(), [(0, 1), (0, 3)]);
+
+    // Adjacent duplicates (same and reversed orientation) still deduplicate.
+    let with_dups = Graph::try_new(5, [(0, 1), (0, 1), (1, 0), (1, 2), (1, 2)]).unwrap();
+    assert_eq!(with_dups.edges(), [(0, 1), (1, 2)]);
+
+    // Out-of-range self-loop is rejected before self-loops are skipped.
+    let oob_loop = Graph::try_new(4, [(4, 4)]).unwrap_err().to_string();
+    assert!(oob_loop.contains("(4, 4)"), "got: {oob_loop}");
+
+    // Out-of-range reversed edge reports the original orientation.
+    let oob_rev = Graph::try_new(4, [(4, 1)]).unwrap_err().to_string();
+    assert!(oob_rev.contains("(4, 1)"), "got: {oob_rev}");
+}
+
+#[test]
+fn induced_subgraph_matches_reference_and_meter_across_dense_and_sparse_paths() {
+    use crate::meter;
+
+    fn grid_edges(rows: u32, cols: u32, offset: u32) -> Vec<(u32, u32)> {
+        let mut edges = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = offset + r * cols + c;
+                if c + 1 < cols {
+                    edges.push((u, u + 1));
+                }
+                if r + 1 < rows {
+                    edges.push((u, u + cols));
+                }
+            }
+        }
+        edges
+    }
+
+    let big = Graph::new(
+        5000,
+        grid_edges(10, 10, 0)
+            .into_iter()
+            .chain(grid_edges(20, 20, 2000))
+            .chain((4900..4999).map(|v| (v, v + 1)))
+            .chain([(0, 4999), (50, 2050)]),
+    );
+    let mut local = LocalIds::new(big.num_vertices() as usize);
+
+    let subsets: Vec<(&str, Vec<u32>)> = vec![
+        ("empty", vec![]),
+        ("singleton", vec![2005]),
+        ("sparse_endpoints", vec![0, 4999]),
+        ("sparse_endpoints_rev", vec![4999, 0]),
+        (
+            "sparse_sorted",
+            (0..40).chain(2000..2060).chain(4950..4990).collect(),
+        ),
+        (
+            "sparse_unsorted",
+            (4950..4990)
+                .rev()
+                .chain((0..40).rev())
+                .chain(2000..2060)
+                .collect(),
+        ),
+        ("sparse_middle_only", (2010..2050).collect()),
+        ("dense_sorted_large", (1900..2700).collect()),
+        ("dense_unsorted_large", (1900..2700).rev().collect()),
+    ];
+
+    for (name, subset) in subsets {
+        let before_ref = meter::units_spent();
+        let expected_edges = induced_edges(big.edges(), &subset, &mut local);
+        let ref_spent = meter::units_spent() - before_ref;
+
+        let before_sub = meter::units_spent();
+        let sub = big.induced_subgraph(&subset).unwrap();
+        let sub_spent = meter::units_spent() - before_sub;
+
+        assert_eq!(sub.num_vertices(), subset.len() as u32, "{name}");
+        assert_eq!(sub.edges(), expected_edges.as_slice(), "{name}");
+        assert_eq!(sub_spent, ref_spent, "{name}: meter mismatch");
+    }
+
+    // Also exercise the V <= 4096 dense path directly with sorted and unsorted subsets.
+    let small = Graph::new(20, grid_edges(4, 5, 0));
+    let mut small_local = LocalIds::new(small.num_vertices() as usize);
+    for subset in [
+        vec![],
+        vec![7],
+        vec![0, 1, 5, 6, 19],
+        vec![19, 6, 5, 1, 0],
+        vec![5, 6, 7, 10, 11, 12],
+        vec![12, 7, 10, 5, 11, 6],
+    ] {
+        let before_ref = meter::units_spent();
+        let expected_edges = induced_edges(small.edges(), &subset, &mut small_local);
+        let ref_spent = meter::units_spent() - before_ref;
+
+        let before_sub = meter::units_spent();
+        let sub = small.induced_subgraph(&subset).unwrap();
+        let sub_spent = meter::units_spent() - before_sub;
+
+        assert_eq!(sub.edges(), expected_edges.as_slice());
+        assert_eq!(sub_spent, ref_spent);
+    }
+}
+
+#[test]
+fn induced_subgraph_rejects_invalid_inputs_in_order_without_charging() {
+    use crate::meter;
+
+    let small = Graph::new(8, [(0, 1), (2, 3), (4, 5)]);
+    let large = Graph::new(5000, [(0, 1), (2500, 2501), (4998, 4999)]);
+
+    let mut dense_large_dup: Vec<u32> = (0..700).collect();
+    dense_large_dup.push(350);
+
+    let cases: [(&Graph, &[u32], &str); 7] = [
+        (&small, &[8], "outside 0..8"),
+        (&small, &[1, 1, 8], "occurs more than once"),
+        (&small, &[8, 1, 1], "outside 0..8"),
+        (&large, &[5000], "outside 0..5000"),
+        (&large, &[10, 10, 5000], "occurs more than once"),
+        (&large, &[5000, 10, 10], "outside 0..5000"),
+        (&large, &dense_large_dup, "occurs more than once"),
+    ];
+
+    for (graph, bad, expected) in cases {
+        let before = meter::units_spent();
+        let err = graph.induced_subgraph(bad).unwrap_err().to_string();
+        assert_eq!(meter::units_spent(), before, "error must not charge meter");
+        assert!(err.contains(expected), "expected {expected:?}, got: {err}");
+    }
+}
+
+#[test]
+fn induced_subgraph_handles_huge_vertex_count_without_oom() {
+    use crate::meter;
+
+    let empty_huge = Graph::new(u32::MAX, []);
+    let empty_sub = empty_huge.induced_subgraph(&[]).unwrap();
+    assert_eq!(empty_sub.num_vertices(), 0);
+    assert!(empty_sub.edges().is_empty());
+
+    let single_sub = empty_huge.induced_subgraph(&[u32::MAX - 1]).unwrap();
+    assert_eq!(single_sub.num_vertices(), 1);
+    assert!(single_sub.edges().is_empty());
+
+    let pair_sorted = empty_huge.induced_subgraph(&[0, u32::MAX - 1]).unwrap();
+    assert_eq!(pair_sorted.num_vertices(), 2);
+    assert!(pair_sorted.edges().is_empty());
+
+    let pair_unsorted = empty_huge.induced_subgraph(&[u32::MAX - 1, 0]).unwrap();
+    assert_eq!(pair_unsorted.num_vertices(), 2);
+    assert!(pair_unsorted.edges().is_empty());
+
+    assert!(
+        empty_huge
+            .induced_subgraph(&[u32::MAX - 1, u32::MAX - 1])
+            .is_err()
+    );
+
+    let edged_huge = Graph::new(u32::MAX, [(0, u32::MAX - 1)]);
+    let before = meter::units_spent();
+    let empty_edged = edged_huge.induced_subgraph(&[]).unwrap();
+    assert_eq!(meter::units_spent() - before, 1);
+    assert!(empty_edged.edges().is_empty());
+
+    let sorted = edged_huge.induced_subgraph(&[0, u32::MAX - 1]).unwrap();
+    assert_eq!(sorted.edges(), [(0, 1)]);
+
+    let unsorted = edged_huge.induced_subgraph(&[u32::MAX - 1, 0]).unwrap();
+    assert_eq!(unsorted.edges(), [(0, 1)]);
+}

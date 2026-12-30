@@ -316,6 +316,17 @@ fn bag_is_subset(left: &TdBag, right: &TdBag) -> bool {
     true
 }
 
+fn bags_equal(left: &TdBag, right: &TdBag) -> bool {
+    if left.vertices.len() != right.vertices.len() {
+        return false;
+    }
+    if left.is_sorted() && right.is_sorted() {
+        left.vertices == right.vertices
+    } else {
+        bag_is_subset(left, right) && bag_is_subset(right, left)
+    }
+}
+
 pub(crate) struct SubsumedBagCompaction {
     representative: Vec<usize>,
     total_bag_size: usize,
@@ -380,10 +391,14 @@ impl TreeDecomposition {
             };
         }
 
-        let target = self.choose_subsuming_targets(bag_count);
+        let equal_rep = self.collapse_equal_bags(bag_count);
+        let target = self.choose_subsuming_targets(bag_count, &equal_rep);
         let mut representative = vec![usize::MAX; bag_count];
         let mut total_bag_size = 0usize;
         for start in 0..bag_count {
+            if equal_rep[start] != start {
+                continue;
+            }
             let mut root = start;
             while let Some(next) = target[root] {
                 root = if representative[next] == usize::MAX {
@@ -392,13 +407,13 @@ impl TreeDecomposition {
                     representative[next]
                 };
             }
-            let mut bag = start;
-            while representative[bag] == usize::MAX {
-                representative[bag] = root;
-                let Some(next) = target[bag] else {
+            let mut comp = start;
+            while representative[comp] == usize::MAX {
+                representative[comp] = root;
+                let Some(next) = target[comp] else {
                     break;
                 };
-                bag = next;
+                comp = next;
             }
             // `start`'s representative is settled by now, either here or by an
             // earlier walk that passed through it, so a bag that stands for
@@ -407,6 +422,9 @@ impl TreeDecomposition {
                 total_bag_size += self.bags[start].vertices.len();
             }
         }
+        for (bag, &comp) in equal_rep.iter().enumerate() {
+            representative[bag] = representative[comp];
+        }
 
         SubsumedBagCompaction {
             representative,
@@ -414,18 +432,60 @@ impl TreeDecomposition {
         }
     }
 
-    fn choose_subsuming_targets(&self, bag_count: usize) -> Vec<Option<usize>> {
-        // Each bag chooses at most one adjacent superset. Strict containment
-        // points toward a larger bag; equal bags point toward the lower index,
-        // so these links cannot cycle.
+    fn collapse_equal_bags(&self, bag_count: usize) -> Vec<usize> {
+        // Connected components of adjacent equal-content bags collapse to their
+        // lowest bag index before strict-superset targets are chosen, so a chain
+        // of equal bags next to a larger bag folds into that superset in one pass.
+        let mut equal_rep = vec![usize::MAX; bag_count];
+        let mut stack = Vec::new();
+        for start in 0..bag_count {
+            if equal_rep[start] != usize::MAX {
+                continue;
+            }
+            equal_rep[start] = start;
+            let bag_size = self.bags[start].vertices.len();
+            for &neighbour in &self.adj[start] {
+                if equal_rep[neighbour] == usize::MAX
+                    && self.bags[neighbour].vertices.len() == bag_size
+                    && bags_equal(&self.bags[start], &self.bags[neighbour])
+                {
+                    equal_rep[neighbour] = start;
+                    stack.push(neighbour);
+                }
+            }
+            while let Some(bag) = stack.pop() {
+                for &neighbour in &self.adj[bag] {
+                    if equal_rep[neighbour] == usize::MAX
+                        && self.bags[neighbour].vertices.len() == bag_size
+                        && bags_equal(&self.bags[start], &self.bags[neighbour])
+                    {
+                        equal_rep[neighbour] = start;
+                        stack.push(neighbour);
+                    }
+                }
+            }
+        }
+        equal_rep
+    }
+
+    fn choose_subsuming_targets(
+        &self,
+        bag_count: usize,
+        equal_rep: &[usize],
+    ) -> Vec<Option<usize>> {
+        // Each equal-bag component chooses at most one adjacent strict-superset
+        // component. Strict containment points toward a strictly larger bag, so
+        // these links cannot cycle.
         let mut target: Vec<Option<usize>> = vec![None; bag_count];
-        for (bag, chosen) in target.iter_mut().enumerate() {
-            let bag_size = self.bags[bag].vertices.len();
+        for (bag, &comp) in equal_rep.iter().enumerate() {
+            let bag_size = self.bags[comp].vertices.len();
+            let chosen = &mut target[comp];
             for &neighbour in &self.adj[bag] {
                 let neighbour_size = self.bags[neighbour].vertices.len();
-                if bag_size > neighbour_size || (bag_size == neighbour_size && neighbour > bag) {
+                if neighbour_size <= bag_size {
                     continue;
                 }
+                let neighbour_comp = equal_rep[neighbour];
                 // Whether this neighbour would win the choice is settled by
                 // the two sizes and the two indices, so it is settled before
                 // the bags are compared: a neighbour that loses to the one
@@ -434,10 +494,10 @@ impl TreeDecomposition {
                 let replace = chosen.is_none_or(|current| {
                     let current_size = self.bags[current].vertices.len();
                     neighbour_size > current_size
-                        || (neighbour_size == current_size && neighbour < current)
+                        || (neighbour_size == current_size && neighbour_comp < current)
                 });
-                if replace && bag_is_subset(&self.bags[bag], &self.bags[neighbour]) {
-                    *chosen = Some(neighbour);
+                if replace && bag_is_subset(&self.bags[comp], &self.bags[neighbour_comp]) {
+                    *chosen = Some(neighbour_comp);
                 }
             }
         }

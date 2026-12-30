@@ -56,6 +56,10 @@ pub(crate) struct SampleDraw<'a> {
 pub(crate) struct SampleSeed<'a> {
     pub initial_fill: Option<&'a [u64]>,
     pub active: Option<&'a [u32]>,
+    /// When true and `initial_fill` is absent, stop the initial fill scan once
+    /// `setup_deadline` (or a stop flag / wall cutoff) expires.
+    pub abortable_setup: bool,
+    pub setup_deadline: Option<Instant>,
 }
 
 /// A vertex's bucket key, and the live vertex count a negative coefficient
@@ -278,8 +282,16 @@ fn eliminate_sampled_fill_based(
     };
 
     let mut buckets = BucketMap::with_weights(bucket_storage, draw.weights, uniform_mass);
+    let mut setup_pacer = DeadlinePacer::new();
     for v in seeding_order(graph, seed.active) {
         debug_assert!(graph.active[v as usize]);
+        if seed.initial_fill.is_none()
+            && seed.abortable_setup
+            && setup_pacer.due()
+            && expired(seed.setup_deadline)
+        {
+            return ElimExit::DeadlineReached(Cutoff::Hard);
+        }
         seed_bucket(
             graph,
             v,

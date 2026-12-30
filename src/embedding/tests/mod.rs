@@ -1,4 +1,4 @@
-use super::{DEFAULT_TOLERANCE, Embedding};
+use super::{DEFAULT_MAX_ROUNDS, DEFAULT_PATIENCE, DEFAULT_TOLERANCE, Embedding, MAX_DIM};
 use crate::Graph;
 
 /// The path `0 — 1 — … — (n-1)`.
@@ -210,9 +210,10 @@ fn the_settling_test_ignores_a_rotated_frame() {
         .collect();
     let starts: [usize; 5] = [0, 1, 3, 5, 6];
     let targets: [u32; 6] = [1, 0, 2, 1, 3, 2];
+    let moving: [u32; 4] = [0, 1, 2, 3];
 
     assert!(
-        super::is_settled_dim::<2>(&coords, &turned, &starts, &targets, 0.0),
+        super::is_settled_dim::<2>(&coords, &turned, &moving, &starts, &targets, 0.0),
         "eccentricities and edge lengths do not turn with the frame",
     );
     // The same cloud with one vertex moved is not settled, so the test above
@@ -220,22 +221,316 @@ fn the_settling_test_ignores_a_rotated_frame() {
     let mut moved = turned.clone();
     moved[0] += 1.0;
     assert!(
-        !super::is_settled_dim::<2>(&coords, &moved, &starts, &targets, 0.0),
+        !super::is_settled_dim::<2>(&coords, &moved, &moving, &starts, &targets, 0.0),
         "a vertex that moved is a change in both quantities",
+    );
+}
+
+#[test]
+fn the_settling_test_ignores_isolated_vertices() {
+    let coords: [f32; 10] = [0.0, 1.0, 2.0, -1.0, -0.5, 0.25, 1.5, 3.0, 0.0, 0.0];
+    let mut previous = coords;
+    previous[8] = 1e6;
+    previous[9] = -1e6;
+    let starts: [usize; 6] = [0, 1, 3, 5, 6, 6];
+    let targets: [u32; 6] = [1, 0, 2, 1, 3, 2];
+    let moving: [u32; 4] = [0, 1, 2, 3];
+
+    assert!(
+        super::is_settled_dim::<2>(&coords, &previous, &moving, &starts, &targets, 0.0),
+        "changes on isolated rows must not prevent settling",
     );
 }
 
 #[test]
 fn an_isolated_vertex_takes_no_part_in_the_statistics() {
     // A 4×4 grid with one loose vertex added. The grid decides the whitening;
-    // the loose vertex is never averaged and is only carried by it.
-    let grid = grid(4);
-    let graph = Graph::new(17, grid.edges().iter().copied());
+    // the loose vertex stays at the origin and takes no part in averaging,
+    // whitening, or settling.
+    let base = grid(4);
+    let graph = Graph::new(17, base.edges().iter().copied());
 
-    let embedding = settle(&graph, 2, 2, 500);
+    let mut base_rounds = 0;
+    let base_embedding = Embedding::compute(
+        &base,
+        2,
+        2,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            base_rounds += 1;
+            false
+        },
+    );
+    let mut rounds = 0;
+    let embedding = Embedding::compute(
+        &graph,
+        2,
+        2,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            rounds += 1;
+            false
+        },
+    );
 
     assert_eq!(embedding.num_vertices(), 17);
+    for vertex in 0..17 {
+        assert!(
+            embedding
+                .coord(vertex)
+                .iter()
+                .all(|value| value.is_finite())
+                && embedding.eccentricity(vertex).is_finite(),
+            "vertex {vertex} overflowed: coord={:?}, ecc={} (ran {rounds} rounds vs base {base_rounds})",
+            embedding.coord(vertex),
+            embedding.eccentricity(vertex)
+        );
+    }
+    assert!(
+        rounds < DEFAULT_MAX_ROUNDS,
+        "a grid with an isolated vertex must settle, ran {rounds} rounds (base: {base_rounds})"
+    );
+    assert_eq!(
+        rounds, base_rounds,
+        "an isolated vertex must not delay settling (ran {rounds} vs base {base_rounds})"
+    );
+    assert!(
+        embedding
+            .coord(16)
+            .iter()
+            .all(|value| value.to_bits() == 0.0f32.to_bits()),
+        "isolated vertex must remain at exact +0.0, got {:?}",
+        embedding.coord(16)
+    );
+    for vertex in 0..16 {
+        assert_eq!(embedding.coord(vertex), base_embedding.coord(vertex));
+    }
     let attached: Vec<u32> = (0..16).collect();
     assert_whitened(&covariance(&embedding, &attached), embedding.dim());
     assert_eq!(embedding.rank_weights(true).len(), 17);
+}
+
+#[test]
+fn a_triangle_with_an_isolated_vertex_stays_finite_and_settles() {
+    let base = Graph::new(3, [(0, 1), (1, 2), (0, 2)]);
+    let graph = Graph::new(4, [(0, 1), (1, 2), (0, 2)]);
+
+    let mut base_rounds = 0;
+    let base_embedding = Embedding::compute(
+        &base,
+        2,
+        1,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            base_rounds += 1;
+            false
+        },
+    );
+    let mut rounds = 0;
+    let embedding = Embedding::compute(
+        &graph,
+        2,
+        1,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            rounds += 1;
+            false
+        },
+    );
+
+    for vertex in 0..4 {
+        assert!(
+            embedding
+                .coord(vertex)
+                .iter()
+                .all(|value| value.is_finite())
+                && embedding.eccentricity(vertex).is_finite(),
+            "vertex {vertex} overflowed: coord={:?}, ecc={} (ran {rounds} rounds vs base {base_rounds})",
+            embedding.coord(vertex),
+            embedding.eccentricity(vertex)
+        );
+    }
+    assert!(
+        rounds < DEFAULT_MAX_ROUNDS,
+        "K_3 + isolate must settle early, ran {rounds} rounds (base: {base_rounds})"
+    );
+    assert_eq!(
+        rounds, base_rounds,
+        "K_3 + isolate ran {rounds} rounds vs base {base_rounds}"
+    );
+    assert!(
+        embedding
+            .coord(3)
+            .iter()
+            .all(|value| value.to_bits() == 0.0f32.to_bits()),
+        "isolated vertex must remain at exact +0.0, got {:?}",
+        embedding.coord(3)
+    );
+    for vertex in 0..3 {
+        assert_eq!(embedding.coord(vertex), base_embedding.coord(vertex));
+    }
+    assert_eq!(embedding.eccentricity(3), 0.0);
+    let weights = embedding.rank_weights(true);
+    assert_eq!(weights.len(), 4);
+    assert_eq!(weights[3], u32::MAX);
+}
+
+#[test]
+fn a_triangle_with_an_isolated_vertex_in_high_dimension_stays_finite() {
+    let base = Graph::new(3, [(0, 1), (1, 2), (0, 2)]);
+    let graph = Graph::new(4, [(0, 1), (1, 2), (0, 2)]);
+
+    let base_embedding = settle(&base, MAX_DIM, 1, DEFAULT_MAX_ROUNDS);
+    let embedding = settle(&graph, MAX_DIM, 1, DEFAULT_MAX_ROUNDS);
+
+    for vertex in 0..4 {
+        assert!(
+            embedding
+                .coord(vertex)
+                .iter()
+                .all(|value| value.is_finite())
+                && embedding.eccentricity(vertex).is_finite(),
+            "vertex {vertex} overflowed: coord={:?}, ecc={}",
+            embedding.coord(vertex),
+            embedding.eccentricity(vertex)
+        );
+    }
+    assert!(
+        embedding
+            .coord(3)
+            .iter()
+            .all(|value| value.to_bits() == 0.0f32.to_bits()),
+        "isolated vertex must remain at exact +0.0, got {:?}",
+        embedding.coord(3)
+    );
+    for vertex in 0..3 {
+        assert_eq!(embedding.coord(vertex), base_embedding.coord(vertex));
+    }
+}
+
+#[test]
+fn an_isolated_vertex_in_any_position_stays_at_the_origin() {
+    // Vertices 0 and 2 are isolated; vertices 1, 3, 4 form a triangle.
+    let graph = Graph::new(5, [(1, 3), (3, 4), (1, 4)]);
+
+    for &(dim, max_rounds) in &[(2, 0), (2, DEFAULT_MAX_ROUNDS), (4, 100)] {
+        let mut rounds = 0;
+        let embedding = Embedding::compute(
+            &graph,
+            dim,
+            7,
+            max_rounds,
+            DEFAULT_PATIENCE,
+            DEFAULT_TOLERANCE,
+            &mut || {
+                rounds += 1;
+                false
+            },
+        );
+        for vertex in 0..5 {
+            assert!(
+                embedding
+                    .coord(vertex)
+                    .iter()
+                    .all(|value| value.is_finite())
+                    && embedding.eccentricity(vertex).is_finite(),
+                "dim={dim}, max_rounds={max_rounds}, vertex {vertex} non-finite: {:?}",
+                embedding.coord(vertex)
+            );
+        }
+        for isolated in [0u32, 2u32] {
+            assert!(
+                embedding
+                    .coord(isolated)
+                    .iter()
+                    .all(|value| value.to_bits() == 0.0f32.to_bits()),
+                "dim={dim}, max_rounds={max_rounds}, isolated vertex {isolated} moved: {:?}",
+                embedding.coord(isolated)
+            );
+        }
+        if dim == 2 && max_rounds == DEFAULT_MAX_ROUNDS {
+            assert!(
+                rounds < DEFAULT_MAX_ROUNDS,
+                "triangle with leading/middle isolates must settle, ran {rounds} rounds"
+            );
+            assert_whitened(&covariance(&embedding, &[1, 3, 4]), 2);
+        }
+    }
+}
+
+#[test]
+fn empty_and_edgeless_graphs_produce_zero_coordinates() {
+    let empty = Graph::new(0, []);
+    let mut stop_calls = 0;
+    let emb_empty = Embedding::compute(
+        &empty,
+        0,
+        5,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            stop_calls += 1;
+            false
+        },
+    );
+    assert_eq!(emb_empty.num_vertices(), 0);
+    assert_eq!(emb_empty.dim(), 1, "dim = 0 must clamp to 1");
+    assert_eq!(stop_calls, 0);
+    assert!(emb_empty.rank_weights(true).is_empty());
+    assert!(emb_empty.rank_weights(false).is_empty());
+
+    let single = Graph::new(1, []);
+    let emb_single = settle(&single, MAX_DIM + 5, 5, DEFAULT_MAX_ROUNDS);
+    assert_eq!(emb_single.num_vertices(), 1);
+    assert_eq!(emb_single.dim(), MAX_DIM, "dim > MAX_DIM must clamp");
+    assert!(
+        emb_single
+            .coord(0)
+            .iter()
+            .all(|value| value.to_bits() == 0.0f32.to_bits())
+    );
+    assert_eq!(emb_single.eccentricity(0), 0.0);
+    assert_eq!(emb_single.rank_weights(true), vec![0]);
+    assert_eq!(emb_single.rank_weights(false), vec![0]);
+
+    let edgeless = Graph::new(5, []);
+    let emb_edgeless = Embedding::compute(
+        &edgeless,
+        3,
+        9,
+        DEFAULT_MAX_ROUNDS,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            stop_calls += 1;
+            false
+        },
+    );
+    assert_eq!(stop_calls, 0);
+    assert_eq!(emb_edgeless.num_vertices(), 5);
+    for vertex in 0..5 {
+        assert!(
+            emb_edgeless
+                .coord(vertex)
+                .iter()
+                .all(|value| value.to_bits() == 0.0f32.to_bits()),
+            "edgeless vertex {vertex} should sit at exact +0.0, got {:?}",
+            emb_edgeless.coord(vertex)
+        );
+        assert_eq!(emb_edgeless.eccentricity(vertex), 0.0);
+    }
+    let weights_periph = emb_edgeless.rank_weights(true);
+    let weights_central = emb_edgeless.rank_weights(false);
+    assert_eq!(weights_periph.len(), 5);
+    assert_eq!(weights_periph, weights_central);
+    assert!(weights_periph.windows(2).all(|pair| pair[0] < pair[1]));
 }

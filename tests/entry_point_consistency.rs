@@ -46,6 +46,26 @@ fn bipartite_fixture() -> Graph {
     Graph::new(14, edges)
 }
 
+fn irregular_bipartite_fixture() -> Graph {
+    // Subdivided K_5 (vertices 0..5 on one side, 10 degree-2 vertices 5..15 on
+    // the other) plus a degree-5 vertex 15 adjacent to 0..5. The drop side has
+    // degrees [2 x 10, 5], so the bipartite lift walks two rungs ([u32::MAX, 2])
+    // whose lifted widths tie.
+    let mut edges = Vec::new();
+    let mut next = 5u32;
+    for i in 0..5u32 {
+        for j in (i + 1)..5u32 {
+            edges.push((i, next));
+            edges.push((j, next));
+            next += 1;
+        }
+    }
+    for i in 0..5u32 {
+        edges.push((i, next));
+    }
+    Graph::new(next + 1, edges)
+}
+
 #[test]
 fn unbudgeted_runs_agree_across_entry_points() {
     let mut rng = common::Rng(0x5eed_1212_000b);
@@ -120,6 +140,7 @@ fn metered_budgeted_runs_agree_across_entry_points() {
         ("grid_4x4", grid(4, 4), 10u64),
         ("grid_4x4", grid(4, 4), 50),
         ("bipartite_6x8", bipartite_fixture(), 10),
+        ("irregular_bipartite", irregular_bipartite_fixture(), 500),
         ("random_16", common::random_graph(&mut rng, 16), 10),
     ];
     let epoch = Instant::now();
@@ -214,4 +235,45 @@ fn metered_budgeted_runs_agree_across_entry_points() {
             );
         }
     }
+}
+
+#[test]
+fn bipartite_lift_multi_rung_preserves_best_flag() {
+    let graph = irregular_bipartite_fixture();
+    let weights = vec![1; graph.num_vertices() as usize];
+    let config = PortfolioConfig::standard_with_budget(Duration::from_millis(500));
+    let epoch = Instant::now();
+    let _guard = meter::arm(epoch);
+
+    let mut lift_outcomes = Vec::new();
+    let mut last_best = None;
+    let td = decompose_traced(&graph, &weights, 17, config, &mut |candidate| {
+        if candidate.stage == goatd::portfolio::Stage::BipartiteLift {
+            lift_outcomes.push(candidate.outcome);
+        }
+        if let CandidateOutcome::Produced {
+            best: true, width, ..
+        } = candidate.outcome
+        {
+            last_best = Some((candidate.stage, width));
+        }
+    })
+    .unwrap();
+
+    assert_eq!(
+        lift_outcomes.len(),
+        1,
+        "bipartite lift reports once across its rungs: {lift_outcomes:?}"
+    );
+    assert!(
+        matches!(
+            lift_outcomes[0],
+            CandidateOutcome::Produced { best: true, width, .. } if width == td.treewidth()
+        ),
+        "winning bipartite lift rung must keep best=true: {lift_outcomes:?}"
+    );
+    assert_eq!(
+        last_best,
+        Some((goatd::portfolio::Stage::BipartiteLift, td.treewidth()))
+    );
 }

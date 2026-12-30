@@ -56,13 +56,81 @@ fn the_side_bound_is_exact_where_floating_point_rounds_up() {
     assert_eq!(max_side_weight(100, 0.05), 55);
     assert_eq!(max_side_weight(20, 0.05), 11);
     assert_eq!(max_side_weight(101, 0.05), 56);
-    assert_eq!(max_side_weight(3, 0.0), 2);
+    assert_eq!(max_side_weight(1_000, 0.05), 550);
+    assert_eq!(max_side_weight(100, 0.1), 60);
     assert_eq!(max_side_weight(10, 0.2), 7);
+    assert_eq!(max_side_weight(100, 0.2), 70);
+    assert_eq!(max_side_weight(3, 0.0), 2);
+    assert_eq!(max_side_weight(10, 0.0), 5);
+    assert_eq!(max_side_weight(11, 0.0), 6);
     assert_eq!(
         max_side_weight(u64::from(u32::MAX), 0.5),
         u64::from(u32::MAX)
     );
+    assert_eq!(max_side_weight(u64::MAX, 0.5), u64::MAX);
     assert_eq!(balance_bounds(&[1; 100], 0.05), (45, 55));
+}
+
+#[test]
+fn the_side_bound_is_exact_on_rational_and_tiny_imbalances() {
+    assert_eq!(max_side_weight(6, 1.0 / 6.0), 4);
+    assert_eq!(max_side_weight(60, 1.0 / 6.0), 40);
+    assert_eq!(max_side_weight(600, 1.0 / 6.0), 400);
+    assert_eq!(max_side_weight(14, 2.0 / 7.0), 11);
+    assert_eq!(max_side_weight(140, 2.0 / 7.0), 110);
+    assert_eq!(max_side_weight(30, 1.0 / 15.0), 17);
+    assert_eq!(max_side_weight(300, 1.0 / 15.0), 170);
+    assert_eq!(max_side_weight(22, 1.0 / 11.0), 13);
+    assert_eq!(max_side_weight(120, 5.0 / 12.0), 110);
+    assert_eq!(max_side_weight(100, 0.07), 57);
+    assert_eq!(max_side_weight(10, 1e-12), 6);
+    assert_eq!(max_side_weight(10, 1e-15), 6);
+    assert_eq!(max_side_weight(10, f64::MIN_POSITIVE), 6);
+    assert_eq!(max_side_weight(10, f64::from_bits(1)), 6);
+    assert_eq!(max_side_weight(11, f64::from_bits(1)), 6);
+    assert_eq!(max_side_weight(0, 0.25), 0);
+
+    // Exhaustive check over all rationals p/q (1 <= q <= 60, 0 <= p <= q/2)
+    // and representative multiples of q.
+    for q in 1u64..=60 {
+        for p in 0..=q / 2 {
+            let imbalance = p as f64 / q as f64;
+            for mult in [1u64, 2, 3, 10] {
+                let n = q * mult;
+                let exact = (n * (q + 2 * p)).div_ceil(2 * q);
+                assert_eq!(
+                    max_side_weight(n, imbalance),
+                    exact,
+                    "n={n}, imbalance={p}/{q}",
+                );
+            }
+        }
+    }
+
+    // Monotonicity around adjacent representable f64 values, including powers
+    // of two and subnormal/normal boundaries.
+    let probes = [
+        f64::from_bits(1),
+        f64::from_bits(2),
+        f64::MIN_POSITIVE,
+        0.05,
+        1.0 / 15.0,
+        1.0 / 6.0,
+        0.2,
+        0.25,
+        2.0 / 7.0,
+        0.5_f64.next_down(),
+    ];
+    for x in probes {
+        let lo = x.next_down();
+        let hi = x.next_up();
+        for n in [1u64, 6, 10, 14, 30, 60, 100, 1_000, u64::from(u32::MAX)] {
+            let a = max_side_weight(n, lo);
+            let b = max_side_weight(n, x);
+            let c = max_side_weight(n, hi);
+            assert!(a <= b && b <= c && c <= n, "n={n}, x={x:?}: {a}, {b}, {c}",);
+        }
+    }
 }
 
 #[test]

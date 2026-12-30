@@ -395,3 +395,220 @@ fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
         "fixture must populate and reuse fill witnesses"
     );
 }
+
+fn path_with_one_fill_edge(n: u32) -> (Graph, TreeDecomposition) {
+    let graph = Graph::new(n, (0..n - 1).map(|v| (v, v + 1)));
+    let mut bags = Vec::with_capacity(n as usize - 1);
+    bags.push(vec![0, 1, 2]);
+    for v in 2..n - 1 {
+        bags.push(vec![v, v + 1]);
+    }
+    let edges: Vec<(usize, usize)> = (0..bags.len() - 1).map(|i| (i, i + 1)).collect();
+    let tree = TreeDecomposition::new(&graph, bags, edges).unwrap();
+    (graph, tree)
+}
+
+#[test]
+fn refine_completion_honours_wall_guard_rebuild_reserve() {
+    // 10,000 vertices on a path with one fill edge (0, 2): rebuild_units is
+    // ~100M, so the rebuild reserve is ~130 ms while completion + minimalize
+    // take less than 1 ms.
+    let n = 10_000u32;
+    let (graph, tree) = path_with_one_fill_edge(n);
+    let original = super::super::Rows::of(&graph);
+    let make_work = || super::super::Workspace {
+        completion: super::super::completion(&tree, n as usize, None).unwrap(),
+        scratch: super::super::Scratch::default(),
+    };
+
+    // With deadline = None and a WallGuard tighter than the ~130 ms rebuild
+    // reserve, refine_completion must reserve rebuild time and skip minimalize.
+    let mut work = make_work();
+    let tightened = {
+        let _wall =
+            crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_millis(40)));
+        super::super::refine_completion(
+            &mut work,
+            n as usize,
+            graph.edges().len(),
+            &original,
+            |v| v,
+            &mut super::super::NoWitnesses,
+            None,
+        )
+    };
+    assert!(
+        tightened.is_none(),
+        "wall cutoff tighter than rebuild reserve must skip the minimalize sweep",
+    );
+    assert!(
+        work.completion.contains(0, 2),
+        "skipped sweep must not drop fill edges",
+    );
+
+    // Unarmed explicit deadline + tighter WallGuard must also honour the wall
+    // reserve rather than dropping edges past the wall reserve.
+    let mut work = make_work();
+    let unarmed_both = {
+        let _wall =
+            crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_millis(40)));
+        super::super::refine_completion(
+            &mut work,
+            n as usize,
+            graph.edges().len(),
+            &original,
+            |v| v,
+            &mut super::super::NoWitnesses,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+    };
+    assert!(unarmed_both.is_none());
+    assert!(work.completion.contains(0, 2));
+
+    // With ample wall headroom, refine_completion drops (0, 2) and returns width 1.
+    let mut work = make_work();
+    let roomy = {
+        let _wall = crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_secs(5)));
+        super::super::refine_completion(
+            &mut work,
+            n as usize,
+            graph.edges().len(),
+            &original,
+            |v| v,
+            &mut super::super::NoWitnesses,
+            None,
+        )
+    };
+    assert_eq!(
+        roomy.expect("ample wall budget must rebuild").treewidth(),
+        1
+    );
+
+    // Under an armed meter with an advanced work clock and deadline = None
+    // (as in public Session::advance), a roomy wall deadline must still use
+    // real wall time rather than the work clock.
+    let mut work = make_work();
+    let armed_session = {
+        let _meter = crate::meter::arm(Instant::now());
+        crate::meter::charge(crate::meter::UNITS_PER_MS * 120_000);
+        let _wall = crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_secs(5)));
+        super::super::refine_completion(
+            &mut work,
+            n as usize,
+            graph.edges().len(),
+            &original,
+            |v| v,
+            &mut super::super::NoWitnesses,
+            None,
+        )
+    };
+    assert_eq!(
+        armed_session
+            .expect("wall reserve must stay on wall clock when deadline is None")
+            .treewidth(),
+        1,
+    );
+
+    // Under an armed meter with an explicit metered deadline, an enclosing
+    // WallGuard must not subtract its reserve ahead of the wall cutoff: even
+    // when wall time left (~40 ms) is below the ~130 ms rebuild reserve,
+    // minimalize still runs and drops (0, 2) while wall time remains.
+    let mut work = make_work();
+    {
+        let epoch = Instant::now();
+        let _meter = crate::meter::arm(epoch);
+        let _wall =
+            crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_millis(40)));
+        let _ = super::super::refine_completion(
+            &mut work,
+            n as usize,
+            graph.edges().len(),
+            &original,
+            |v| v,
+            &mut super::super::NoWitnesses,
+            Some(epoch + Duration::from_secs(60)),
+        );
+    }
+    assert!(
+        !work.completion.contains(0, 2),
+        "unexpired WallGuard must not suppress minimalize on a metered explicit deadline",
+    );
+}
+
+#[test]
+fn reserve_cutoff_expires_when_reserve_underflows_instant_epoch() {
+    let now = Instant::now();
+    assert_eq!(
+        super::super::reserve_cutoff(None, Duration::MAX),
+        Some(None)
+    );
+    assert_eq!(super::super::reserve_cutoff(Some(now), Duration::MAX), None);
+    let future = now + Duration::from_secs(10);
+    assert_eq!(
+        super::super::reserve_cutoff(Some(future), Duration::from_secs(3)),
+        Some(Some(future - Duration::from_secs(3))),
+    );
+}
+
+#[test]
+fn session_advance_honours_rebuild_reserve_under_budget_deadline() {
+    use crate::decomposition::polishing::{Advance, Budget, Pause};
+
+    let n = 10_000u32;
+    let (graph, tree) = path_with_one_fill_edge(n);
+    let mut session = Session::new(&graph, tree).unwrap();
+    // Put vertex n-1 first so removing it leaves fill edge (0, 2) intact.
+    let mut order: Vec<u32> = Vec::with_capacity(n as usize);
+    order.push(n - 1);
+    order.extend(0..n - 1);
+    session.set_vertex_order(order).unwrap();
+
+    // First step prepares the shared completion without a deadline.
+    assert!(matches!(
+        session.advance(Budget::new(1)),
+        Advance::Paused(Pause::Steps)
+    ));
+    let units_after_setup = session.progress().work_units;
+
+    // A wall deadline tighter than the ~130 ms rebuild reserve stops minimalize
+    // on vertex 0 (~1.63M units total, almost all from `completion.edges()`),
+    // instead of running full minimalize passes + `decompose_completion`
+    // (> 4.7M units).
+    let Advance::Proposal(proposal) =
+        session.advance(Budget::new(1).with_deadline(Instant::now() + Duration::from_millis(40)))
+    else {
+        panic!("rebuilding one vertex with a 1-step budget offers a proposal");
+    };
+    assert_eq!(proposal.candidate().treewidth(), 2);
+    proposal.reject();
+    let units_for_skipped_rebuild = session.progress().work_units - units_after_setup;
+    assert!(
+        units_for_skipped_rebuild < 2_000_000,
+        "skipped sweep should stop at vertex 0, charged {units_for_skipped_rebuild}",
+    );
+
+    // With ample wall headroom, Session::advance drops (0, 2) to width 1.
+    let (graph2, tree2) = path_with_one_fill_edge(n);
+    let mut roomy = Session::new(&graph2, tree2).unwrap();
+    let mut order2 = Vec::with_capacity(n as usize);
+    order2.push(n - 1);
+    order2.extend(0..n - 1);
+    roomy.set_vertex_order(order2).unwrap();
+    assert!(matches!(
+        roomy.advance(Budget::new(1)),
+        Advance::Paused(Pause::Steps)
+    ));
+    let roomy_units_after_setup = roomy.progress().work_units;
+    let Advance::Proposal(proposal) =
+        roomy.advance(Budget::new(1).with_deadline(Instant::now() + Duration::from_secs(5)))
+    else {
+        panic!("roomy wall budget offers a proposal");
+    };
+    assert_eq!(proposal.candidate().treewidth(), 1);
+    proposal.reject();
+    let units_for_roomy_rebuild = roomy.progress().work_units - roomy_units_after_setup;
+    assert!(
+        units_for_roomy_rebuild > 4_000_000,
+        "roomy rebuild must run minimalize and decompose_completion, charged {units_for_roomy_rebuild}",
+    );
+}

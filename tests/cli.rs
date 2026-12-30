@@ -629,8 +629,11 @@ fn the_trace_names_the_candidate_the_decomposition_came_from() {
     }
     let winner = winner.expect("a winner line");
     assert!(
-        candidates.iter().any(|line| line.starts_with(winner)),
-        "the winner must be one of the candidates: {err}"
+        candidates.iter().any(|line| {
+            line.strip_prefix(winner)
+                .is_some_and(|rest| rest.starts_with(" width="))
+        }),
+        "the winner must match a candidate's full identity: {winner}\n{err}"
     );
 
     let out = goatd(
@@ -1156,4 +1159,89 @@ fn the_portfolio_runs_a_maximum_cardinality_candidate_and_no_mcs_turns_it_off() 
 fn a_zero_gate_leaves_the_maximum_cardinality_candidate_unrun() {
     let err = traced_portfolio(&["--mcs-up-to", "0"]);
     assert!(!err.contains("candidate=maximum-cardinality"), "{err}");
+}
+
+#[test]
+fn reading_graph_and_weights_both_from_stdin_is_refused() {
+    let out = goatd(
+        &[
+            "-",
+            "--order",
+            "minfill",
+            "--ties",
+            "sample",
+            "--weights",
+            "-",
+        ],
+        Some(&grid_gr()),
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("\"-\"") && err.contains("--weights -"),
+        "expected both \"-\" and --weights - in: {err}"
+    );
+}
+
+#[test]
+fn refine_is_allowed_when_portfolio_budget_cannot_run_flowcutter() {
+    let out = goatd(
+        &["-", "--order", "portfolio", "--budget", "10", "--refine"],
+        Some(&grid_gr()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    let td = TreeDecomposition::from_td(&String::from_utf8_lossy(&out.stdout))
+        .expect("the CLI writes a .td");
+    td.validate(&Graph::from_gr(&grid_gr()).expect("the fixture parses"))
+        .expect("the CLI writes a valid decomposition");
+}
+
+#[test]
+fn the_trace_winner_names_the_pass_for_hedged_winners() {
+    // 6x6 torus (4-regular, large tie sets) so a hedged sampling candidate
+    // beats the six initial orders and the winner line carries `pass=`.
+    let mut edges = Vec::new();
+    for r in 0..6u32 {
+        for c in 0..6u32 {
+            let v = r * 6 + c;
+            edges.push((v, r * 6 + (c + 1) % 6));
+            edges.push((v, ((r + 1) % 6) * 6 + c));
+        }
+    }
+    let gr = Graph::new(36, edges).to_gr();
+    let out = goatd(
+        &[
+            "-",
+            "--order",
+            "portfolio",
+            "--no-drop-fill",
+            "--no-mcs",
+            "--no-mcsm",
+            "--trace",
+        ],
+        Some(&gr),
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    let mut candidates = Vec::new();
+    let mut winner = None;
+    for line in err.lines() {
+        if let Some(rest) = line.strip_prefix("c trace winner candidate=") {
+            winner = Some(rest);
+        } else if let Some(rest) = line.strip_prefix("c trace candidate=") {
+            candidates.push(rest);
+        }
+    }
+    let winner = winner.expect("a winner line");
+    assert!(
+        winner.contains(" pass="),
+        "expected a hedged winner with pass=: {winner}\n{err}"
+    );
+    assert!(
+        candidates.iter().any(|line| {
+            line.strip_prefix(winner)
+                .is_some_and(|rest| rest.starts_with(" width="))
+        }),
+        "winner must match a candidate line including pass=: {winner}\n{err}"
+    );
 }

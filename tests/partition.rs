@@ -309,3 +309,34 @@ fn both_public_bisectors_keep_the_side_bound_where_floating_point_rounds_up() {
         multilevel_hypergraph_bisect(&hypergraph, HypergraphBisectionConfig::new(0.05, 0)).unwrap();
     assert!(largest_side(bisection.parts()) <= 55);
 }
+
+#[test]
+fn both_public_bisectors_keep_the_side_bound_on_rational_imbalances() {
+    let cases = [
+        (5u32, 1u32, 1.0 / 6.0, 4usize),
+        (41, 19, 1.0 / 6.0, 40),
+        (12, 2, 2.0 / 7.0, 11),
+        (18, 12, 1.0 / 15.0, 17),
+    ];
+    for (big, small, imbalance, bound) in cases {
+        let graph = two_cliques(big, small);
+        let bisection =
+            multilevel_graph_bisect(&graph, GraphBisectionConfig::new(imbalance, 0)).unwrap();
+        assert!(
+            largest_side(bisection.parts()) <= bound,
+            "graph ({big}+{small}, {imbalance}): largest side {} > {bound}",
+            largest_side(bisection.parts()),
+        );
+
+        let hyperedges: Vec<Vec<u32>> = graph.edges().iter().map(|&(u, v)| vec![u, v]).collect();
+        let hypergraph = Hypergraph::new(big + small, &hyperedges, None).unwrap();
+        let bisection =
+            multilevel_hypergraph_bisect(&hypergraph, HypergraphBisectionConfig::new(imbalance, 0))
+                .unwrap();
+        assert!(
+            largest_side(bisection.parts()) <= bound,
+            "hypergraph ({big}+{small}, {imbalance}): largest side {} > {bound}",
+            largest_side(bisection.parts()),
+        );
+    }
+}
