@@ -60,6 +60,17 @@ impl<'g> Session<'g> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn trusted_with_shared(
+        graph: &'g Graph,
+        tree: TreeDecomposition,
+        shared: SharedCompletion,
+    ) -> Self {
+        let mut session = Self::trusted(graph, tree);
+        session.shared = Some((crate::adjacency::lists(graph), shared));
+        session
+    }
+
     /// The accepted incumbent, which is always valid for the original graph.
     pub fn current(&self) -> &TreeDecomposition {
         &self.best
