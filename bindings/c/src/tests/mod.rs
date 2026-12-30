@@ -60,6 +60,30 @@ fn tie_weights_are_only_read_with_sampling() {
 }
 
 #[test]
+fn null_tie_weights_with_nonzero_len_is_refused() {
+    let mut sampled = options(GOATD_ORDER_MIN_FILL);
+    sampled.sample_ties = true;
+    sampled.tie_weights = std::ptr::null();
+    sampled.tie_weights_len = 4;
+    refused(&sampled, "tie_weights is null");
+
+    let mut portfolio = options(GOATD_ORDER_PORTFOLIO);
+    portfolio.tie_weights = std::ptr::null();
+    portfolio.tie_weights_len = 4;
+    refused(&portfolio, "tie_weights is null");
+
+    let edges = PATH_EDGES;
+    let mut td = GoatdDecomposition::empty();
+    let status = unsafe { goatd_decompose(4, edges.as_ptr(), 3, &raw const sampled, &raw mut td) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT);
+    assert!(
+        last_error().contains("tie_weights is null"),
+        "{}",
+        last_error()
+    );
+}
+
+#[test]
 fn tie_weights_are_counted_against_the_graph() {
     // The count is the sampled elimination's own check, so the refusal
     // comes back from the construction rather than from `check_options`.
@@ -128,6 +152,9 @@ fn refinement_runs_after_every_order_but_the_budgeted_portfolio() {
         refined.budget_ms = 200;
         if order == GOATD_ORDER_PORTFOLIO {
             refused(&refined, "refine");
+            refined.budget_ms = 10;
+            check_options(&refined)
+                .expect("a budget whose hard window cannot run FlowCutter still allows refine");
         } else {
             check_options(&refined).expect("refinement runs after a budgeted construction");
         }

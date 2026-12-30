@@ -450,6 +450,11 @@ fn check_options(options: &GoatdOptions) -> Result<(), Error> {
             "GOATD_ORDER_MIN_FILL and GOATD_ORDER_MIN_DEGREE",
         );
     }
+    if options.tie_weights.is_null() && options.tie_weights_len != 0 {
+        return Err(invalid(
+            "tie_weights is null but tie_weights_len is not zero",
+        ));
+    }
     if !options.tie_weights.is_null() {
         if !greedy {
             return inert(

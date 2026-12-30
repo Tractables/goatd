@@ -1515,7 +1515,28 @@ fn run_bipartite_lift(
                     .best_width()
                     .is_none_or(|best| projection.lifted_width(&found) <= best)
             {
-                reported = Some(candidates.push(projection.lift(graph, &found)?, origin));
+                let outcome = candidates.push(projection.lift(graph, &found)?, origin);
+                let replace = match (reported, outcome) {
+                    (None, _) => true,
+                    (
+                        Some(CandidateOutcome::Produced {
+                            width: prev_width,
+                            total_bag_size: prev_bags,
+                            best: prev_best,
+                            ..
+                        }),
+                        CandidateOutcome::Produced {
+                            width,
+                            total_bag_size,
+                            best,
+                            ..
+                        },
+                    ) => best || (!prev_best && (width, total_bag_size) < (prev_width, prev_bags)),
+                    _ => false,
+                };
+                if replace {
+                    reported = Some(outcome);
+                }
             }
         }
         // This side has had the stage's share, so the other one is not tried
@@ -2417,7 +2438,7 @@ fn run_closing_stages(
     // search that runs out of its share hands back nothing.
     if recombine && !expired(recombine_end) {
         variety_draws(
-            graph,
+            &mut prepared.prebuilt,
             weights,
             seed,
             &mut prepared.candidates,
@@ -2683,7 +2704,7 @@ fn stage_reserve(graph: &Graph, started: Instant, window_end: Option<Instant>) -
 /// the search can build an answer out of. They take at most a quarter of the
 /// reserve, checked between draws, so the search keeps the rest.
 fn variety_draws(
-    graph: &Graph,
+    prebuilt: &mut engine::Prebuilt,
     weights: &[u32],
     seed: u64,
     candidates: &mut CandidateSet,
@@ -2693,24 +2714,42 @@ fn variety_draws(
     let Some(window_end) = window_end else {
         return;
     };
-    let share = crate::deadline::remaining(window_end) / 4;
+    let share = remaining(window_end) / 4;
     let stop = crate::meter::now() + share;
     let each = share / (COEFFICIENTS.len() as u32 * 2);
     for (index, degree_coefficient) in COEFFICIENTS.into_iter().enumerate() {
-        if crate::meter::now() >= stop {
+        if expired(Some(stop)) {
             return;
         }
+        let Ok(deadlines) =
+            crate::deadline::staged(crate::meter::now(), Some(each), None, "elimination")
+        else {
+            return;
+        };
         let order = Order::FillDegreeSampled {
             weights,
             degree_coefficient,
         };
-        let Ok(drawn) = crate::elimination::decompose(
-            graph,
-            order,
-            seed.wrapping_add(index as u64 + 1),
-            Some(each),
-        ) else {
-            return;
+        let drawn = match engine::run_order_prebuilt(
+            prebuilt,
+            engine::RunSpec {
+                order,
+                seed: seed.wrapping_add(index as u64 + 1),
+                sample_band: 0,
+                update_order_ties: false,
+                stop: ElimStop {
+                    soft_deadline: deadlines.soft,
+                    hard_deadline: deadlines.hard,
+                    width_bound: None,
+                },
+                complete_on_deadline: true,
+                setup_deadline: None,
+            },
+        ) {
+            engine::OrderRun::Completed(tree) | engine::OrderRun::CompletedAtDeadline(_, tree) => {
+                tree
+            }
+            engine::OrderRun::DeadlineAborted(_) | engine::OrderRun::WidthAborted => return,
         };
         let Some(pool) = candidates.bag_pool_mut() else {
             return;

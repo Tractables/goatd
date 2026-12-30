@@ -222,7 +222,8 @@ pub enum SamplingPatience {
     /// improving, instead of running the window out.
     Halving {
         /// Restarts that always run before the rule can stop anything, at most
-        /// half of what the schedule draws.
+        /// half of what the schedule draws. Must be at least 1; use
+        /// [`SamplingPatience::Off`] to turn the rule off.
         min_restarts: u64,
     },
 }
@@ -789,9 +790,21 @@ impl PortfolioConfig {
     /// Whether the schedule ends on a trailing FlowCutter candidate. A caller
     /// that would follow the portfolio with its own FlowCutter refinement has
     /// nothing to add when this is true — the candidate has already spent that
-    /// search inside the budget.
+    /// search inside the budget. Returns `false` when the configured budget or
+    /// effective hard window is below the 50 ms minimum a FlowCutter candidate
+    /// requires.
     pub fn runs_flowcutter_candidate(&self) -> bool {
-        self.flowcutter_budget.is_some()
+        let min = Duration::from_millis(MIN_FLOWCUTTER_CANDIDATE_MS);
+        let Some(budget) = self.flowcutter_budget else {
+            return false;
+        };
+        if budget < min {
+            return false;
+        }
+        let hard_budget = self
+            .hard_budget
+            .or_else(|| self.soft_budget.map(|soft| soft.saturating_mul(2)));
+        hard_budget.is_none_or(|hard| hard >= min)
     }
 
     /// Run the candidates that read sampling weights a second time on weights
@@ -1318,6 +1331,16 @@ pub(super) fn validate(config: PortfolioConfig) -> Result<(), Error> {
     if config.sample_band_alternate && config.sample_band == 0 {
         return Err(Error::InvalidInput(
             "portfolio alternating sample band needs a band above zero to alternate with".into(),
+        ));
+    }
+    if matches!(
+        config.sampling_patience,
+        SamplingPatience::Halving { min_restarts: 0 }
+    ) {
+        return Err(Error::InvalidInput(
+            "portfolio sampling patience needs a positive restart floor; \
+             use SamplingPatience::Off to turn it off"
+                .into(),
         ));
     }
     Ok(())

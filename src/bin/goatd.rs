@@ -15,7 +15,7 @@ use goatd::embedding::MAX_DIM;
 use goatd::flowcutter::{Budget, decompose as flowcutter};
 use goatd::portfolio::{
     CandidateOutcome, CandidateTrace, DEFAULT_HEDGE_DIMS, Hedge, HedgeSeries, MAX_HEDGE_PASSES,
-    Pass, PortfolioConfig, SamplingPatience, decompose as portfolio,
+    Pass, PortfolioConfig, SamplingPatience, Stage, decompose as portfolio,
     decompose_traced as portfolio_traced,
 };
 use goatd::{Graph, TreeDecomposition, stop_flag};
@@ -502,10 +502,16 @@ impl RawArgs {
         if self.sample {
             Self::require_order(order, "--ties sample", greedy, "minfill or mindegree");
         }
-        if self.weights.is_some() {
+        if let Some(weights) = self.weights.as_deref() {
             Self::require_order(order, "--weights", greedy, "minfill or mindegree");
             if !self.sample {
                 usage_error("--weights requires --ties sample");
+            }
+            if self.input.as_deref() == Some("-") && weights == "-" {
+                usage_error(
+                    "input \"-\" and --weights - cannot both read from stdin; \
+                     pass at least one as a file",
+                );
             }
         }
         if self.seed.is_some() {
@@ -980,14 +986,14 @@ fn construct(args: &Args, graph: &Graph, weights: Option<Vec<u32>>) -> TreeDecom
             let mut report = |candidate: CandidateTrace| {
                 print_candidate(&candidate);
                 if let CandidateOutcome::Produced { best: true, .. } = candidate.outcome {
-                    winner = Some((candidate.stage, candidate.seed));
+                    winner = Some((candidate.stage, candidate.seed, candidate.pass));
                 }
             };
             let result = portfolio_traced(graph, &weights, seed, args.portfolio, &mut report);
             if result.is_ok()
-                && let Some((stage, seed)) = winner
+                && let Some((stage, seed, pass)) = winner
             {
-                eprintln!("c trace winner candidate={stage} seed={seed}");
+                eprintln!("c trace winner {}", format_candidate_id(stage, seed, pass));
             }
             result
         }
@@ -995,20 +1001,26 @@ fn construct(args: &Args, graph: &Graph, weights: Option<Vec<u32>>) -> TreeDecom
     result.unwrap_or_else(|error| fail(&error.to_string()))
 }
 
+/// Candidate identity shared by `c trace candidate=…` and `c trace winner …`.
+fn format_candidate_id(stage: Stage, seed: u64, pass: Pass) -> String {
+    let mut id = format!("candidate={stage} seed={seed}");
+    match pass {
+        Pass::Only => {}
+        Pass::Plain => id.push_str(" pass=plain"),
+        // A hedge of one weighting reports every modified candidate as stage 0,
+        // so only a series says which stage a candidate came from.
+        Pass::Modified { index: 0 } => id.push_str(" pass=modified"),
+        Pass::Modified { index } => id.push_str(&format!(" pass=modified:{index}")),
+    }
+    id
+}
+
 /// `c trace candidate=…`, on stderr so it does not touch the decomposition.
 fn print_candidate(candidate: &CandidateTrace) {
     let mut line = format!(
-        "c trace candidate={} seed={}",
-        candidate.stage, candidate.seed
+        "c trace {}",
+        format_candidate_id(candidate.stage, candidate.seed, candidate.pass)
     );
-    match candidate.pass {
-        Pass::Only => {}
-        Pass::Plain => line.push_str(" pass=plain"),
-        // A hedge of one weighting reports every modified candidate as stage 0,
-        // so only a series says which stage a candidate came from.
-        Pass::Modified { index: 0 } => line.push_str(" pass=modified"),
-        Pass::Modified { index } => line.push_str(&format!(" pass=modified:{index}")),
-    }
     match candidate.outcome {
         CandidateOutcome::Produced {
             width,
