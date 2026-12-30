@@ -316,3 +316,64 @@ fn a_heap_entry_carries_nothing_beside_its_key() {
     assert_eq!(size_of::<HeapEntry<false>>(), size_of::<Key>());
     assert_eq!(size_of::<HeapEntry<true>>(), size_of::<Key>());
 }
+
+#[test]
+fn min_fill_enforces_hard_deadline_inside_prepare_and_reports_hard_cutoff() {
+    // Complete bipartite K_{600, 600}: n = 1200 > CHEAP_MODE_MAX_ACTIVE.
+    // Seeding scans all 1200 vertices (~18 ms metered), then the first
+    // elimination's `FillAffected::prepare` inspects 179,700 fill edges
+    // (~2.5 ms metered). With soft_deadline = None and hard_deadline set just
+    // past seeding, `prepare` must stop at the hard deadline and report
+    // Cutoff::Hard rather than running to completion or reporting Cutoff::Soft.
+    let side = 600u32;
+    let n = 2 * side;
+    let mut edges = Vec::with_capacity((side * side) as usize);
+    for u in 0..side {
+        for v in side..n {
+            edges.push((u, v));
+        }
+    }
+    let mut probe = EliminationGraph::from_edges(n, &edges);
+    let mut graph = probe.clone();
+    let salt = vec![0u32; n as usize];
+
+    // Measure exact metered seeding work on this graph.
+    let seed_epoch = std::time::Instant::now();
+    let _seed_meter = crate::meter::arm(seed_epoch);
+    let mut scratch = crate::elimination::greedy::FillScratch::new(n as usize);
+    for v in 0..n {
+        let _ = scratch.fill_count_of(&probe, v);
+    }
+    // Add the heap-push charge for all n active vertices plus 1 ms headroom so
+    // the deadline expires inside step 0's `prepare`, not during seeding.
+    let seed_ms = crate::meter::now()
+        .saturating_duration_since(seed_epoch)
+        .as_millis() as u64
+        + 1;
+    drop(_seed_meter);
+    let _ = &mut probe;
+
+    let epoch = std::time::Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let deadline = epoch + std::time::Duration::from_millis(seed_ms);
+    let mut bags = Vec::new();
+    let mut rank = Vec::new();
+    let sink = ElimSink::new(&mut bags, &mut rank, 0);
+    let exit = eliminate_min_fill::<false>(
+        &mut graph,
+        &salt,
+        sink,
+        ElimStop {
+            soft_deadline: None,
+            hard_deadline: Some(deadline),
+            width_bound: None,
+        },
+    );
+
+    assert_eq!(exit, ElimExit::DeadlineReached(Cutoff::Hard));
+    let overrun = crate::meter::now().saturating_duration_since(deadline);
+    assert!(
+        overrun <= std::time::Duration::from_millis(1),
+        "prepare ran {overrun:?} past the hard deadline"
+    );
+}

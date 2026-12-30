@@ -102,6 +102,7 @@ impl ElimPolicy for MinDegree<'_> {
     fn after_eliminate(
         &mut self,
         graph: &EliminationGraph,
+        _: u32,
         nbrs: &[u32],
         cheap_mode: bool,
         _: Option<Instant>,
@@ -205,6 +206,7 @@ mod tests {
         fn after_eliminate(
             &mut self,
             graph: &EliminationGraph,
+            _: u32,
             nbrs: &[u32],
             cheap_mode: bool,
             _: Option<Instant>,

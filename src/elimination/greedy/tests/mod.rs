@@ -506,6 +506,134 @@ fn neighbour_fill_updates_match_recounts_on_a_large_graph() {
     assert_updates_match_recounts(17_000, &edges, true, 9, 300, 100);
 }
 
+/// Every weighted fill score and neighbour-weight sum `FillAffected` maintains,
+/// checked against a fresh `weighted_fill_and_nbr_weight` recount over random
+/// eliminations in marker mode, bitset mode, compact bitset mode, and across
+/// mid-run bitset promotion.
+fn assert_weighted_updates_match_recounts(
+    n: u32,
+    edges: &[(u32, u32)],
+    bitset: bool,
+    promote_at: Option<usize>,
+    seed: u64,
+    steps: usize,
+    full_every: usize,
+) {
+    let mut graph = crate::elimination::graph::EliminationGraph::from_edges(n, edges);
+    if bitset && graph.bitset_words == 0 {
+        graph.promote_bitset();
+    }
+    assert_eq!(graph.bitset_words > 0, bitset, "graph mode");
+    let n = n as usize;
+    let mut rng = crate::rng::Xorshift64::from_state(seed ^ 0x9E37_79B9_7F4A_7C15);
+    let weights: Vec<u64> = (0..n)
+        .map(|i| match i % 7 {
+            0 => 1,
+            1 => 2,
+            2 => 1 + u64::from(rng.next_u32() % 13),
+            3 => 1 + u64::from(rng.next_u32() % 500),
+            4 => 1 + u64::from(rng.next_u32() % 5_000),
+            5 => 10_000 + u64::from(rng.next_u32() % 20_000),
+            _ => 1 + u64::from(rng.next_u32() % 97),
+        })
+        .collect();
+    let mut scratch = super::FillScratch::new(n);
+    let mut affected = super::FillAffected::new(n);
+    let mut fill = vec![0u64; n];
+    let mut nbr_weight_sum = vec![0u64; n];
+    let mut nbrs = Vec::new();
+    for v in 0..n {
+        let (f, w) = scratch.weighted_fill_and_nbr_weight(&graph, v as u32, &weights, &mut nbrs);
+        fill[v] = f;
+        nbr_weight_sum[v] = w;
+    }
+    let mut touched = Vec::new();
+    for step in 1..=steps {
+        if graph.num_active == 0 {
+            break;
+        }
+        if promote_at == Some(step) && graph.bitset_words == 0 {
+            graph.promote_bitset();
+            assert!(graph.bitset_words > 0);
+        }
+        let live: Vec<u32> = (0..n as u32)
+            .filter(|&v| graph.active[v as usize])
+            .collect();
+        let v = live[rng.below(live.len())];
+        nbrs.clear();
+        graph.collect_live_nbrs_into(v, &mut nbrs);
+        let elim = super::WeightedElim {
+            v_weight: weights[v as usize],
+            v_nbr_weight: nbr_weight_sum[v as usize],
+        };
+        if fill[v as usize] == 0 {
+            assert!(affected.prepare_weighted(&graph, v, &nbrs, false, &weights, None));
+            graph.remove_without_fill_nbrs(v, &nbrs);
+        } else {
+            assert!(affected.prepare_weighted(&graph, v, &nbrs, true, &weights, None));
+            graph.eliminate_prepared(v, &nbrs, &affected.fill_edges());
+        }
+        touched.clear();
+        while let Some((u, delta)) = affected.pop_delta(&graph) {
+            assert!(!nbrs.contains(&u), "delta for a neighbour {u} of {v}");
+            assert!(
+                delta <= fill[u as usize],
+                "delta {delta} exceeded fill {} of {u}",
+                fill[u as usize]
+            );
+            fill[u as usize] -= delta;
+            touched.push(u);
+        }
+        for &u in &nbrs {
+            let ui = u as usize;
+            let old_nbr_w = nbr_weight_sum[ui];
+            let (live_fill, gained_w) =
+                affected.weighted_neighbour_fill(&graph, u, fill[ui], weights[ui], old_nbr_w, elim);
+            fill[ui] = live_fill;
+            nbr_weight_sum[ui] = old_nbr_w + gained_w - elim.v_weight;
+            touched.push(u);
+        }
+        if step % full_every == 0 {
+            touched.clear();
+            touched.extend(live.iter().copied().filter(|&u| u != v));
+        }
+        let mut check_nbrs = Vec::new();
+        for &u in &touched {
+            let (expected_fill, expected_nbr_w) =
+                scratch.weighted_fill_and_nbr_weight(&graph, u, &weights, &mut check_nbrs);
+            assert_eq!(
+                fill[u as usize], expected_fill,
+                "weighted fill of {u} after eliminating {v} (step {step}, bitset {bitset}, seed {seed})"
+            );
+            assert_eq!(
+                nbr_weight_sum[u as usize], expected_nbr_w,
+                "neighbour weight sum of {u} after eliminating {v} (step {step}, bitset {bitset}, seed {seed})"
+            );
+        }
+    }
+}
+
+#[test]
+fn weighted_neighbour_fill_updates_match_recounts() {
+    for seed in 1..=6 {
+        // Sparse (marker mode), dense (vertex-indexed bitset), and mid-run promotion.
+        let sparse = random_edges(400, 1_000, seed);
+        assert_weighted_updates_match_recounts(400, &sparse, false, None, seed, 160, 40);
+        assert_weighted_updates_match_recounts(400, &sparse, false, Some(40), seed, 140, 40);
+        let dense = random_edges(120, 600, seed);
+        assert_weighted_updates_match_recounts(120, &dense, true, None, seed, 120, 30);
+    }
+}
+
+#[test]
+fn weighted_neighbour_fill_updates_match_recounts_on_a_large_graph() {
+    // Indexed sparse rows and compact re-indexed bitset (slot != vertex_id).
+    let mut edges = random_edges(17_000, 30_000, 9);
+    edges.extend((1..400).map(|leaf| (0, leaf * 40)));
+    assert_weighted_updates_match_recounts(17_000, &edges, false, None, 9, 150, 75);
+    assert_weighted_updates_match_recounts(17_000, &edges, true, None, 9, 150, 75);
+}
+
 #[test]
 fn the_initial_fill_pass_leaves_no_cache_when_it_is_abortable_and_the_clock_has_passed() {
     let graph = paw_graph();

@@ -487,3 +487,146 @@ fn a_u32_max_width_bound_does_not_abort_a_trace() {
         TraceOutcome::CompletedAtDeadline(Cutoff::Hard, _)
     ));
 }
+
+#[test]
+fn a_trace_decomposition_rejects_a_mismatched_graph_of_equal_size() {
+    let g1 = Graph::new(3, vec![(0, 1)]);
+    let g2 = Graph::new(3, vec![(0, 1), (1, 2)]);
+    let traced = completed(trace(&g1, Order::MinFill, 0, RunConfig::default()).unwrap());
+    assert!(matches!(
+        traced.decomposition(&g2),
+        Err(Error::InvalidDecomposition(_))
+    ));
+    let g3 = Graph::new(4, vec![(0, 1)]);
+    assert!(matches!(
+        traced.decomposition(&g3),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn sampled_min_fill_trace_honors_setup_deadline_when_not_completing() {
+    // Four hubs joined to 20,000 leaves: scoring every leaf takes tens of
+    // milliseconds of metered work, so a 1 ms budget with
+    // `complete_on_deadline = false` must stop during the initial fill scan.
+    let hubs = 4u32;
+    let leaves = 20_000u32;
+    let edges: Vec<(u32, u32)> = (0..leaves)
+        .flat_map(|leaf| {
+            let v = hubs + leaf;
+            let skipped = leaf % hubs;
+            (0..hubs)
+                .filter(move |&hub| hub != skipped)
+                .map(move |hub| (hub, v))
+        })
+        .collect();
+    let n = hubs + leaves;
+    let graph = Graph::new(n, edges);
+    let weights = vec![1u32; n as usize];
+
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let config = RunConfig::default()
+        .with_budgets(
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_millis(1)),
+        )
+        .with_deadline_completion(false);
+    let outcome = trace(
+        &graph,
+        Order::MinFillSampled { weights: &weights },
+        0,
+        config,
+    )
+    .unwrap();
+    assert_eq!(outcome, TraceOutcome::DeadlineAborted(Cutoff::Hard));
+    let overrun = crate::meter::now().saturating_duration_since(epoch + Duration::from_millis(1));
+    assert!(
+        overrun <= Duration::from_millis(2),
+        "sampled trace initial fill scan ran {overrun:?} past its setup deadline"
+    );
+}
+
+#[test]
+fn weighted_min_fill_matches_oracle_across_dense_sparse_and_large_weights() {
+    let mut state = 1_234_567u64;
+    for &(n, per_mille) in &[(16, 500), (32, 350), (60, 200), (90, 80), (120, 40)] {
+        for round in 0..3u32 {
+            let edges = random_edges(n, per_mille, &mut state);
+            let ranks: Vec<u32> = (0..n).map(|v| (v * 11 + round) % (n / 3).max(1)).collect();
+            let weights: Vec<u64> = (0..n)
+                .map(|v| match (v + round) % 5 {
+                    0 => 1,
+                    1 => 3,
+                    2 => 17,
+                    3 => 1_000 + u64::from(v) * 13,
+                    _ => 50_000 + u64::from(v) * 97,
+                })
+                .collect();
+            let graph = Graph::new(n, edges.clone());
+            let order = Order::MinFillWeighted {
+                ranks: &ranks,
+                weights: &weights,
+            };
+            let traced = completed(trace(&graph, order, 0, RunConfig::default()).unwrap());
+            assert_eq!(traced, reference(n, &edges, &ranks, &weights));
+        }
+    }
+}
+
+#[test]
+fn weighted_min_fill_trace_honors_tight_deadline() {
+    // Complete bipartite K_{200, 200}: enough weighted fill work that a 1 ms
+    // metered budget must cut the run short instead of running to completion.
+    let side = 200u32;
+    let n = 2 * side;
+    let mut edges = Vec::with_capacity((side * side) as usize);
+    for u in 0..side {
+        for v in side..n {
+            edges.push((u, v));
+        }
+    }
+    let graph = Graph::new(n, edges);
+    let ranks: Vec<u32> = (0..n).collect();
+    let weights: Vec<u64> = (0..n).map(|v| 1 + u64::from(v % 17)).collect();
+    let order = Order::MinFillWeighted {
+        ranks: &ranks,
+        weights: &weights,
+    };
+
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let abort_cfg = RunConfig::default()
+        .with_budgets(
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_millis(1)),
+        )
+        .with_deadline_completion(false);
+    assert_eq!(
+        trace(&graph, order, 0, abort_cfg).unwrap(),
+        TraceOutcome::DeadlineAborted(Cutoff::Hard)
+    );
+    let overrun = crate::meter::now().saturating_duration_since(epoch + Duration::from_millis(1));
+    assert!(
+        overrun <= Duration::from_millis(2),
+        "weighted min-fill ran {overrun:?} past its hard deadline"
+    );
+
+    drop(_meter);
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let complete_cfg = RunConfig::default().with_budgets(
+        Some(Duration::from_millis(1)),
+        Some(Duration::from_millis(1)),
+    );
+    let TraceOutcome::CompletedAtDeadline(Cutoff::Hard, partial) =
+        trace(&graph, order, 0, complete_cfg).unwrap()
+    else {
+        panic!("1 ms metered budget did not stop weighted min-fill");
+    };
+    partial
+        .decomposition(&graph)
+        .unwrap()
+        .validate(&graph)
+        .unwrap();
+}

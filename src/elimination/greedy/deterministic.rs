@@ -38,13 +38,10 @@ pub(super) enum Seeded {
 pub(super) enum AfterElim {
     /// Carry on with the next pop.
     Continue,
-    /// The soft deadline passed mid-update: abandon score maintenance and
-    /// finish the run in cheap mode. Only a core with
-    /// [`ElimPolicy::CHEAP_MODE`] set may ask for this.
-    EnterCheapMode,
-    /// The residual is too large to finish even in cheap mode. The caller may
-    /// complete it directly with a path order.
-    Bail,
+    /// The inner deadline passed mid-update: stop maintaining scores and let
+    /// the skeleton choose between cheap mode, the soft cutoff, and the hard
+    /// cutoff.
+    DeadlineReached,
 }
 
 /// The parts of a greedy heap elimination that differ per core.
@@ -171,12 +168,21 @@ pub(super) trait ElimPolicy {
     fn after_eliminate(
         &mut self,
         _graph: &EliminationGraph,
+        _v: u32,
         _nbrs: &[u32],
         _cheap_mode: bool,
         _deadline: Option<Instant>,
         _filled_neighbourhood: bool,
     ) -> AfterElim {
         AfterElim::Continue
+    }
+}
+
+/// The earliest deadline an inner score-maintenance pass should stop at.
+fn inner_deadline(stop: ElimStop) -> Option<Instant> {
+    match (stop.soft_deadline, stop.hard_deadline) {
+        (Some(soft), Some(hard)) => Some(soft.min(hard)),
+        (soft, hard) => soft.or(hard),
     }
 }
 
@@ -245,6 +251,7 @@ pub(super) fn eliminate_greedy<P: ElimPolicy>(
     };
     let mut nbrs_buf = Vec::new();
     let mut pacer = DeadlinePacer::new();
+    let step_deadline = inner_deadline(stop);
     // A clique residual stays a clique as vertices are removed from it, so
     // this only needs to latch true once — that is what lets the tail drain
     // skip all scoring work on the giant-clique endgame.
@@ -270,7 +277,7 @@ pub(super) fn eliminate_greedy<P: ElimPolicy>(
             if expired(stop.hard_deadline) {
                 return ElimExit::DeadlineReached(Cutoff::Hard);
             }
-            if P::CHEAP_MODE && expired(stop.soft_deadline) {
+            if P::CHEAP_MODE && stop.soft_deadline.is_some() && expired(stop.soft_deadline) {
                 // On a large residual even a cheap elimination can
                 // overshoot the hard deadline by seconds, so stop at the
                 // soft cutoff and let the engine complete the residual.
@@ -315,7 +322,7 @@ pub(super) fn eliminate_greedy<P: ElimPolicy>(
         } else if cheap_mode {
             graph.eliminate_with_nbrs(v, &nbrs_buf);
         } else {
-            policy.eliminate_with_fill(graph, v, &nbrs_buf, stop.soft_deadline);
+            policy.eliminate_with_fill(graph, v, &nbrs_buf, step_deadline);
         }
         sink.record(v, bag);
 
@@ -326,22 +333,21 @@ pub(super) fn eliminate_greedy<P: ElimPolicy>(
             return ElimExit::Complete;
         }
 
-        match policy.after_eliminate(
-            graph,
-            &nbrs_buf,
-            cheap_mode,
-            stop.soft_deadline,
-            !simplicial,
-        ) {
+        match policy.after_eliminate(graph, v, &nbrs_buf, cheap_mode, step_deadline, !simplicial) {
             AfterElim::Continue => {}
-            AfterElim::EnterCheapMode => {
-                debug_assert!(P::CHEAP_MODE, "core without cheap mode asked to enter it");
+            AfterElim::DeadlineReached => {
+                if expired(stop.hard_deadline) || stop.soft_deadline.is_none() {
+                    return ElimExit::DeadlineReached(Cutoff::Hard);
+                }
+                // Only the soft cutoff has passed: on a large residual even
+                // cheap mode can overshoot the hard deadline, so return the
+                // soft cutoff and let the engine complete what is left while
+                // keeping the remaining hard-deadline time.
+                if !P::CHEAP_MODE || graph.num_active > CHEAP_MODE_MAX_ACTIVE {
+                    return ElimExit::DeadlineReached(Cutoff::Soft);
+                }
                 cheap_mode = true;
             }
-            // The residual is too large to finish even in cheap mode, and it
-            // is the soft cutoff that has passed: the engine completes what is
-            // left and the portfolio keeps its remaining hard-deadline time.
-            AfterElim::Bail => return ElimExit::DeadlineReached(Cutoff::Soft),
         }
     }
     ElimExit::Complete

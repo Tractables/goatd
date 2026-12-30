@@ -65,7 +65,9 @@ impl Trace {
     ///
     /// # Errors
     ///
-    /// Returns an error when the trace names a vertex outside `graph`.
+    /// Returns an error when `graph` has a different vertex count from the
+    /// trace, or when the trace does not yield a valid tree decomposition of
+    /// `graph`.
     pub fn decomposition(&self, graph: &Graph) -> Result<TreeDecomposition, Error> {
         let n = self.order.len();
         if n != graph.num_vertices() as usize {
@@ -95,7 +97,7 @@ impl Trace {
         }
         bags.reverse();
         meter::charge(n as u64 + self.neighbours.iter().map(|a| a.len() as u64).sum::<u64>());
-        TreeDecomposition::new_trusted(graph, bags, tree_edges)
+        TreeDecomposition::new(graph, bags, tree_edges)
     }
 }
 

@@ -287,10 +287,7 @@ pub(super) fn run_traced(
         graph,
         &ElimSteps::default(),
         &salt,
-        SampleSeed {
-            initial_fill: None,
-            active: None,
-        },
+        SampleSeed::default(),
         spec,
         &mut greedy::SampleScratch::new(),
     );
@@ -319,7 +316,8 @@ fn draw_salt(salt: &mut Vec<u32>, n: usize, order: Order<'_>, seed: u64) {
 }
 
 /// BFS connected-component finder on the active residual. Returns one Vec<u32>
-/// per component; each vec contains the original vertex ids in visit order.
+/// per component; each vec contains the original vertex ids in ascending order,
+/// so component-local indices preserve global vertex-id tie-breaking.
 /// Uses `collect_live_nbrs_into` (bitset-aware): after `preprocess` runs
 /// `eliminate_with_nbrs_bs`, `adj` is no longer maintained and reading it
 /// directly would produce stale neighbour lists (missing fill edges, extra
@@ -351,6 +349,7 @@ pub(super) fn find_connected_components(graph: &EliminationGraph) -> Vec<Vec<u32
                 }
             }
         }
+        comp.sort_unstable();
         components.push(comp);
     }
     components
@@ -394,6 +393,11 @@ fn run_elimination_raw(
         soft_deadline: None,
         ..spec.stop
     };
+    let sampled_seed = SampleSeed {
+        abortable_setup: spec.setup_deadline.is_some() || !spec.complete_on_deadline,
+        setup_deadline: spec.setup_deadline,
+        ..seed
+    };
     let exit = match spec.order {
         Order::MinFill | Order::MinFillRanked { .. } | Order::MinFillWeighted { .. } => {
             let options = FillOptions {
@@ -417,7 +421,7 @@ fn run_elimination_raw(
             sampled_draw(weights),
             steps.sink(),
             sampled_stop,
-            seed,
+            sampled_seed,
             scratch,
         ),
         Order::MinDegreeSampled { weights } => eliminate_sampled_min_degree(
@@ -436,13 +440,18 @@ fn run_elimination_raw(
             sampled_draw(weights),
             steps.sink(),
             sampled_stop,
-            seed,
+            sampled_seed,
             degree_coefficient,
             scratch,
         ),
-        Order::NestedDissection => {
-            eliminate_nested_dissection(graph, salt, spec.seed, steps.sink(), spec.stop)
-        }
+        Order::NestedDissection => eliminate_nested_dissection(
+            graph,
+            salt,
+            spec.seed,
+            steps.sink(),
+            spec.stop,
+            spec.complete_on_deadline,
+        ),
         Order::MinimalTriangulation => {
             eliminate_cardinality_search(graph, Reach::LowerPaths, steps.sink(), spec.stop)
         }
@@ -487,10 +496,9 @@ fn component_subgraph<'a>(
             // Extract component edges in local indexing (bitset-aware: adj
             // may be stale after preprocess). The `u > v` test emits each
             // edge from its lower endpoint alone, so the list holds every
-            // edge once and no self-loop — but the vertices come out in
-            // component order, not local-id order, so the list is not
-            // sorted and `from_edges` would test each edge against the
-            // growing row.
+            // edge once and no self-loop — neighbours from `adj` may not be
+            // sorted, so `from_unique_edges` avoids testing each edge against
+            // the growing row.
             let mut comp_edges: Vec<(u32, u32)> = Vec::new();
             for &v in comp {
                 nbrs_buf.clear();
@@ -639,7 +647,7 @@ fn run_order_per_component(
             &sub_salt,
             SampleSeed {
                 initial_fill: sub_initial_fill,
-                active: None,
+                ..SampleSeed::default()
             },
             sub_spec,
             &mut scratch.sample,
@@ -742,6 +750,7 @@ pub(super) fn run_order_on_residual(
         SampleSeed {
             initial_fill,
             active,
+            ..SampleSeed::default()
         },
         spec,
         &mut scratch.sample,

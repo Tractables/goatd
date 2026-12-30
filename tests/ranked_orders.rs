@@ -106,3 +106,80 @@ fn an_unreduced_ranked_min_fill_still_breaks_ties_by_rank() {
     tree.validate(&graph).unwrap();
     assert_eq!(bag_sets(&tree)[0], vec![3, 5, 6, 7]);
 }
+
+#[test]
+fn multi_component_ranked_order_breaks_ties_by_global_vertex_id() {
+    // Component 0 is a star with hub 100 and leaves 0, 2..=99; component 1 is
+    // the edge (1, 101). Under uniform ranks every vertex ties, so global
+    // vertex-id order eliminates the leaves before hub 100 (width 1). BFS
+    // visit order from 0 would visit hub 100 second (width 98).
+    let mut edges = vec![(0, 100), (1, 101)];
+    for leaf in 2..100 {
+        edges.push((leaf, 100));
+    }
+    let graph = Graph::new(102, edges);
+    let ranks = vec![0u32; 102];
+    let RunOutcome::Completed(tree) = Prepared::unreduced(&graph)
+        .run(Order::Ranked { ranks: &ranks }, 0, RunConfig::default())
+        .unwrap()
+    else {
+        panic!("an unbounded run completes");
+    };
+    tree.validate(&graph).unwrap();
+    assert_eq!(tree.treewidth(), 1);
+
+    let elimination::TraceOutcome::Completed(traced) = elimination::trace(
+        &graph,
+        Order::Ranked { ranks: &ranks },
+        0,
+        RunConfig::default(),
+    )
+    .unwrap() else {
+        panic!("an unbounded trace completes");
+    };
+    let traced_td = traced.decomposition(&graph).unwrap();
+    assert_eq!(tree.treewidth(), traced_td.treewidth());
+    let mut got = bag_sets(&tree);
+    let mut expected = bag_sets(&traced_td);
+    got.sort();
+    expected.sort();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn multi_component_ranked_and_weighted_min_fill_break_ties_by_global_id() {
+    // Component 0: a 4-cycle on vertices {0, 10, 2, 3} with edges (0,10),
+    // (10,2), (2,3), (3,0), where all four vertices tie on fill (1), degree
+    // (2), and rank (0). BFS from 0 visits 10 before 2, giving 10 a lower
+    // local index unless the component is sorted. Component 1: edge (1, 11).
+    let edges = vec![(0, 10), (10, 2), (2, 3), (3, 0), (1, 11)];
+    let graph = Graph::new(12, edges);
+    let ranks = vec![0u32; 12];
+    let weights = vec![1u64; 12];
+
+    for order in [
+        Order::MinFillRanked { ranks: &ranks },
+        Order::MinFillWeighted {
+            ranks: &ranks,
+            weights: &weights,
+        },
+    ] {
+        let RunOutcome::Completed(tree) = Prepared::unreduced(&graph)
+            .run(order, 0, RunConfig::default())
+            .unwrap()
+        else {
+            panic!("an unbounded run completes");
+        };
+        let elimination::TraceOutcome::Completed(traced) =
+            elimination::trace(&graph, order, 0, RunConfig::default()).unwrap()
+        else {
+            panic!("an unbounded trace completes");
+        };
+        let traced_td = traced.decomposition(&graph).unwrap();
+        let mut got = bag_sets(&tree);
+        let mut expected = bag_sets(&traced_td);
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected);
+    }
+}

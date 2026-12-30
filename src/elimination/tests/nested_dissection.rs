@@ -171,6 +171,7 @@ fn a_stopped_level_still_returns_a_decomposition() {
             hard_deadline: Some(epoch),
             ..ElimStop::default()
         },
+        true,
     );
 
     assert_eq!(exit, ElimExit::Complete);
@@ -178,4 +179,32 @@ fn a_stopped_level_still_returns_a_decomposition() {
     let mut eliminated: Vec<u32> = ranks.iter().map(|&(vertex, _)| vertex).collect();
     eliminated.sort();
     assert_eq!(eliminated, (0..n).collect::<Vec<u32>>());
+}
+
+#[test]
+fn a_stopped_level_aborts_when_deadline_completion_is_disabled() {
+    use crate::elimination::execution::Cutoff;
+    let (n, edges) = graph_whose_coarsening_declines(4_000);
+    let mut graph = EliminationGraph::from_edges(n, &edges);
+    let salt = test_salt(n);
+    let mut bags = Vec::new();
+    let mut ranks = Vec::new();
+    let sink = ElimSink::new(&mut bags, &mut ranks, 0);
+
+    let epoch = std::time::Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let exit = eliminate_nested_dissection(
+        &mut graph,
+        &salt,
+        0,
+        sink,
+        ElimStop {
+            hard_deadline: Some(epoch),
+            ..ElimStop::default()
+        },
+        false,
+    );
+
+    assert_eq!(exit, ElimExit::DeadlineReached(Cutoff::Hard));
+    assert!(bags.is_empty());
 }

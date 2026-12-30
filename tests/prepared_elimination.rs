@@ -215,3 +215,27 @@ fn a_reduced_prefix_is_checked_even_when_a_residual_run_cannot_start() {
         .unwrap();
     }
 }
+
+#[test]
+fn nested_dissection_aborts_on_expired_deadline_when_not_completing() {
+    use goatd::deadline::WallGuard;
+    use goatd::elimination::Cutoff;
+    use std::time::Instant;
+    let graph = graph();
+    let mut prepared = Prepared::new(&graph, None).unwrap();
+    let _meter = goatd::meter::arm(Instant::now());
+    let config = RunConfig::default()
+        .with_budgets(Some(Duration::ZERO), None)
+        .with_deadline_completion(false);
+    assert_eq!(
+        prepared.run(Order::NestedDissection, 0, config).unwrap(),
+        RunOutcome::DeadlineAborted(Cutoff::Hard)
+    );
+
+    let _wall = WallGuard::new(Some(Instant::now()));
+    let wall_only = RunConfig::default().with_deadline_completion(false);
+    assert_eq!(
+        prepared.run(Order::NestedDissection, 0, wall_only).unwrap(),
+        RunOutcome::DeadlineAborted(Cutoff::Hard)
+    );
+}
