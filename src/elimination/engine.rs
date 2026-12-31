@@ -51,6 +51,12 @@ pub(crate) struct Prebuilt {
     /// Initial fill count of each residual vertex. Computed on the first
     /// sampled min-fill run, then reused by later seeds.
     initial_fill: Option<Vec<u64>>,
+    /// Bitset-promoted copy of `reduced.graph`, populated on the first
+    /// whole-residual candidate whose core promotes at entry. Keeping
+    /// `reduced.graph` sparse preserves exact behaviour for orders that do not
+    /// promote, while later bitset-promoting candidates copy the flat bitset
+    /// directly instead of cloning sparse rows and re-promoting every restart.
+    promoted: Option<EliminationGraph>,
     /// A copy of the residual for the candidate currently running, kept from
     /// one candidate to the next so its buffers are refilled rather than
     /// allocated again. Only the whole-residual path uses it.
@@ -139,6 +145,7 @@ fn prebuilt_over(mut reduced: Reduced) -> Prebuilt {
         components,
         active,
         initial_fill: None,
+        promoted: None,
         work: None,
         scratch: RunScratch::new(),
     }
@@ -152,6 +159,36 @@ impl Prebuilt {
     /// Number of active vertices in the preprocessed residual graph.
     pub(crate) fn num_active(&self) -> usize {
         self.reduced.graph.num_active
+    }
+
+    #[cfg(test)]
+    pub(super) fn residual(&self) -> &EliminationGraph {
+        &self.reduced.graph
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefix(&self) -> &ElimSteps {
+        &self.reduced.prefix
+    }
+
+    #[cfg(test)]
+    pub(super) fn components(&self) -> &[Vec<u32>] {
+        &self.components
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> &[u32] {
+        &self.active
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_fill(&self) -> Option<&[u64]> {
+        self.initial_fill.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_promoted(&self) -> bool {
+        self.promoted.is_some()
     }
 }
 
@@ -247,20 +284,31 @@ pub(crate) fn run_order_prebuilt(prebuilt: &mut Prebuilt, spec: RunSpec<'_>) -> 
     // it between candidates means the copy refills buffers it already has
     // instead of allocating a row per vertex on every run.
     let residual = &prebuilt.reduced.graph;
+    let source = if spec.order.promotes_bitset_at_start() && residual.should_promote_bitset() {
+        prebuilt.promoted.get_or_insert_with(|| {
+            let mut promoted = residual.clone();
+            promoted.promote_bitset();
+            promoted
+        })
+    } else {
+        residual
+    };
     let work = match &mut prebuilt.work {
         Some(work) => {
             // The refill reads every row of the residual and every bitset word
             // before the candidate eliminates a vertex: about a nanosecond a
-            // vertex and an edge end, and half that a word.
+            // vertex and an edge end, and half that a word. Charge from
+            // `residual` rather than `source` so metered runs stay identical
+            // to cloning the unpromoted residual and promoting inside the core.
             crate::meter::charge(
                 (2 * residual.len() as u64)
                     .saturating_add(2 * residual.num_edges as u64)
                     .saturating_add(residual.bitset.len() as u64 / 2),
             );
-            work.clone_from(residual);
+            work.clone_from(source);
             work
         }
-        slot => slot.insert(residual.clone()),
+        slot => slot.insert(source.clone()),
     };
     run_order_on_residual(
         work,

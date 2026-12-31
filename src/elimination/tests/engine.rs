@@ -268,3 +268,231 @@ fn a_sampled_order_stopped_after_an_elimination_still_bags_that_vertex() {
 
     decomposition.validate(&graph).unwrap();
 }
+
+/// Dense non-clique core with a long degree-1 tail so the full input starts in
+/// sparse mode and preprocessing peels the tail to a residual that crosses the
+/// bitset promotion threshold.
+fn sparse_to_dense_core_graph(core: u32, n: u32) -> crate::Graph {
+    let mut edges = Vec::new();
+    for u in 0..core {
+        for v in (u + 1)..core {
+            if (u * 7 + v * 13) % 4 != 0 {
+                edges.push((u, v));
+            }
+        }
+    }
+    for v in core..(n - 1) {
+        edges.push((v, v + 1));
+    }
+    edges.push((0, core));
+    crate::Graph::new(n, edges)
+}
+
+#[test]
+fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
+    for (core, n) in [(80u32, 1_000u32), (200u32, 17_000u32)] {
+        let graph = sparse_to_dense_core_graph(core, n);
+        let mut prebuilt = prebuild(&graph, None);
+        assert_eq!(prebuilt.components().len(), 1);
+        assert_eq!(
+            prebuilt.residual().bitset_words,
+            0,
+            "residual should stay sparse for non-promoting orders (n={n})"
+        );
+        assert!(
+            prebuilt.residual().should_promote_bitset(),
+            "preprocessed residual should trigger bitset promotion (n={n})"
+        );
+        assert!(!prebuilt.has_promoted());
+
+        let tie_weights: Vec<u32> = (0..n).map(|v| (v.wrapping_mul(17) % 11) + 1).collect();
+        let ranks: Vec<u32> = (0..n).rev().collect();
+        let vertex_weights: Vec<u64> = (0..n).map(|v| u64::from(v % 5) + 1).collect();
+        let refill_charge = (2 * prebuilt.residual().len() as u64)
+            .saturating_add(2 * prebuilt.residual().num_edges as u64)
+            .saturating_add(prebuilt.residual().bitset.len() as u64 / 2);
+
+        let make_spec = |order, seed| RunSpec {
+            order,
+            seed,
+            sample_band: 0,
+            update_order_ties: false,
+            stop: ElimStop::default(),
+            complete_on_deadline: false,
+            setup_deadline: None,
+        };
+
+        let _meter = crate::meter::arm(std::time::Instant::now());
+
+        // 1. A non-promoting order first must leave `promoted` unpopulated and
+        // match a fresh unpromoted residual on both output and meter units.
+        let first_spec = make_spec(
+            Order::MinDegreeSampled {
+                weights: &tie_weights,
+            },
+            11,
+        );
+        let start = crate::meter::units_spent();
+        let OrderRun::Completed(first_td) = run_order_prebuilt(&mut prebuilt, first_spec) else {
+            panic!("unbounded run must complete");
+        };
+        let first_units = crate::meter::units_spent() - start;
+        assert!(!prebuilt.has_promoted());
+
+        let ref_start = crate::meter::units_spent();
+        let OrderRun::Completed(first_ref_td) = run_order_on_residual(
+            &mut prebuilt.residual().clone(),
+            prebuilt.prefix(),
+            prebuilt.components(),
+            None,
+            Some(prebuilt.active()),
+            first_spec,
+            &mut RunScratch::new(),
+        ) else {
+            panic!("unbounded reference run must complete");
+        };
+        let first_ref_units = crate::meter::units_spent() - ref_start;
+        assert_eq!(first_td, first_ref_td, "first MinDegreeSampled TD (n={n})");
+        assert_eq!(
+            first_units, first_ref_units,
+            "first MinDegreeSampled meter (n={n})"
+        );
+
+        // 2. First promoting order populates both `initial_fill` and `promoted`
+        // while keeping `residual` sparse.
+        let fill_spec = make_spec(
+            Order::MinFillSampled {
+                weights: &tie_weights,
+            },
+            1,
+        );
+        let OrderRun::Completed(first_fill_td) = run_order_prebuilt(&mut prebuilt, fill_spec)
+        else {
+            panic!("unbounded run must complete");
+        };
+        assert!(prebuilt.has_promoted());
+        assert_eq!(prebuilt.residual().bitset_words, 0);
+        let fresh_fill_td = run_order(n, graph.edges(), fill_spec.order, fill_spec.seed);
+        assert_eq!(
+            first_fill_td, fresh_fill_td,
+            "first MinFillSampled TD (n={n})"
+        );
+
+        // 3. Interleave promoting and non-promoting orders on the same Prebuilt
+        // and verify exact TD equality and exact meter parity (including the
+        // refill charge computed from `residual`, not `promoted`).
+        let interleaved: [(&str, Order<'_>, u64); 13] = [
+            (
+                "MinDegreeSampled-after-bitset",
+                Order::MinDegreeSampled {
+                    weights: &tie_weights,
+                },
+                2,
+            ),
+            (
+                "FillDegreeSampled",
+                Order::FillDegreeSampled {
+                    weights: &tie_weights,
+                    degree_coefficient: 1,
+                },
+                3,
+            ),
+            ("RelativeFill", Order::RelativeFill, 4),
+            (
+                "MinFillSampled-second",
+                Order::MinFillSampled {
+                    weights: &tie_weights,
+                },
+                5,
+            ),
+            ("MinDegree", Order::MinDegree, 6),
+            ("MinFill", Order::MinFill, 7),
+            ("MinFillRanked", Order::MinFillRanked { ranks: &ranks }, 8),
+            (
+                "MinFillWeighted",
+                Order::MinFillWeighted {
+                    ranks: &ranks,
+                    weights: &vertex_weights,
+                },
+                9,
+            ),
+            ("NestedDissection", Order::NestedDissection, 10),
+            ("MinimalTriangulation", Order::MinimalTriangulation, 12),
+            ("MaximumCardinality", Order::MaximumCardinality, 13),
+            ("Ranked", Order::Ranked { ranks: &ranks }, 14),
+            (
+                "MinFillSampled-repeat-seed-1",
+                Order::MinFillSampled {
+                    weights: &tie_weights,
+                },
+                1,
+            ),
+        ];
+
+        for (label, order, seed) in interleaved {
+            let spec = make_spec(order, seed);
+            let start = crate::meter::units_spent();
+            let OrderRun::Completed(td) = run_order_prebuilt(&mut prebuilt, spec) else {
+                panic!("{label} must complete");
+            };
+            let actual_units = crate::meter::units_spent() - start;
+
+            let ref_start = crate::meter::units_spent();
+            let OrderRun::Completed(ref_td) = run_order_on_residual(
+                &mut prebuilt.residual().clone(),
+                prebuilt.prefix(),
+                prebuilt.components(),
+                prebuilt.initial_fill(),
+                Some(prebuilt.active()),
+                spec,
+                &mut RunScratch::new(),
+            ) else {
+                panic!("{label} reference must complete");
+            };
+            let ref_units = crate::meter::units_spent() - ref_start;
+
+            assert_eq!(td, ref_td, "{label} TD mismatch (n={n})");
+            assert_eq!(
+                actual_units,
+                ref_units + refill_charge,
+                "{label} meter mismatch (n={n})"
+            );
+            assert_eq!(
+                prebuilt.residual().bitset_words,
+                0,
+                "{label} must leave residual sparse (n={n})"
+            );
+        }
+
+        // Also check a fresh Prebuilt whose very first run is a promoting order
+        // (`prebuilt.work` starts as `None`, so refill charge is 0).
+        let mut promoting_first = prebuild(&graph, None);
+        let rel_spec = make_spec(Order::RelativeFill, 21);
+        let start = crate::meter::units_spent();
+        let OrderRun::Completed(td) = run_order_prebuilt(&mut promoting_first, rel_spec) else {
+            panic!("RelativeFill must complete");
+        };
+        let actual_units = crate::meter::units_spent() - start;
+        assert!(promoting_first.has_promoted());
+        assert_eq!(promoting_first.residual().bitset_words, 0);
+
+        let ref_start = crate::meter::units_spent();
+        let OrderRun::Completed(ref_td) = run_order_on_residual(
+            &mut promoting_first.residual().clone(),
+            promoting_first.prefix(),
+            promoting_first.components(),
+            None,
+            Some(promoting_first.active()),
+            rel_spec,
+            &mut RunScratch::new(),
+        ) else {
+            panic!("RelativeFill reference must complete");
+        };
+        let ref_units = crate::meter::units_spent() - ref_start;
+        assert_eq!(td, ref_td, "first-run RelativeFill TD mismatch (n={n})");
+        assert_eq!(
+            actual_units, ref_units,
+            "first-run RelativeFill meter mismatch (n={n})"
+        );
+    }
+}

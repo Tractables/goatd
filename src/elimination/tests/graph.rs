@@ -615,3 +615,112 @@ fn the_residual_bitset_and_the_rows_eliminate_alike() {
         }
     }
 }
+
+#[test]
+fn promote_bitset_reuses_buffers_across_clone_from_cycles() {
+    for (core, n, compact) in [(60u32, 1_000u32, false), (200u32, 17_000u32, true)] {
+        let edges = core_with_tail_edges(core, n, |u, v| (u * 7 + v * 13) % 4 != 0);
+        let mut sparse = EliminationGraph::from_edges(n, &edges);
+        assert_eq!(sparse.bitset_words, 0);
+        for v in (core..n).rev() {
+            sparse.eliminate(v);
+        }
+        assert!(sparse.should_promote_bitset());
+
+        let mut fresh_promoted = sparse.clone();
+        fresh_promoted.promote_bitset();
+
+        let mut work = sparse.clone();
+        work.promote_bitset();
+        assert!(work.same_state_as(&fresh_promoted));
+        let buffers = work.bitset_buffers();
+        assert!(buffers[0].1 > 0 && buffers[1].1 > 0);
+        if compact {
+            assert!(buffers[2].1 > 0 && buffers[3].1 > 0);
+        }
+
+        for v in 0..10 {
+            work.eliminate(v);
+        }
+        work.clone_from(&sparse);
+        assert!(work.same_state_as(&sparse));
+        assert_eq!(
+            work.bitset_buffers(),
+            buffers,
+            "sparse clone_from should keep bitset buffer capacities"
+        );
+
+        work.promote_bitset();
+        assert!(work.same_state_as(&fresh_promoted));
+        assert_eq!(
+            work.bitset_buffers(),
+            buffers,
+            "re-promoting a recycled graph should reuse its bitset buffers"
+        );
+    }
+}
+
+#[test]
+fn clone_from_preserves_state_across_mode_transitions() {
+    // Include an indexed hub row so sparse <-> bitset transitions cover both
+    // `adj` rows and `row_index` maps.
+    let n_small = 400u32;
+    let mut small_edges: Vec<(u32, u32)> = (1..=270).map(|v| (0, v)).collect();
+    for v in 1..n_small - 1 {
+        small_edges.push((v, v + 1));
+    }
+    let sparse_small = EliminationGraph::from_edges(n_small, &small_edges);
+    assert_eq!(sparse_small.bitset_words, 0);
+    assert!(sparse_small.row_is_indexed(0));
+    let mut promoted_small = sparse_small.clone();
+    promoted_small.promote_bitset();
+
+    let core = 200u32;
+    let n_large = 17_000u32;
+    let large_edges = core_with_tail_edges(core, n_large, |u, v| (u * 7 + v * 13) % 4 != 0);
+    let mut sparse_large = EliminationGraph::from_edges(n_large, &large_edges);
+    for v in (core..n_large).rev() {
+        sparse_large.eliminate(v);
+    }
+    let mut promoted_large = sparse_large.clone();
+    promoted_large.promote_bitset();
+
+    // sparse -> bitset (same size) releases sparse row capacities.
+    let mut work = sparse_small.clone();
+    work.clone_from(&promoted_small);
+    assert!(work.same_state_as(&promoted_small));
+    assert!(work.adj.iter().all(|row| row.capacity() == 0));
+
+    // bitset -> bitset (same size) after mutation restores exact bitset state.
+    for v in 0..5 {
+        work.eliminate(v);
+    }
+    work.clone_from(&promoted_small);
+    assert!(work.same_state_as(&promoted_small));
+
+    // bitset -> sparse (same size) restores rows and keeps marker scratch valid.
+    work.clone_from(&sparse_small);
+    assert!(work.same_state_as(&sparse_small));
+    let mut reference = sparse_small.clone();
+    assert_eq!(work.eliminate(1), reference.eliminate(1));
+    assert!(work.same_state_as(&reference));
+
+    // sparse -> compact bitset (different size) releases rows and matches.
+    work.clone_from(&promoted_large);
+    assert!(work.same_state_as(&promoted_large));
+    assert!(work.adj.iter().all(|row| row.capacity() == 0));
+
+    // compact bitset -> compact bitset after mutation.
+    for v in 0..5 {
+        work.eliminate(v);
+    }
+    work.clone_from(&promoted_large);
+    assert!(work.same_state_as(&promoted_large));
+
+    // compact bitset -> sparse (same size) and sparse elimination check.
+    work.clone_from(&sparse_large);
+    assert!(work.same_state_as(&sparse_large));
+    let mut reference_large = sparse_large.clone();
+    assert_eq!(work.eliminate(0), reference_large.eliminate(0));
+    assert!(work.same_state_as(&reference_large));
+}
