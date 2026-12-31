@@ -195,9 +195,8 @@ fn a_budget_bounds_the_pass_and_still_returns_a_decomposition() {
     }
 }
 
-/// The shared completion keeps its rows and bag index from one call to the
-/// next, so a second decomposition has to complete to what a fresh holder
-/// would give it.
+/// The shared completion keeps its buffers from one call to the next, so a
+/// second decomposition has to complete to what a fresh holder would give it.
 #[test]
 fn completing_a_second_decomposition_starts_from_an_empty_completion() {
     let graph = Graph::new(6, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)]);
@@ -206,14 +205,21 @@ fn completing_a_second_decomposition_starts_from_an_empty_completion() {
     let narrow = decompose(&graph, Order::MinDegree, 0, None)
         .expect("a deterministic order takes no weights");
 
-    let mut reused = super::SharedCompletion::new(&graph);
-    reused.complete(&wide);
-    reused.complete(&narrow);
-
-    let mut fresh = super::SharedCompletion::new(&graph);
-    fresh.complete(&narrow);
-
-    assert_eq!(reused.completion.rows, fresh.completion.rows);
+    for (mut reused, mut fresh) in [
+        (
+            super::SharedCompletion::new_dense(&graph),
+            super::SharedCompletion::new_dense(&graph),
+        ),
+        (
+            super::SharedCompletion::new_sparse(&graph),
+            super::SharedCompletion::new_sparse(&graph),
+        ),
+    ] {
+        reused.complete(&wide);
+        reused.complete(&narrow);
+        fresh.complete(&narrow);
+        assert_eq!(reused.completion_lists(), fresh.completion_lists());
+    }
 }
 
 #[test]
@@ -234,6 +240,41 @@ fn a_completion_is_declined_above_the_vertex_cap() {
         !super::completion_fits(usize::MAX),
         "the size itself must not overflow into a small one",
     );
+}
+
+#[test]
+fn bitmatrix_threshold_and_large_sparse_rows_path() {
+    assert!(super::uses_bitmatrix(0));
+    assert!(super::uses_bitmatrix(5_761));
+    assert!(!super::uses_bitmatrix(5_762));
+    assert!(!super::uses_bitmatrix(5_792));
+    assert!(!super::uses_bitmatrix(47_000));
+    assert!(!super::uses_bitmatrix(usize::MAX));
+    assert!(
+        5_761 * 5_761usize.div_ceil(64) * std::mem::size_of::<u64>() <= super::BITMATRIX_MAX_BYTES
+    );
+    assert!(
+        5_762 * 5_762usize.div_ceil(64) * std::mem::size_of::<u64>() > super::BITMATRIX_MAX_BYTES
+    );
+
+    // A 6,000-vertex path exceeds the 4 MiB bit-matrix cap and runs on sparse
+    // neighbour lists; minimalizing overlapping width-3 bags drops all fill
+    // edges back to width 1 with small memory.
+    let n = 6_000u32;
+    assert!(!super::uses_bitmatrix(n as usize));
+    let graph = Graph::new(n, (0..n - 1).map(|v| (v, v + 1)));
+    let bags: Vec<Vec<u32>> = (0..n - 3).map(|i| vec![i, i + 1, i + 2, i + 3]).collect();
+    let tree_edges: Vec<(usize, usize)> = (0..bags.len() - 1).map(|i| (i, i + 1)).collect();
+    let wide = TreeDecomposition::new(&graph, bags, tree_edges)
+        .expect("overlapping path bags form a valid decomposition");
+    assert_eq!(wide.treewidth(), 3);
+
+    let narrowed = minimalize_triangulation(wide, &graph, None)
+        .expect("sparse 6,000-vertex path minimalizes cleanly");
+    narrowed
+        .validate(&graph)
+        .expect("minimalized decomposition stays valid");
+    assert_eq!(narrowed.treewidth(), 1);
 }
 
 #[test]
@@ -278,41 +319,239 @@ fn common_neighbourhood_symmetry_matches_full_scan_across_word_boundaries() {
     for seed in 0..8u64 {
         let graph = random_graph(140, 4, seed);
         let rows = super::Rows::of(&graph);
-        let mut common = Vec::new();
+        let bits = super::BitMatrix::of(&graph);
+        let mut common_rows = Vec::new();
+        let mut common_bits = Vec::new();
         for &(u, v) in graph.edges().iter().step_by(7) {
-            let actual = super::common_neighbourhood_is_clique(
-                &rows,
-                u as usize,
-                v as usize,
-                &mut common,
-                None,
-            );
             let expected = full_scan(&rows, u as usize, v as usize);
-            assert_eq!(actual, expected, "seed={seed} edge=({u}, {v})");
+            let actual_rows =
+                rows.common_neighbourhood_is_clique(u as usize, v as usize, &mut common_rows, None);
+            let actual_bits =
+                bits.common_neighbourhood_is_clique(u as usize, v as usize, &mut common_bits, None);
+            assert_eq!(actual_rows, expected, "rows seed={seed} edge=({u}, {v})");
+            assert_eq!(actual_bits, expected, "bits seed={seed} edge=({u}, {v})");
+            if let Some(pair) = expected.1 {
+                let hinted_rows = rows.common_neighbourhood_is_clique(
+                    u as usize,
+                    v as usize,
+                    &mut common_rows,
+                    Some(pair),
+                );
+                let hinted_bits = bits.common_neighbourhood_is_clique(
+                    u as usize,
+                    v as usize,
+                    &mut common_bits,
+                    Some(pair),
+                );
+                assert_eq!(hinted_rows, expected);
+                assert_eq!(hinted_bits, expected);
+            }
         }
     }
 }
 
 #[test]
 fn write_without_vertex_matches_naive_drop_across_reuse() {
-    let graph = random_graph(40, 5, 17);
-    let rows = super::Rows::of(&graph);
-    let mut reused = super::Rows::default();
-    for dropped in [0usize, 1, 19, 38, 39, 13, 0] {
-        rows.write_without_vertex(dropped, &mut reused);
-        let expected: Vec<Vec<u32>> = rows
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != dropped)
-            .map(|(_, row)| {
-                row.iter()
-                    .copied()
-                    .filter(|&o| o as usize != dropped)
-                    .map(|o| o - u32::from(o as usize > dropped))
-                    .collect()
-            })
-            .collect();
-        assert_eq!(reused.rows, expected, "dropped={dropped}");
+    use super::Adjacency;
+
+    let mut reused_rows = super::Rows::default();
+    let mut reused_bits = super::BitMatrix::default();
+    for vertices in [1u32, 2, 40, 63, 64, 65, 128, 129, 140] {
+        let graph = random_graph(vertices, 5, 17 + u64::from(vertices));
+        let rows = super::Rows::of(&graph);
+        let bits = super::BitMatrix::of(&graph);
+        let n = vertices as usize;
+        let mut drops = vec![0, n - 1];
+        for candidate in [1, 19, 62, 63, 64, 65, 127, 128, n / 2] {
+            if candidate < n && !drops.contains(&candidate) {
+                drops.push(candidate);
+            }
+        }
+        drops.push(0);
+        for dropped in drops {
+            rows.write_without_vertex(dropped, &mut reused_rows);
+            bits.write_without_vertex(dropped, &mut reused_bits);
+            let expected: Vec<Vec<u32>> = rows
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != dropped)
+                .map(|(_, row)| {
+                    row.iter()
+                        .copied()
+                        .filter(|&o| o as usize != dropped)
+                        .map(|o| o - u32::from(o as usize > dropped))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(reused_rows.rows, expected, "rows n={n} dropped={dropped}");
+            assert_eq!(
+                reused_bits.to_lists(),
+                expected,
+                "bits n={n} dropped={dropped}"
+            );
+        }
+    }
+}
+
+fn bags_and_edges(td: &TreeDecomposition) -> (Vec<Vec<u32>>, Vec<(usize, usize)>) {
+    (
+        td.bags().iter().map(|b| b.vertices().to_vec()).collect(),
+        td.tree_edges().collect(),
+    )
+}
+
+fn assert_minimalize_parity(
+    label: &str,
+    graph: &Graph,
+    start: &TreeDecomposition,
+    budget: Option<Duration>,
+) {
+    let run_dense = || {
+        let now = Instant::now();
+        let guard = crate::meter::arm(now);
+        let deadline = budget.map(|b| now + b);
+        let before = crate::meter::units_spent();
+        let out = super::minimalize_at_with::<super::BitMatrix>(start.clone(), graph, deadline);
+        let spent = crate::meter::units_spent() - before;
+        drop(guard);
+        (out, spent)
+    };
+    let run_sparse = || {
+        let now = Instant::now();
+        let guard = crate::meter::arm(now);
+        let deadline = budget.map(|b| now + b);
+        let before = crate::meter::units_spent();
+        let out = super::minimalize_at_with::<super::Rows>(start.clone(), graph, deadline);
+        let spent = crate::meter::units_spent() - before;
+        drop(guard);
+        (out, spent)
+    };
+
+    let (dense, dense_units) = run_dense();
+    let (sparse, sparse_units) = run_sparse();
+    assert_eq!(
+        bags_and_edges(&dense),
+        bags_and_edges(&sparse),
+        "{label}: bags or tree edges diverged"
+    );
+    assert_eq!(dense, sparse, "{label}: decomposition diverged");
+    assert_eq!(
+        dense_units, sparse_units,
+        "{label}: meter units diverged ({dense_units} vs {sparse_units})"
+    );
+}
+
+#[test]
+fn bitmatrix_and_rows_minimalize_triangulation_parity() {
+    let mut cases: Vec<(String, Graph, bool)> = vec![
+        ("empty".into(), Graph::new(0, []), false),
+        ("singleton".into(), Graph::new(1, []), false),
+        ("isolated_8".into(), Graph::new(8, []), true),
+        (
+            "path_20".into(),
+            Graph::new(20, (0..19).map(|v| (v, v + 1))),
+            true,
+        ),
+        (
+            "complete_10".into(),
+            Graph::new(10, (0..10).flat_map(|u| (u + 1..10).map(move |v| (u, v)))),
+            true,
+        ),
+        (
+            "complete_65".into(),
+            Graph::new(65, (0..65).flat_map(|u| (u + 1..65).map(move |v| (u, v)))),
+            false,
+        ),
+        (
+            "cycle_70".into(),
+            Graph::new(70, (0..70).map(|v| (v, (v + 1) % 70))),
+            false,
+        ),
+        (
+            "disconnected_75".into(),
+            Graph::new(
+                75,
+                (0..15)
+                    .map(|v| (v, (v + 1) % 15))
+                    .chain((20..30).flat_map(|u| (u + 1..30).map(move |v| (u, v))))
+                    .chain((40..74).map(|v| (v, v + 1))),
+            ),
+            false,
+        ),
+    ];
+
+    // Grid 8x9 = 72 vertices (crosses a 64-bit word boundary).
+    cases.push((
+        "grid_8x9".into(),
+        Graph::new(
+            72,
+            (0..72u32).flat_map(|v| {
+                [
+                    (v % 9 + 1 < 9).then_some((v, v + 1)),
+                    (v / 9 + 1 < 8).then_some((v, v + 9)),
+                ]
+                .into_iter()
+                .flatten()
+            }),
+        ),
+        false,
+    ));
+
+    // 45 randomized graphs across sparse, medium, dense, and word-boundary sizes.
+    for seed in 0..45u64 {
+        let vertices = match seed % 5 {
+            0 => 12,
+            1 => 25,
+            2 => 64,
+            3 => 65,
+            _ => 90,
+        };
+        let numerator = match seed % 4 {
+            0 => 2,
+            1 => 5,
+            2 => 9,
+            _ => 13,
+        };
+        cases.push((
+            format!("random_n{vertices}_d{numerator}_s{seed}"),
+            random_graph(vertices, numerator, 1_000 + seed),
+            vertices <= 25,
+        ));
+    }
+
+    for (label, graph, include_clique_seed) in &cases {
+        let mut seeds = vec![
+            (
+                "min_degree",
+                decompose(graph, Order::MinDegree, 0, None).unwrap(),
+            ),
+            (
+                "min_fill",
+                decompose(graph, Order::MinFill, 0, None).unwrap(),
+            ),
+        ];
+        if *include_clique_seed && graph.num_vertices() > 0 {
+            seeds.push((
+                "single_bag",
+                TreeDecomposition::new(graph, [(0..graph.num_vertices()).collect::<Vec<_>>()], [])
+                    .unwrap(),
+            ));
+        }
+        for (seed_name, seed) in seeds {
+            assert_minimalize_parity(&format!("{label}/{seed_name}"), graph, &seed, None);
+        }
+    }
+
+    // Metered-budget mid-pass parity across 3 words (n = 140).
+    let budgeted_graph = random_graph(140, 8, 99);
+    let budgeted_start = decompose(&budgeted_graph, Order::MinDegree, 99, None).unwrap();
+    for budget_ms in [0, 1, 2, 4, 8, 16, 32] {
+        assert_minimalize_parity(
+            &format!("budget_{budget_ms}ms"),
+            &budgeted_graph,
+            &budgeted_start,
+            Some(Duration::from_millis(budget_ms)),
+        );
     }
 }

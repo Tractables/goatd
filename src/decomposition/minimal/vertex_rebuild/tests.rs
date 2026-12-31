@@ -105,14 +105,14 @@ fn vertex_reconstruction_escapes_a_minimal_triangulation() {
         TreeDecomposition::new(&graph, [vec![0, 2, 3, 4], vec![1, 2, 3, 4]], [(0, 1)]).unwrap();
     // Completing the three-vertex side is minimal: removing any of its
     // fill edges leaves a chordless cycle through vertices 0 and 1.
-    let mut filled = super::super::completion(&tree, 5, None).unwrap();
-    let original = super::super::Rows::of(&graph);
+    use super::super::Adjacency;
+    let mut filled = super::super::completion::<super::super::BitMatrix>(&tree, 5, None).unwrap();
+    let original = super::super::BitMatrix::of(&graph);
     assert_eq!(
-        super::super::minimalize(
-            &mut filled,
+        filled.minimalize(
             graph.edges().len(),
             &original,
-            |vertex| vertex,
+            None,
             &mut super::super::NoWitnesses,
             &mut super::super::Scratch::default(),
             None
@@ -147,7 +147,7 @@ fn connecting_bags_avoid_private_vertices_of_a_large_bag() {
     direct.validate(&graph).unwrap();
     assert_eq!(direct.treewidth(), 3);
     assert_eq!(direct.bags().len(), 2);
-    let filled = super::super::completion(&direct, 5, None).unwrap();
+    let filled = super::super::completion::<super::super::BitMatrix>(&direct, 5, None).unwrap();
     assert!(!filled.contains(0, 3));
     assert!(!filled.contains(0, 4));
     assert_eq!(
@@ -274,7 +274,8 @@ fn rect_grid(rows: u32, cols: u32) -> Graph {
 
 /// Reusing one [`SharedCompletion`] across every vertex rebuild (and across
 /// successive rounds) must produce the exact same rebuilt decompositions,
-/// witness pairs, and meter charges as rebuilding without witnesses.
+/// witness pairs, and meter charges as rebuilding without witnesses, for both
+/// dense bit-matrix and sparse neighbour-list storage.
 #[test]
 fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
     let cases = [
@@ -283,117 +284,316 @@ fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
         (random_graph(20, 3, 3), false),
         (rect_grid(8, 9), false),
     ];
-    let mut total_recorded_witnesses = 0usize;
 
-    for (graph, include_clique_seed) in cases {
-        let adjacency = crate::adjacency::lists(&graph);
-        let original = super::super::Rows::of(&graph);
-        let mut shared = SharedCompletion::new(&graph);
+    for dense in [true, false] {
+        let mut total_recorded_witnesses = 0usize;
 
-        let mut seeds = vec![
-            compact(decompose(&graph, Order::MinDegree, 0, None).unwrap()),
-            compact(decompose(&graph, Order::MinFill, 0, None).unwrap()),
-        ];
-        if include_clique_seed {
-            seeds.push(
-                TreeDecomposition::new(&graph, [(0..graph.num_vertices()).collect::<Vec<_>>()], [])
+        for (graph, include_clique_seed) in &cases {
+            let adjacency = crate::adjacency::lists(graph);
+            let original = super::super::Rows::of(graph);
+            let mut shared = if dense {
+                SharedCompletion::new_dense(graph)
+            } else {
+                SharedCompletion::new_sparse(graph)
+            };
+
+            let mut seeds = vec![
+                compact(decompose(graph, Order::MinDegree, 0, None).unwrap()),
+                compact(decompose(graph, Order::MinFill, 0, None).unwrap()),
+            ];
+            if *include_clique_seed {
+                seeds.push(
+                    TreeDecomposition::new(
+                        graph,
+                        [(0..graph.num_vertices()).collect::<Vec<_>>()],
+                        [],
+                    )
                     .unwrap(),
-            );
-        }
-
-        for seed in seeds {
-            shared.complete(&seed);
-
-            for vertex in 0..graph.num_vertices() {
-                if adjacency[vertex as usize].is_empty() {
-                    continue;
-                }
-                let small = compact(
-                    crate::decomposition::ops::project_dropping_vertex(&seed, vertex).unwrap(),
-                );
-                let remaining_edges = graph.edges().len() - adjacency[vertex as usize].len();
-
-                let guard = crate::meter::arm(Instant::now());
-                let start_with = crate::meter::units_spent();
-                let with_witnesses =
-                    rebuild_candidate(&small, &mut shared, vertex, remaining_edges, None);
-                let spent_with = crate::meter::units_spent() - start_with;
-                drop(guard);
-
-                let guard = crate::meter::arm(Instant::now());
-                let start_without = crate::meter::units_spent();
-                let vertices = small.num_vertices() as usize;
-                let without_witnesses =
-                    super::super::completion(&small, vertices, None).and_then(|filled| {
-                        let mut work = super::super::Workspace {
-                            completion: filled,
-                            scratch: super::super::Scratch::default(),
-                        };
-                        let raise = |v: usize| v + usize::from(v >= vertex as usize);
-                        super::super::refine_completion(
-                            &mut work,
-                            vertices,
-                            remaining_edges,
-                            &original,
-                            raise,
-                            &mut super::super::NoWitnesses,
-                            None,
-                        )
-                    });
-                let spent_without = crate::meter::units_spent() - start_without;
-                drop(guard);
-
-                assert_eq!(
-                    with_witnesses,
-                    without_witnesses,
-                    "rebuilt candidate diverged at n={} vertex={vertex}",
-                    graph.num_vertices()
-                );
-                assert_eq!(
-                    spent_with,
-                    spent_without,
-                    "meter units diverged at n={} vertex={vertex}",
-                    graph.num_vertices()
                 );
             }
 
-            // Every cached witness in FillWitnesses must describe a genuine
-            // non-adjacent pair in the common neighbourhood of its fill edge
-            // and agree with a direct clique check on the round's completion.
-            let mut common = Vec::new();
-            for left in 0..graph.num_vertices() as usize {
-                let start = shared.witnesses.starts[left];
-                let end = shared.witnesses.starts[left + 1];
-                for slot in start..end {
-                    let pair = shared.witnesses.pairs[slot];
-                    let recorded_size = shared.witnesses.sizes[slot];
-                    if pair == super::super::NO_PAIR {
+            for seed in seeds {
+                shared.complete(&seed);
+
+                for vertex in 0..graph.num_vertices() {
+                    if adjacency[vertex as usize].is_empty() {
                         continue;
                     }
-                    total_recorded_witnesses += 1;
-                    let right = shared.witnesses.others[slot] as usize;
-                    let (a, b) = (pair.0 as usize, pair.1 as usize);
-                    let (expected_size, witness) = super::super::common_neighbourhood_is_clique(
-                        &shared.completion,
-                        left,
-                        right,
-                        &mut common,
-                        None,
+                    let small = compact(
+                        crate::decomposition::ops::project_dropping_vertex(&seed, vertex).unwrap(),
                     );
-                    assert_eq!(u64::from(recorded_size), expected_size);
-                    assert!(witness.is_some());
-                    assert!(common.binary_search(&pair.0).is_ok());
-                    assert!(common.binary_search(&pair.1).is_ok());
-                    assert!(!shared.completion.contains(a, b));
+                    let remaining_edges = graph.edges().len() - adjacency[vertex as usize].len();
+
+                    let guard = crate::meter::arm(Instant::now());
+                    let start_with = crate::meter::units_spent();
+                    let with_witnesses =
+                        rebuild_candidate(&small, &mut shared, vertex, remaining_edges, None);
+                    let spent_with = crate::meter::units_spent() - start_with;
+                    drop(guard);
+
+                    let guard = crate::meter::arm(Instant::now());
+                    let start_without = crate::meter::units_spent();
+                    let vertices = small.num_vertices() as usize;
+                    let without_witnesses =
+                        super::super::completion::<super::super::Rows>(&small, vertices, None)
+                            .and_then(|filled| {
+                                let mut work = super::super::Workspace {
+                                    completion: filled,
+                                    scratch: super::super::Scratch::default(),
+                                };
+                                super::super::refine_completion(
+                                    &mut work,
+                                    vertices,
+                                    remaining_edges,
+                                    &original,
+                                    Some(vertex as usize),
+                                    &mut super::super::NoWitnesses,
+                                    None,
+                                )
+                            });
+                    let spent_without = crate::meter::units_spent() - start_without;
+                    drop(guard);
+
+                    assert_eq!(
+                        with_witnesses,
+                        without_witnesses,
+                        "rebuilt candidate diverged at dense={dense} n={} vertex={vertex}",
+                        graph.num_vertices()
+                    );
+                    assert_eq!(
+                        spent_with,
+                        spent_without,
+                        "meter units diverged at dense={dense} n={} vertex={vertex}",
+                        graph.num_vertices()
+                    );
+                }
+
+                // Every cached witness in FillWitnesses must describe a genuine
+                // non-adjacent pair in the common neighbourhood of its fill
+                // edge and agree with a direct clique check on the round's
+                // completion.
+                let witnesses = shared.witnesses();
+                for left in 0..graph.num_vertices() as usize {
+                    let start = witnesses.starts[left];
+                    let end = witnesses.starts[left + 1];
+                    for slot in start..end {
+                        let pair = witnesses.pairs[slot];
+                        let recorded_size = witnesses.sizes[slot];
+                        if pair == super::super::NO_PAIR {
+                            continue;
+                        }
+                        total_recorded_witnesses += 1;
+                        let right = witnesses.others[slot] as usize;
+                        let (a, b) = (pair.0 as usize, pair.1 as usize);
+                        let (expected_size, witness, common) =
+                            shared.check_common_clique(left, right);
+                        assert_eq!(u64::from(recorded_size), expected_size);
+                        assert!(witness.is_some());
+                        assert!(common.binary_search(&pair.0).is_ok());
+                        assert!(common.binary_search(&pair.1).is_ok());
+                        assert!(!shared.completion_contains(a, b));
+                    }
                 }
             }
+        }
+
+        assert!(
+            total_recorded_witnesses > 0,
+            "fixture must populate and reuse fill witnesses (dense={dense})"
+        );
+    }
+}
+
+fn improve_with_shared(
+    graph: &Graph,
+    start: &TreeDecomposition,
+    shared: SharedCompletion,
+    budget: Duration,
+) -> (TreeDecomposition, Stats, u64) {
+    let now = Instant::now();
+    let guard = crate::meter::arm(now);
+    let before = crate::meter::units_spent();
+    let mut session = Session::trusted_with_shared(graph, compact(start.clone()), shared);
+    while let crate::decomposition::polishing::Advance::Proposal(proposal) =
+        session.advance_legacy(now + budget)
+    {
+        if proposal.recommended() {
+            proposal.accept();
+        }
+    }
+    let (td, stats) = session.finish_legacy();
+    let spent = crate::meter::units_spent() - before;
+    drop(guard);
+    (td, stats, spent)
+}
+
+fn bags_and_edges(td: &TreeDecomposition) -> (Vec<Vec<u32>>, Vec<(usize, usize)>) {
+    (
+        td.bags().iter().map(|b| b.vertices().to_vec()).collect(),
+        td.tree_edges().collect(),
+    )
+}
+
+#[test]
+fn bitmatrix_and_rows_vertex_rebuild_improve_parity() {
+    let mut cases: Vec<(String, Graph, bool)> = vec![
+        ("singleton".into(), Graph::new(1, []), false),
+        ("isolated_6".into(), Graph::new(6, []), true),
+        (
+            "path_16".into(),
+            Graph::new(16, (0..15).map(|v| (v, v + 1))),
+            true,
+        ),
+        (
+            "complete_8".into(),
+            Graph::new(8, (0..8).flat_map(|u| (u + 1..8).map(move |v| (u, v)))),
+            true,
+        ),
+        (
+            "k2_3".into(),
+            Graph::new(5, (0..2).flat_map(|u| (2..5).map(move |v| (u, v)))),
+            true,
+        ),
+        (
+            "cycle_24".into(),
+            Graph::new(24, (0..24).map(|v| (v, (v + 1) % 24))),
+            true,
+        ),
+        (
+            "disconnected_30".into(),
+            Graph::new(
+                30,
+                (0..10)
+                    .map(|v| (v, (v + 1) % 10))
+                    .chain((12..18).flat_map(|u| (u + 1..18).map(move |v| (u, v))))
+                    .chain((20..29).map(|v| (v, v + 1))),
+            ),
+            false,
+        ),
+        ("grid_8x9".into(), rect_grid(8, 9), false),
+    ];
+
+    for seed in 0..42u64 {
+        let vertices = match seed % 4 {
+            0 => 10,
+            1 => 16,
+            2 => 24,
+            _ => 65,
+        };
+        let numerator = match seed % 4 {
+            0 => 3,
+            1 => 6,
+            2 => 10,
+            _ => 13,
+        };
+        cases.push((
+            format!("random_n{vertices}_d{numerator}_s{seed}"),
+            random_graph(vertices, numerator, 2_000 + seed),
+            vertices <= 16,
+        ));
+    }
+
+    let mut total_improved = 0usize;
+    let mut total_tried = 0usize;
+    for (label, graph, include_clique_seed) in &cases {
+        let mut seeds = vec![
+            (
+                "min_degree",
+                decompose(graph, Order::MinDegree, 0, None).unwrap(),
+            ),
+            (
+                "min_fill",
+                decompose(graph, Order::MinFill, 0, None).unwrap(),
+            ),
+        ];
+        if *include_clique_seed {
+            seeds.push((
+                "single_bag",
+                TreeDecomposition::new(graph, [(0..graph.num_vertices()).collect::<Vec<_>>()], [])
+                    .unwrap(),
+            ));
+        }
+
+        let budget = if graph.num_vertices() >= 64 {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(10)
+        };
+
+        for (seed_name, seed) in seeds {
+            let (dense_td, dense_stats, dense_units) =
+                improve_with_shared(graph, &seed, SharedCompletion::new_dense(graph), budget);
+            let (sparse_td, sparse_stats, sparse_units) =
+                improve_with_shared(graph, &seed, SharedCompletion::new_sparse(graph), budget);
+            assert_eq!(
+                bags_and_edges(&dense_td),
+                bags_and_edges(&sparse_td),
+                "{label}/{seed_name}: bags or tree edges diverged"
+            );
+            assert_eq!(
+                dense_td, sparse_td,
+                "{label}/{seed_name}: decomposition diverged"
+            );
+            assert_eq!(
+                (dense_stats.tried, dense_stats.improved, dense_stats.rounds),
+                (
+                    sparse_stats.tried,
+                    sparse_stats.improved,
+                    sparse_stats.rounds
+                ),
+                "{label}/{seed_name}: Stats diverged"
+            );
+            assert_eq!(
+                dense_units, sparse_units,
+                "{label}/{seed_name}: meter units diverged ({dense_units} vs {sparse_units})"
+            );
+            total_improved += dense_stats.improved;
+            total_tried += dense_stats.tried;
         }
     }
 
+    // Tight mid-search deadline cutoffs across a 64-bit word boundary.
+    let grid = rect_grid(8, 9);
+    let grid_seed = decompose(&grid, Order::MinDegree, 0, None).unwrap();
+    for budget_ms in [1, 2, 5, 10, 25] {
+        let budget = Duration::from_millis(budget_ms);
+        let (dense_td, dense_stats, dense_units) = improve_with_shared(
+            &grid,
+            &grid_seed,
+            SharedCompletion::new_dense(&grid),
+            budget,
+        );
+        let (sparse_td, sparse_stats, sparse_units) = improve_with_shared(
+            &grid,
+            &grid_seed,
+            SharedCompletion::new_sparse(&grid),
+            budget,
+        );
+        assert_eq!(
+            bags_and_edges(&dense_td),
+            bags_and_edges(&sparse_td),
+            "grid_8x9 budget {budget_ms}ms: bags/edges diverged"
+        );
+        assert_eq!(
+            (dense_stats.tried, dense_stats.improved, dense_stats.rounds),
+            (
+                sparse_stats.tried,
+                sparse_stats.improved,
+                sparse_stats.rounds
+            ),
+            "grid_8x9 budget {budget_ms}ms: Stats diverged"
+        );
+        assert_eq!(
+            dense_units, sparse_units,
+            "grid_8x9 budget {budget_ms}ms: meter units diverged"
+        );
+    }
+
     assert!(
-        total_recorded_witnesses > 0,
-        "fixture must populate and reuse fill witnesses"
+        total_improved > 0,
+        "parity suite must exercise improvements"
     );
+    assert!(total_tried > 100, "parity suite must exercise rebuilds");
 }
 
 fn path_with_one_fill_edge(n: u32) -> (Graph, TreeDecomposition) {
@@ -417,7 +617,8 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
     let (graph, tree) = path_with_one_fill_edge(n);
     let original = super::super::Rows::of(&graph);
     let make_work = || super::super::Workspace {
-        completion: super::super::completion(&tree, n as usize, None).unwrap(),
+        completion: super::super::completion::<super::super::Rows>(&tree, n as usize, None)
+            .unwrap(),
         scratch: super::super::Scratch::default(),
     };
 
@@ -432,7 +633,7 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
             n as usize,
             graph.edges().len(),
             &original,
-            |v| v,
+            None,
             &mut super::super::NoWitnesses,
             None,
         )
@@ -457,7 +658,7 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
             n as usize,
             graph.edges().len(),
             &original,
-            |v| v,
+            None,
             &mut super::super::NoWitnesses,
             Some(Instant::now() + Duration::from_secs(5)),
         )
@@ -474,7 +675,7 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
             n as usize,
             graph.edges().len(),
             &original,
-            |v| v,
+            None,
             &mut super::super::NoWitnesses,
             None,
         )
@@ -497,7 +698,7 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
             n as usize,
             graph.edges().len(),
             &original,
-            |v| v,
+            None,
             &mut super::super::NoWitnesses,
             None,
         )
@@ -524,7 +725,7 @@ fn refine_completion_honours_wall_guard_rebuild_reserve() {
             n as usize,
             graph.edges().len(),
             &original,
-            |v| v,
+            None,
             &mut super::super::NoWitnesses,
             Some(epoch + Duration::from_secs(60)),
         );
