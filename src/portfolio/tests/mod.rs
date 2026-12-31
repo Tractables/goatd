@@ -2020,6 +2020,7 @@ fn final_reinsertion_skips_unbounded_and_expired_runs() {
             &graph,
             None,
             0,
+            PortfolioConfig::standard(),
             &mut candidates,
             &mut super::TraceSink {
                 started: epoch,
@@ -2046,6 +2047,7 @@ fn final_reinsertion_narrows_a_minimal_triangulation_and_reports_the_winner() {
         &graph,
         None,
         0,
+        PortfolioConfig::standard(),
         &mut candidates,
         &mut super::TraceSink {
             started: epoch,
@@ -2083,6 +2085,7 @@ fn final_reinsertion_reports_an_unchanged_tree_without_claiming_a_deadline() {
             &graph,
             None,
             0,
+            PortfolioConfig::standard(),
             &mut candidates,
             &mut super::TraceSink {
                 started: epoch,

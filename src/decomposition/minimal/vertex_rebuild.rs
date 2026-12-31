@@ -12,6 +12,15 @@ mod tests;
 mod session;
 pub use session::Session;
 
+/// Why [`improve_trusted_with_stop`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Every vertex failed to improve since the last accepted move.
+    Exhausted,
+    /// Stopped by the deadline, stop flag, or setup estimate before exhausting.
+    Paused,
+}
+
 /// Work performed by vertex reconstruction.
 #[derive(Default, Debug)]
 pub struct Stats {
@@ -290,14 +299,28 @@ pub fn improve_trusted(
     start: &TreeDecomposition,
     deadline: Instant,
 ) -> (TreeDecomposition, Stats) {
+    let (tree, stats, _) = improve_trusted_with_stop(graph, start, deadline);
+    (tree, stats)
+}
+
+pub(crate) fn improve_trusted_with_stop(
+    graph: &Graph,
+    start: &TreeDecomposition,
+    deadline: Instant,
+) -> (TreeDecomposition, Stats, Stop) {
     debug_assert!(start.validate(graph).is_ok());
     let mut session = Session::trusted(graph, compact(start.clone()));
-    while let crate::decomposition::polishing::Advance::Proposal(proposal) =
-        session.advance_legacy(deadline)
-    {
-        if proposal.recommended() {
-            proposal.accept();
+    let stop = loop {
+        match session.advance_legacy(deadline) {
+            crate::decomposition::polishing::Advance::Proposal(proposal) => {
+                if proposal.recommended() {
+                    proposal.accept();
+                }
+            }
+            crate::decomposition::polishing::Advance::Exhausted => break Stop::Exhausted,
+            crate::decomposition::polishing::Advance::Paused(_) => break Stop::Paused,
         }
-    }
-    session.finish_legacy()
+    };
+    let (tree, stats) = session.finish_legacy();
+    (tree, stats, stop)
 }

@@ -135,6 +135,12 @@ impl CandidateSet {
         self.best_quality_key.map(|key| key.0)
     }
 
+    /// The incumbent `(width, compacted_total_bag_size)` key, if any candidate
+    /// has produced a decomposition.
+    pub(super) fn best_quality_key(&self) -> Option<(u32, usize)> {
+        self.best_quality_key
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.retained.is_empty()
     }

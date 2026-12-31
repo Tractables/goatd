@@ -5,8 +5,9 @@ use crate::elimination::{Order, decompose, engine};
 use crate::portfolio::candidates::CandidateSet;
 use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
 use crate::portfolio::{
-    PortfolioConfig, TraceSink, candidates_traced, project_to_residual, reinsert_at_end,
-    reinsertion_reserve, residual_vertex_count, stitch_prefix_back,
+    PortfolioConfig, SamplingPatience, TraceSink, candidates_traced, post_reinsert_merge_loop,
+    project_to_residual, reinsert_at_end, reinsertion_reserve, residual_vertex_count,
+    stitch_prefix_back,
 };
 use crate::{Graph, TreeDecomposition};
 
@@ -202,6 +203,7 @@ fn project_to_residual_falls_back_when_series_or_almost_simplicial_fill_edge_is_
         &series_graph,
         Some(&prebuilt),
         0,
+        PortfolioConfig::standard(),
         &mut candidates,
         &mut TraceSink {
             started: Instant::now(),
@@ -316,6 +318,7 @@ fn incidence_graph_with_5000_degree2_clauses_shrinks_and_reinserts_fast_and_vali
         &graph,
         Some(&prebuilt),
         0,
+        PortfolioConfig::standard(),
         &mut res_candidates,
         &mut TraceSink {
             started: res_started,
@@ -348,6 +351,7 @@ fn incidence_graph_with_5000_degree2_clauses_shrinks_and_reinserts_fast_and_vali
         &graph,
         None,
         0,
+        PortfolioConfig::standard(),
         &mut raw_candidates,
         &mut TraceSink {
             started: raw_started,
@@ -547,6 +551,7 @@ fn residual_reinsertion_rejects_non_improving_stitched_result_and_updates_candid
         &graph,
         Some(&prebuilt),
         0,
+        PortfolioConfig::standard(),
         &mut candidates,
         &mut TraceSink {
             started: Instant::now(),
@@ -560,4 +565,214 @@ fn residual_reinsertion_rejects_non_improving_stitched_result_and_updates_candid
         trace[0].outcome,
         CandidateOutcome::Produced { best: true, .. }
     ));
+}
+
+#[test]
+fn post_reinsert_merge_skips_when_patience_is_halving_or_merge_loop_disabled() {
+    let graph = Graph::new(20, torus_edges(4, 5, 0));
+    let seed_td = decompose(&graph, Order::MinDegree, 0, None).unwrap();
+
+    let run_metered = |config: PortfolioConfig| -> (TreeDecomposition, u64) {
+        let epoch = Instant::now();
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut candidates =
+            CandidateSet::best_only().with_deadline(Some(epoch + Duration::from_millis(150)));
+        candidates.push(seed_td.clone(), SEED_ORIGIN);
+        reinsert_at_end(
+            &graph,
+            None,
+            0,
+            config,
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |_| {},
+            },
+        );
+        let spent = crate::meter::units_spent() - before;
+        let out = candidates.into_decompositions().into_iter().next().unwrap();
+        (out, spent)
+    };
+
+    let budgeted = PortfolioConfig::standard_with_budget(Duration::from_millis(150));
+    let (without_merge_td, units_without_merge) = run_metered(budgeted.without_merge_loop());
+    let (halving_td, units_halving) = run_metered(
+        budgeted.with_sampling_patience(SamplingPatience::Halving { min_restarts: 50 }),
+    );
+    let (small_gate_td, units_small_gate) = run_metered(budgeted.with_merge_loop(10));
+
+    assert_eq!(
+        units_halving, units_without_merge,
+        "Halving sampling patience must not run the post-reinsertion merge loop"
+    );
+    assert_eq!(halving_td.to_td(), without_merge_td.to_td());
+    assert_eq!(
+        units_small_gate, units_without_merge,
+        "a merge-loop vertex gate below work_graph size must skip the tail"
+    );
+    assert_eq!(small_gate_td.to_td(), without_merge_td.to_td());
+
+    // Direct check: a paused initial vertex_rebuild must also skip with zero work.
+    {
+        let epoch = Instant::now();
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let (unchanged, rounds) = post_reinsert_merge_loop(
+            &graph,
+            without_merge_td.clone(),
+            vertex_rebuild::Stop::Paused,
+            0,
+            budgeted,
+            epoch + Duration::from_millis(150),
+        );
+        assert_eq!(rounds, 0);
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(unchanged.to_td(), without_merge_td.to_td());
+    }
+
+    // With patience Off and merge_loop enabled, the tail actually runs and is monotone.
+    let (with_merge_td, units_with_merge) = run_metered(budgeted);
+    with_merge_td.validate(&graph).unwrap();
+    assert!(
+        units_with_merge > units_without_merge,
+        "expected post-reinsertion merge loop to execute when eligible ({units_with_merge} vs {units_without_merge})"
+    );
+    assert!(
+        vertex_rebuild::quality(&vertex_rebuild::compact(with_merge_td))
+            <= vertex_rebuild::quality(&vertex_rebuild::compact(without_merge_td))
+    );
+}
+
+#[test]
+fn post_reinsert_merge_is_valid_and_strictly_monotone_on_raw_and_shrunken_residuals() {
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next_u32 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u32
+    };
+
+    let run_pair =
+        |graph: &Graph, prebuilt: Option<&engine::Prebuilt>, seed_td: &TreeDecomposition| {
+            let run_one = |config: PortfolioConfig| -> (TreeDecomposition, u64) {
+                let epoch = Instant::now();
+                let _clock = crate::meter::arm(epoch);
+                let before = crate::meter::units_spent();
+                let mut candidates = CandidateSet::best_only()
+                    .with_deadline(Some(epoch + Duration::from_millis(120)));
+                candidates.push(seed_td.clone(), SEED_ORIGIN);
+                reinsert_at_end(
+                    graph,
+                    prebuilt,
+                    0,
+                    config,
+                    &mut candidates,
+                    &mut TraceSink {
+                        started: epoch,
+                        sink: &mut |_| {},
+                    },
+                );
+                let spent = crate::meter::units_spent() - before;
+                let td = candidates.into_decompositions().into_iter().next().unwrap();
+                (td, spent)
+            };
+            let budgeted = PortfolioConfig::standard_with_budget(Duration::from_millis(120));
+            let (base_td, base_units) = run_one(budgeted.without_merge_loop());
+            let (merged_td, merged_units) = run_one(budgeted);
+            base_td.validate(graph).unwrap();
+            merged_td.validate(graph).unwrap();
+            let base_q = vertex_rebuild::quality(&vertex_rebuild::compact(base_td));
+            let merged_q = vertex_rebuild::quality(&vertex_rebuild::compact(merged_td));
+            assert!(
+                merged_q <= base_q,
+                "post-reinsertion merge regressed width/mass: merged tw={} vs base tw={}",
+                merged_q.0,
+                base_q.0
+            );
+            (base_units, merged_units)
+        };
+
+    // Part 1: raw <= 2,000-vertex graphs.
+    let mut raw_ran_merge = 0usize;
+    for case in 0..10u32 {
+        let n = 16 + (next_u32() % 18);
+        let mut edges = Vec::new();
+        for u in 0..n {
+            for v in (u + 1)..n {
+                if next_u32() % 100 < (24 + (case % 3) * 8) {
+                    edges.push((u, v));
+                }
+            }
+        }
+        let graph = Graph::new(n, edges);
+        let seed_td = decompose(&graph, Order::MinDegree, u64::from(case), None).unwrap();
+        let (base_units, merged_units) = run_pair(&graph, None, &seed_td);
+        if merged_units > base_units {
+            raw_ran_merge += 1;
+        }
+    }
+    assert!(
+        raw_ran_merge >= 5,
+        "expected post-reinsertion merge loop to execute on raw <=2k graphs (got {raw_ran_merge})"
+    );
+
+    // Part 2: shrunken residual graph with raw n > 2,000 and residual n_res = 20 <= 2,000.
+    let mut big_edges = torus_edges(4, 5, 0);
+    for i in 0..2_030u32 {
+        let clause = 20 + i;
+        big_edges.push((clause, i % 20));
+        big_edges.push((clause, (i + 7) % 20));
+    }
+    let big_graph = Graph::new(2_050, big_edges);
+    let big_prebuilt = engine::prebuild(&big_graph, None);
+    assert!(big_graph.num_vertices() > 2_000);
+    assert!(big_prebuilt.num_active() > 0 && big_prebuilt.num_active() <= 20);
+    let big_seed = decompose(&big_graph, Order::MinDegree, 0, None).unwrap();
+    let (big_base_units, big_merged_units) = run_pair(&big_graph, Some(&big_prebuilt), &big_seed);
+    assert!(
+        big_merged_units > big_base_units,
+        "shrunken residual <= gate must trigger post-reinsertion merge even when raw n > 2,000 \
+         ({big_merged_units} vs {big_base_units})"
+    );
+
+    // Part 3: diverse randomized shrunken residual graphs.
+    let mut res_ran_merge = 0usize;
+    for case in 0..8u32 {
+        let core_n = 14 + (next_u32() % 10);
+        let mut edges = Vec::new();
+        for u in 0..core_n {
+            for v in (u + 1)..core_n {
+                if next_u32() % 100 < 30 {
+                    edges.push((u, v));
+                }
+            }
+        }
+        let extra = 20 + (next_u32() % 20);
+        for k in 0..extra {
+            let v = core_n + k;
+            let a = next_u32() % core_n;
+            let mut b = next_u32() % core_n;
+            if a == b {
+                b = (a + 1) % core_n;
+            }
+            edges.push((v, a));
+            edges.push((v, b));
+        }
+        let graph = Graph::new(core_n + extra, edges);
+        let prebuilt = engine::prebuild(&graph, None);
+        if prebuilt.num_active() == 0 || prebuilt.num_active() >= graph.num_vertices() as usize {
+            continue;
+        }
+        let seed_td = decompose(&graph, Order::MinDegree, u64::from(case), None).unwrap();
+        let (base_units, merged_units) = run_pair(&graph, Some(&prebuilt), &seed_td);
+        if merged_units > base_units {
+            res_ran_merge += 1;
+        }
+    }
+    assert!(
+        res_ran_merge >= 4,
+        "expected post-reinsertion merge loop to execute on shrunken residuals (got {res_ran_merge})"
+    );
 }

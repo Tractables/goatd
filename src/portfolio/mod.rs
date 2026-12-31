@@ -1709,6 +1709,7 @@ fn run_portfolio(
             graph,
             Some(&prepared.prebuilt),
             seed,
+            config,
             &mut prepared.candidates,
             &mut trace,
         );
@@ -3221,10 +3222,88 @@ fn standard_candidate_set(
     )
 }
 
+/// Golden-ratio stride separating post-reinsertion merge rounds from the base
+/// portfolio seed and from each other.
+const POST_REINSERT_MERGE_SEED_STRIDE: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Whether the post-reinsertion merge tail may run on `work_graph`: patience
+/// must be off, the merge loop gate must admit `work_graph`, the initial
+/// vertex reinsertion must have exhausted, and enough idle time must remain
+/// for a merge search.
+fn can_run_post_reinsert_merge(
+    work_graph: &Graph,
+    stop: decomposition::vertex_rebuild::Stop,
+    config: PortfolioConfig,
+    deadline: Instant,
+) -> bool {
+    config.sampling_patience.is_off()
+        && stop == decomposition::vertex_rebuild::Stop::Exhausted
+        && config
+            .merge_loop
+            .is_some_and(|gate| work_graph.num_vertices() <= gate)
+        && !expired(Some(deadline))
+        && remaining(deadline) >= search_cost(work_graph)
+}
+
+/// Alternate bounded `merge_loop` bursts with `vertex_rebuild` polishing on
+/// `work_graph` during unused post-reinsertion time.
+///
+/// Accepts a round only on strict `(treewidth, exact_bag_mass)` improvement
+/// and stops as soon as a burst does not strictly improve, or when the
+/// polishing pass hits its deadline.
+fn post_reinsert_merge_loop(
+    work_graph: &Graph,
+    initial: TreeDecomposition,
+    initial_stop: decomposition::vertex_rebuild::Stop,
+    seed: u64,
+    config: PortfolioConfig,
+    deadline: Instant,
+) -> (TreeDecomposition, u64) {
+    if !can_run_post_reinsert_merge(work_graph, initial_stop, config, deadline) {
+        return (initial, 0);
+    }
+    let min_remaining = search_cost(work_graph);
+    let mut current = initial;
+    let mut current_quality = decomposition::vertex_rebuild::quality(&current);
+    let mut round = 0u64;
+    while !expired(Some(deadline)) && remaining(deadline) >= min_remaining {
+        let burst_end = crate::meter::now() + remaining(deadline) / 2;
+        let round_seed =
+            seed.wrapping_add(POST_REINSERT_MERGE_SEED_STRIDE.wrapping_mul(round.wrapping_add(1)));
+        let Some(merged) = decomposition::merge_loop(
+            work_graph,
+            Some(&current),
+            round_seed,
+            decomposition::BagPoolLimits::standard(),
+            Some(burst_end),
+        ) else {
+            break;
+        };
+        if merged.treewidth() > current.treewidth() {
+            break;
+        }
+        let (polished, _polish_stats, polish_stop) =
+            decomposition::vertex_rebuild::improve_trusted_with_stop(work_graph, &merged, deadline);
+        let polished_quality = decomposition::vertex_rebuild::quality(&polished);
+        if polished_quality < current_quality {
+            current = polished;
+            current_quality = polished_quality;
+            round += 1;
+            if polish_stop != decomposition::vertex_rebuild::Stop::Exhausted {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (current, round)
+}
+
 fn reinsert_at_end(
     graph: &Graph,
     prebuilt: Option<&engine::Prebuilt>,
     seed: u64,
+    config: PortfolioConfig,
     candidates: &mut CandidateSet,
     trace: &mut TraceSink<'_>,
 ) {
@@ -3232,6 +3311,9 @@ fn reinsert_at_end(
         return;
     };
     let best = candidates.best().expect("the portfolio produced a tree");
+    let best_key = candidates
+        .best_quality_key()
+        .expect("the portfolio produced a tree");
     let origin = CandidateOrigin {
         stage: Stage::Reinserted,
         seed,
@@ -3240,17 +3322,47 @@ fn reinsert_at_end(
     let outcome = if let Some(prebuilt) = prebuilt
         && let Some(projected) = project_to_residual(best, prebuilt, graph)
     {
-        let (res_found, stats) = decomposition::vertex_rebuild::improve_trusted(
+        let (res_initial, stats, stop) = decomposition::vertex_rebuild::improve_trusted_with_stop(
             &projected.graph,
             &projected.decomposition,
             deadline,
         );
-        if stats.improved > 0 {
-            let stitched = stitch_prefix_back(res_found, prebuilt, graph);
+        let saved_initial = (stats.improved > 0
+            && can_run_post_reinsert_merge(&projected.graph, stop, config, deadline))
+        .then(|| res_initial.clone());
+        let (res_found, merge_rounds) =
+            post_reinsert_merge_loop(&projected.graph, res_initial, stop, seed, config, deadline);
+        if stats.improved > 0 || merge_rounds > 0 {
             let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
-            if decomposition::vertex_rebuild::quality(&stitched)
-                < decomposition::vertex_rebuild::quality(&best_compacted)
-            {
+            let best_quality = decomposition::vertex_rebuild::quality(&best_compacted);
+            let stitched = stitch_prefix_back(res_found, prebuilt, graph);
+            let stitched_quality = decomposition::vertex_rebuild::quality(&stitched);
+            if merge_rounds > 0 {
+                let merged_wins =
+                    stitched_quality < best_quality && stitched.quality_key() < best_key;
+                let initial_stitched = saved_initial
+                    .map(|initial_res| stitch_prefix_back(initial_res, prebuilt, graph));
+                let initial_wins = initial_stitched.as_ref().is_some_and(|td| {
+                    decomposition::vertex_rebuild::quality(td) < best_quality
+                        && td.quality_key() < best_key
+                });
+                match (merged_wins, initial_wins, initial_stitched) {
+                    (true, true, Some(initial_td)) => {
+                        if stitched_quality < decomposition::vertex_rebuild::quality(&initial_td) {
+                            candidates.push(stitched, origin)
+                        } else {
+                            candidates.push(initial_td, origin)
+                        }
+                    }
+                    (true, _, _) => candidates.push(stitched, origin),
+                    (false, _, Some(initial_td))
+                        if decomposition::vertex_rebuild::quality(&initial_td) < best_quality =>
+                    {
+                        candidates.push(initial_td, origin)
+                    }
+                    _ => candidates.report_unchanged(best),
+                }
+            } else if stitched_quality < best_quality {
                 candidates.push(stitched, origin)
             } else {
                 candidates.report_unchanged(best)
@@ -3259,8 +3371,26 @@ fn reinsert_at_end(
             candidates.report_unchanged(best)
         }
     } else {
-        let (found, stats) = decomposition::vertex_rebuild::improve_trusted(graph, best, deadline);
-        if stats.improved > 0 {
+        let (initial, stats, stop) =
+            decomposition::vertex_rebuild::improve_trusted_with_stop(graph, best, deadline);
+        let saved_initial = (stats.improved > 0
+            && can_run_post_reinsert_merge(graph, stop, config, deadline))
+        .then(|| initial.clone());
+        let (found, merge_rounds) =
+            post_reinsert_merge_loop(graph, initial, stop, seed, config, deadline);
+        if merge_rounds > 0 {
+            let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
+            let best_quality = decomposition::vertex_rebuild::quality(&best_compacted);
+            if decomposition::vertex_rebuild::quality(&found) < best_quality
+                && found.quality_key() < best_key
+            {
+                candidates.push(found, origin)
+            } else if let Some(initial) = saved_initial {
+                candidates.push(initial, origin)
+            } else {
+                candidates.report_unchanged(best)
+            }
+        } else if stats.improved > 0 {
             candidates.push(found, origin)
         } else {
             candidates.report_unchanged(&found)
