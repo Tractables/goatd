@@ -30,6 +30,45 @@ fn colours_a_bipartite_graph_and_refuses_an_odd_cycle() {
 }
 
 #[test]
+fn is_bipartite_matches_two_colouring_across_graph_shapes() {
+    let clauses = triples();
+    let borrowed: Vec<&[u32]> = clauses.iter().map(Vec::as_slice).collect();
+    let inc = incidence(6, &borrowed);
+    let inc_adj = adjacency(&inc);
+    let [keep, drop] = sides(&inc_adj).expect("an incidence graph is bipartite");
+    let priced = price(&inc_adj, &drop, u32::MAX, usize::MAX).expect("under the limit");
+    let projected = project(&inc, &inc_adj, &keep, &drop, priced).expect("clause projection fits");
+
+    let cases = [
+        (Graph::new(0, []), true),
+        (Graph::new(5, []), true),
+        (Graph::new(4, [(0, 1), (1, 2), (2, 3)]), true),
+        (Graph::new(4, [(0, 1), (1, 2), (2, 3), (3, 0)]), true),
+        (inc, true),
+        (Graph::new(3, [(0, 1), (1, 2), (0, 2)]), false),
+        (
+            Graph::new(5, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)]),
+            false,
+        ),
+        // Disconnected graph: bipartite component plus isolated vertex plus triangle.
+        (
+            Graph::new(7, [(0, 1), (1, 2), (4, 5), (5, 6), (4, 6)]),
+            false,
+        ),
+        (projected.graph, false),
+    ];
+
+    for (index, (graph, expected)) in cases.iter().enumerate() {
+        assert_eq!(is_bipartite(graph), *expected, "case {index}");
+        assert_eq!(
+            is_bipartite(graph),
+            sides_of(graph).is_some(),
+            "case {index} agrees with sides"
+        );
+    }
+}
+
+#[test]
 fn projecting_the_clause_side_gives_the_primal_graph() {
     // Two clauses over three variables: {0,1,2} and {1,2}.
     let graph = incidence(3, &[&[0, 1, 2], &[1, 2]]);

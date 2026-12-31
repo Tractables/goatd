@@ -133,7 +133,7 @@ pub fn trace(
     let (bags, exit, mut rest) = engine::run_traced(
         &mut eliminated,
         engine::RunSpec {
-            order,
+            order: order.into(),
             seed,
             sample_band: 0,
             update_order_ties: false,

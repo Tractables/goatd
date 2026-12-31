@@ -14,16 +14,19 @@ use super::{Sample, SampleBand, SamplingPatience};
 use super::{Stage, elimination_stop, extra_sample, hedge_random_seed, sample_seed};
 use crate::adjacency::Adjacency;
 use crate::elimination::Order;
+use crate::elimination::engine::EngineOrder;
 use crate::elimination::engine::OrderRun;
 use crate::elimination::execution::Cutoff;
 use crate::{Graph, TreeDecomposition};
 
 /// An unhedged schedule: the caller's weights on every candidate, one diverse
-/// pass, no weighted stage to run against it.
+/// pass, no weighted stage to run against it, and non-bipartite relative-fill
+/// interleaving enabled.
 fn schedule(base_seed: u64, min_degree_restarts: bool, weights: &[u32]) -> Schedule<'_> {
     Schedule {
         base_seed,
         min_degree_restarts,
+        relative_fill_restarts: true,
         ordinary_runs: 1_000,
         diverse_runs: 46,
         modified: &[],
@@ -427,9 +430,9 @@ fn diverse_samples_precede_the_complete_ordinary_schedule() {
 
     for (index, expected) in expected_coefficients.into_iter().enumerate() {
         let sample = extra_sample(plan, index as u64).unwrap();
-        let Order::FillDegreeSampled {
+        let EngineOrder::Public(Order::FillDegreeSampled {
             degree_coefficient, ..
-        } = sample.order
+        }) = sample.order
         else {
             panic!("diverse sample {index} did not use a fill-degree order");
         };
@@ -439,14 +442,37 @@ fn diverse_samples_precede_the_complete_ordinary_schedule() {
     assert!(matches!(
         extra_sample(plan, 46),
         Some(Sample {
-            order: Order::MinFillSampled { .. },
+            order: EngineOrder::Public(Order::MinFillSampled { .. }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        extra_sample(plan, 52),
+        Some(Sample {
+            order: EngineOrder::Public(Order::MinFillSampled { .. }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        extra_sample(plan, 53),
+        Some(Sample {
+            order: EngineOrder::RelativeFillSampled { .. },
+            stage: Stage::Sample,
+            ..
+        })
+    ));
+    assert!(matches!(
+        extra_sample(plan, 1_044),
+        Some(Sample {
+            order: EngineOrder::Public(Order::MinFillSampled { .. }),
             ..
         })
     ));
     assert!(matches!(
         extra_sample(plan, 1_045),
         Some(Sample {
-            order: Order::MinFillSampled { .. },
+            order: EngineOrder::RelativeFillSampled { .. },
+            stage: Stage::Sample,
             ..
         })
     ));
@@ -454,7 +480,7 @@ fn diverse_samples_precede_the_complete_ordinary_schedule() {
     assert!(matches!(
         extra_sample(large, 999),
         Some(Sample {
-            order: Order::MinDegreeSampled { .. },
+            order: EngineOrder::Public(Order::MinDegreeSampled { .. }),
             ..
         })
     ));
@@ -477,9 +503,9 @@ fn diverse_samples_do_not_shift_the_ordinary_seed_stream() {
         {
             let index = 10 + (replay_seed_index - 1) * 4 + coefficient_index as u64;
             let sample = extra_sample(plan, index).unwrap();
-            let Order::FillDegreeSampled {
+            let EngineOrder::Public(Order::FillDegreeSampled {
                 degree_coefficient, ..
-            } = sample.order
+            }) = sample.order
             else {
                 panic!("replayed diverse sample did not use a fill-degree order");
             };
@@ -524,7 +550,11 @@ fn assert_weighted_stage_schedule(
     assert_eq!(fixed.len(), 3, "nested dissection reads no weights");
     for (offset, &(order, seed)) in fixed.iter().enumerate() {
         let sample = extra_sample(plan, stage_start + offset as u64).unwrap();
-        assert_eq!(sample.order, order, "stage {stage} fixed order {offset}");
+        assert_eq!(
+            sample.order,
+            EngineOrder::Public(order),
+            "stage {stage} fixed order {offset}"
+        );
         assert_eq!(sample.seed, seed, "stage {stage} fixed order {offset}");
         assert_eq!(sample.pass, Pass::Modified { index: stage as u8 });
         assert!(
@@ -536,18 +566,18 @@ fn assert_weighted_stage_schedule(
     for index in 0..46 {
         let sample = extra_sample(plan, stage_start + 3 + index).unwrap();
         let main = extra_sample(unmodified, index).unwrap();
-        let Order::FillDegreeSampled {
+        let EngineOrder::Public(Order::FillDegreeSampled {
             degree_coefficient, ..
-        } = main.order
+        }) = main.order
         else {
             panic!("diverse candidate {index} did not use a fill-degree order");
         };
         assert_eq!(
             sample.order,
-            Order::FillDegreeSampled {
+            EngineOrder::Public(Order::FillDegreeSampled {
                 weights,
                 degree_coefficient,
-            },
+            }),
             "stage {stage} diverse candidate {index}",
         );
         assert_eq!(sample.seed, main.seed, "stage {stage} candidate {index}");
@@ -610,15 +640,31 @@ fn an_alternating_band_leaves_every_second_restart_on_the_exact_minimum() {
             "candidate {index}"
         );
     }
-    for restart in 0..8u64 {
+    for restart in 0..16u64 {
         let index = 46 + restart;
         let sample = extra_sample(plan, index).unwrap();
-        let expected = if restart.is_multiple_of(2) { 0 } else { 2 };
-        assert_eq!(sample.band, expected, "restart {restart}");
+        let is_relative = restart % 8 == 7;
+        let expected_alt = if is_relative {
+            if (restart / 8).is_multiple_of(2) {
+                0
+            } else {
+                2
+            }
+        } else if restart.is_multiple_of(2) {
+            0
+        } else {
+            2
+        };
+        let expected_plain = if is_relative && (restart / 8).is_multiple_of(2) {
+            0
+        } else {
+            2
+        };
+        assert_eq!(sample.band, expected_alt, "restart {restart}");
         // Alternating changes the band a restart draws with, not its seed.
         assert_eq!(sample.seed, extra_sample(none, index).unwrap().seed);
         assert_eq!(sample.order, extra_sample(none, index).unwrap().order);
-        assert_eq!(extra_sample(plain, index).unwrap().band, 2);
+        assert_eq!(extra_sample(plain, index).unwrap().band, expected_plain);
         assert_eq!(extra_sample(none, index).unwrap().band, 0);
     }
 }
@@ -657,11 +703,17 @@ fn the_ranking_is_placed_by_the_first_modified_candidate() {
         .expect("the first modified candidate places the ranking");
     assert_eq!(ranking.len(), 4);
     assert_eq!(first.pass, Pass::Modified { index: 0 });
-    assert_eq!(first.order, Order::MinDegreeSampled { weights: ranking });
+    assert_eq!(
+        first.order,
+        EngineOrder::Public(Order::MinDegreeSampled { weights: ranking })
+    );
     // The restarts after the modified pass stay on the caller's weights.
     let restart = extra_sample(plan, 46 + 3 + 46).unwrap();
     assert_eq!(restart.pass, Pass::Plain);
-    assert_eq!(restart.order, Order::MinFillSampled { weights: &given });
+    assert_eq!(
+        restart.order,
+        EngineOrder::Public(Order::MinFillSampled { weights: &given })
+    );
 }
 
 #[test]
@@ -716,7 +768,10 @@ fn a_random_weighting_is_drawn_by_its_own_first_candidate() {
     let first = extra_sample(plan, 46).unwrap();
     let drawn = cells[0].get().expect("the first stage draws its weights");
     assert_eq!(first.pass, Pass::Modified { index: 0 });
-    assert_eq!(first.order, Order::MinDegreeSampled { weights: drawn });
+    assert_eq!(
+        first.order,
+        EngineOrder::Public(Order::MinDegreeSampled { weights: drawn })
+    );
     assert!(
         cells[1].get().is_none(),
         "the second stage drew before it ran",
@@ -724,7 +779,10 @@ fn a_random_weighting_is_drawn_by_its_own_first_candidate() {
     let second = extra_sample(plan, 46 + 3 + 46).unwrap();
     let next = cells[1].get().expect("the second stage draws its weights");
     assert_eq!(second.pass, Pass::Modified { index: 1 });
-    assert_eq!(second.order, Order::MinDegreeSampled { weights: next });
+    assert_eq!(
+        second.order,
+        EngineOrder::Public(Order::MinDegreeSampled { weights: next })
+    );
     assert_ne!(drawn, next, "both stages drew the same weights");
     assert_ne!(drawn.as_slice(), given.as_slice());
 }
@@ -2345,5 +2403,510 @@ fn variety_draws_reuses_prebuilt_and_populates_pool() {
         reused_units < fresh_units,
         "reusing prebuilt should spend fewer units than four fresh prebuilds \
          ({reused_units} vs {fresh_units})"
+    );
+}
+
+#[test]
+fn sampled_relative_fill_interleaves_every_eighth_restart_into_relative_fill_pool_slot() {
+    let weights = [1; 5];
+    let plan = Schedule {
+        band: SampleBand {
+            width: 3,
+            alternate: false,
+        },
+        ..schedule(17, false, &weights)
+    };
+    let mut relative_count = 0usize;
+    for restart in 0..32u64 {
+        let sample = extra_sample(plan, 46 + restart).unwrap();
+        assert_eq!(sample.stage, Stage::Sample);
+        assert_eq!(sample.seed, sample_seed(17, restart));
+        if restart % 8 == 7 {
+            relative_count += 1;
+            assert_eq!(
+                sample.order,
+                EngineOrder::RelativeFillSampled { weights: &weights }
+            );
+            assert_eq!(sample.pool_slot, Stage::RelativeFill.slot());
+            let expected_band = if (restart / 8).is_multiple_of(2) {
+                0
+            } else {
+                3
+            };
+            assert_eq!(sample.band, expected_band, "relative restart {restart}");
+        } else {
+            assert_eq!(
+                sample.order,
+                EngineOrder::Public(Order::MinFillSampled { weights: &weights })
+            );
+            assert_eq!(sample.pool_slot, Stage::Sample.slot());
+            assert_eq!(sample.band, 3);
+        }
+    }
+    assert_eq!(relative_count, 4);
+}
+
+#[test]
+fn bipartite_schedule_keeps_every_ordinary_restart_on_sampled_min_fill() {
+    let weights = [1; 5];
+    for alternate in [false, true] {
+        let band = SampleBand {
+            width: 3,
+            alternate,
+        };
+        let plan = Schedule {
+            relative_fill_restarts: false,
+            band,
+            ..schedule(17, false, &weights)
+        };
+        for restart in 0..32u64 {
+            let sample = extra_sample(plan, 46 + restart).unwrap();
+            assert_eq!(
+                sample.order,
+                EngineOrder::Public(Order::MinFillSampled { weights: &weights }),
+                "bipartite restart {restart} (alternate={alternate})"
+            );
+            assert_eq!(sample.stage, Stage::Sample);
+            assert_eq!(sample.pool_slot, Stage::Sample.slot());
+            assert_eq!(sample.seed, sample_seed(17, restart));
+            assert_eq!(sample.band, band.at(restart));
+        }
+    }
+}
+
+/// The `side × side` grid with one diagonal per cell, so every cell holds two
+/// triangles and the graph is non-bipartite.
+fn triangulated_grid(side: u32) -> Graph {
+    let mut edges = Vec::new();
+    for row in 0..side {
+        for column in 0..side {
+            let vertex = row * side + column;
+            if column + 1 < side {
+                edges.push((vertex, vertex + 1));
+            }
+            if row + 1 < side {
+                edges.push((vertex, vertex + side));
+            }
+            if row + 1 < side && column + 1 < side {
+                edges.push((vertex, vertex + side + 1));
+            }
+        }
+    }
+    Graph::new(side * side, edges)
+}
+
+/// Incidence graph of the 3-clauses formed by splitting each cell of a
+/// `side × side` grid into two triangles: bipartite, with a non-bipartite
+/// primal projection (the triangulated grid) that `bipartite_lift` admits.
+fn triangulated_grid_incidence(side: u32) -> Graph {
+    let num_vars = side * side;
+    let mut clauses = Vec::new();
+    for row in 0..(side - 1) {
+        for column in 0..(side - 1) {
+            let tl = row * side + column;
+            let tr = tl + 1;
+            let bl = tl + side;
+            let br = bl + 1;
+            clauses.push([tl, tr, br]);
+            clauses.push([tl, bl, br]);
+        }
+    }
+    let mut edges = Vec::with_capacity(clauses.len() * 3);
+    for (index, clause) in clauses.iter().enumerate() {
+        let clause_vertex = num_vars + index as u32;
+        for &var in clause {
+            edges.push((var, clause_vertex));
+        }
+    }
+    Graph::new(num_vars + clauses.len() as u32, edges)
+}
+
+#[test]
+fn budgeted_portfolio_pools_relative_fill_before_recombine_and_scales_across_budgets() {
+    let graph = triangulated_grid(5);
+    assert!(
+        !super::bipartite_lift::is_bipartite(&graph),
+        "triangulated grid must be non-bipartite"
+    );
+    let weights = vec![1u32; graph.num_vertices() as usize];
+    let epoch = Instant::now();
+
+    // Check both 30 s and 300 s budget-fraction scales (with restart count
+    // capped and FlowCutter/merge_loop off so those stages do not burn 300 s of
+    // virtual metered budget, while keeping exact 30 s and 300 s carved closing
+    // windows, bag-pool stages, and admission gates), both with bipartite_lift
+    // enabled (reusing `sides`) and disabled (falling back to `is_bipartite`).
+    for with_lift in [false, true] {
+        for hard_secs in [30u64, 300] {
+            let soft = Duration::from_secs(hard_secs / 2);
+            let hard = Duration::from_secs(hard_secs);
+            let mut config = PortfolioConfig::standard_with_budget(soft)
+                .with_hard_budget(hard)
+                .with_sampling_runs(8)
+                .with_restarts_to_deadline(false)
+                .without_merge_loop();
+            if !with_lift {
+                config = config.without_bipartite_lift();
+            }
+            config.flowcutter_budget = None;
+
+            let run_metered = || {
+                let _meter = crate::meter::arm(epoch);
+                let start = crate::meter::units_spent();
+                let mut stages = Vec::new();
+                let td = super::decompose_traced(&graph, &weights, 17, config, &mut |event| {
+                    stages.push(event.stage);
+                })
+                .unwrap();
+                (td, stages, crate::meter::units_spent() - start)
+            };
+
+            let (td_a, stages_a, units_a) = run_metered();
+            let (td_b, stages_b, units_b) = run_metered();
+            td_a.validate(&graph).unwrap();
+            assert_eq!(td_a, td_b, "{hard_secs}s (lift={with_lift}): deterministic");
+            assert_eq!(
+                stages_a, stages_b,
+                "{hard_secs}s (lift={with_lift}): trace deterministic"
+            );
+            assert_eq!(
+                units_a, units_b,
+                "{hard_secs}s (lift={with_lift}): meter units deterministic"
+            );
+
+            let first_rel = stages_a
+                .iter()
+                .position(|&s| s == Stage::RelativeFill)
+                .expect("sampled relative-fill ran on non-bipartite graph");
+            let recombined = stages_a
+                .iter()
+                .position(|&s| s == Stage::Recombined)
+                .expect("recombine ran");
+            let locally_merged = stages_a
+                .iter()
+                .position(|&s| s == Stage::LocallyMerged)
+                .expect("local merge ran");
+            let last_rel = stages_a
+                .iter()
+                .rposition(|&s| s == Stage::RelativeFill)
+                .expect("terminal relative-fill ran");
+            assert!(
+                first_rel < recombined,
+                "{hard_secs}s (lift={with_lift}): sampled relative-fill must enter BagPool before recombine: {stages_a:?}"
+            );
+            let pre_recombine_rel = stages_a[..recombined]
+                .iter()
+                .filter(|&&s| s == Stage::RelativeFill)
+                .count();
+            assert_eq!(
+                pre_recombine_rel, 1,
+                "{hard_secs}s (lift={with_lift}): expected one exact pre-diverse relative-fill draw: {stages_a:?}"
+            );
+            assert!(
+                first_rel < locally_merged,
+                "{hard_secs}s (lift={with_lift}): sampled relative-fill must enter BagPool before local_merge: {stages_a:?}"
+            );
+            assert!(
+                last_rel > locally_merged,
+                "{hard_secs}s (lift={with_lift}): terminal deterministic RelativeFill still runs after local_merge: {stages_a:?}"
+            );
+        }
+    }
+
+    // Full standard_with_budget pipeline (including merge_loop and restarts to
+    // deadline) under a short metered budget is repeatable and valid.
+    let small = triangulated_grid(4);
+    let small_weights = vec![1u32; small.num_vertices() as usize];
+    let full = PortfolioConfig::standard_with_budget(Duration::from_millis(50));
+    let run_full = || {
+        let _meter = crate::meter::arm(epoch);
+        let start = crate::meter::units_spent();
+        let td = super::decompose(&small, &small_weights, 17, full).unwrap();
+        (td, crate::meter::units_spent() - start)
+    };
+    let (td_a, units_a) = run_full();
+    let (td_b, units_b) = run_full();
+    td_a.validate(&small).unwrap();
+    assert_eq!(td_a, td_b, "full metered portfolio deterministic");
+    assert_eq!(units_a, units_b, "full metered units deterministic");
+}
+
+#[test]
+fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
+    let incidence = triangulated_grid_incidence(5);
+    assert!(
+        super::bipartite_lift::is_bipartite(&incidence),
+        "incidence graph must be bipartite"
+    );
+    let weights = vec![1u32; incidence.num_vertices() as usize];
+    let epoch = Instant::now();
+
+    // Direct elimination on a bipartite graph (both with bipartite_lift off and
+    // with bipartite_lift on) runs 0 pre-recombine sampled relative-fill draws,
+    // while keeping the terminal deterministic Order::RelativeFill unchanged.
+    for with_lift in [false, true] {
+        let mut config = PortfolioConfig::standard_with_budget(Duration::from_secs(15))
+            .with_hard_budget(Duration::from_secs(30))
+            .with_sampling_runs(16)
+            .with_restarts_to_deadline(false)
+            .without_merge_loop();
+        if !with_lift {
+            config = config.without_bipartite_lift();
+        }
+        config.flowcutter_budget = None;
+
+        let _meter = crate::meter::arm(epoch);
+        let mut stages = Vec::new();
+        let td = super::decompose_traced(&incidence, &weights, 17, config, &mut |event| {
+            stages.push(event.stage);
+        })
+        .unwrap();
+        td.validate(&incidence).unwrap();
+
+        if with_lift {
+            assert!(
+                stages.contains(&Stage::BipartiteLift),
+                "expected bipartite lift to run on incidence graph: {stages:?}"
+            );
+        } else {
+            assert!(
+                !stages.contains(&Stage::BipartiteLift),
+                "bipartite lift was disabled: {stages:?}"
+            );
+        }
+        let recombined = stages
+            .iter()
+            .position(|&s| s == Stage::Recombined)
+            .expect("recombine ran");
+        let locally_merged = stages
+            .iter()
+            .position(|&s| s == Stage::LocallyMerged)
+            .expect("local merge ran");
+        let pre_recombine_rel = stages[..recombined]
+            .iter()
+            .filter(|&&s| s == Stage::RelativeFill)
+            .count();
+        assert_eq!(
+            pre_recombine_rel, 0,
+            "bipartite direct elimination (lift={with_lift}) must run 0 pre-recombine relative-fill draws: {stages:?}"
+        );
+        let post_local_merge_rel = stages[locally_merged + 1..]
+            .iter()
+            .filter(|&&s| s == Stage::RelativeFill)
+            .count();
+        if !with_lift {
+            assert_eq!(
+                post_local_merge_rel, 1,
+                "terminal deterministic RelativeFill must remain active: {stages:?}"
+            );
+        }
+        assert!(
+            stages
+                .iter()
+                .enumerate()
+                .all(|(idx, &s)| s != Stage::RelativeFill || idx > locally_merged),
+            "bipartite direct elimination (lift={with_lift}) must not emit Stage::RelativeFill before closing: {stages:?}"
+        );
+    }
+
+    // Verify `run_bipartite_lift` reports bipartiteness when it colours the
+    // graph and `None` when it returns early without colouring.
+    {
+        let _meter = crate::meter::arm(epoch);
+        let tri = triangulated_grid(4);
+        let tri_w = vec![1u32; tri.num_vertices() as usize];
+        let budgeted = PortfolioConfig::standard_with_budget(Duration::from_millis(200));
+        let mut sink = super::TraceSink {
+            started: epoch,
+            sink: &mut |_| {},
+        };
+        assert_eq!(
+            super::run_bipartite_lift(
+                &incidence,
+                &weights,
+                17,
+                super::standard_orders,
+                budgeted,
+                &mut CandidateSet::best_only(),
+                &mut sink,
+            )
+            .unwrap(),
+            Some(true),
+            "bipartite lift reports bipartite graphs"
+        );
+        assert_eq!(
+            super::run_bipartite_lift(
+                &tri,
+                &tri_w,
+                17,
+                super::standard_orders,
+                budgeted,
+                &mut CandidateSet::best_only(),
+                &mut sink,
+            )
+            .unwrap(),
+            Some(false),
+            "bipartite lift reports non-bipartite graphs"
+        );
+        assert_eq!(
+            super::run_bipartite_lift(
+                &tri,
+                &tri_w,
+                17,
+                super::standard_orders,
+                budgeted.without_bipartite_lift(),
+                &mut CandidateSet::best_only(),
+                &mut sink,
+            )
+            .unwrap(),
+            None,
+            "disabled lift returns None so run_portfolio falls back to is_bipartite"
+        );
+        assert_eq!(
+            super::run_bipartite_lift(
+                &tri,
+                &tri_w,
+                17,
+                super::standard_orders,
+                PortfolioConfig::standard(),
+                &mut CandidateSet::best_only(),
+                &mut sink,
+            )
+            .unwrap(),
+            None,
+            "unbudgeted run returns None so run_portfolio falls back to is_bipartite"
+        );
+    }
+
+    // Also verify a plain bipartite grid with bipartite_lift disabled and no
+    // soft budget (unbudgeted diverse pass) skips sampled relative-fill, while
+    // a non-bipartite graph under the same config runs it.
+    let unbudgeted = PortfolioConfig::standard()
+        .with_diverse_sampling_runs(4)
+        .with_sampling_runs(8)
+        .with_hedge(Hedge::Off);
+    let plain_grid = grid(5);
+    let grid_weights = vec![1u32; plain_grid.num_vertices() as usize];
+    let mut grid_stages = Vec::new();
+    super::decompose_traced(&plain_grid, &grid_weights, 17, unbudgeted, &mut |event| {
+        grid_stages.push(event.stage)
+    })
+    .unwrap();
+    assert!(
+        !grid_stages.contains(&Stage::RelativeFill),
+        "unbudgeted bipartite graph must skip sampled relative-fill: {grid_stages:?}"
+    );
+    let tri_grid = triangulated_grid(5);
+    let mut tri_stages = Vec::new();
+    super::decompose_traced(&tri_grid, &grid_weights, 17, unbudgeted, &mut |event| {
+        tri_stages.push(event.stage)
+    })
+    .unwrap();
+    assert!(
+        tri_stages.contains(&Stage::RelativeFill),
+        "unbudgeted non-bipartite graph must run sampled relative-fill: {tri_stages:?}"
+    );
+
+    // Build a non-bipartite primal projection from the bipartite incidence graph.
+    let adj = super::bipartite_lift::adjacency(&incidence);
+    let [first, second] = super::bipartite_lift::sides(&adj).expect("incidence is bipartite");
+    let (keep, drop) = if first.len() <= second.len() {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let priced = super::bipartite_lift::price(&adj, drop, u32::MAX, usize::MAX).expect("priced");
+    let projection = super::bipartite_lift::project(&incidence, &adj, keep, drop, priced)
+        .expect("clause-side projection has fewer edges than the incidence graph");
+    assert!(
+        !super::bipartite_lift::is_bipartite(&projection.graph),
+        "primal projection of 3-clauses must be non-bipartite"
+    );
+    let sub_weights = projection.weights(&weights);
+
+    // A top-level portfolio call on that non-bipartite graph — both with
+    // `bipartite_lift` enabled and with `.without_bipartite_lift()` — keeps
+    // sampled relative-fill active.
+    for with_lift in [false, true] {
+        let mut top = PortfolioConfig::standard_with_budget(Duration::from_secs(3))
+            .with_hard_budget(Duration::from_secs(6))
+            .with_sampling_runs(16)
+            .with_restarts_to_deadline(false)
+            .without_merge_loop();
+        if !with_lift {
+            top = top.without_bipartite_lift();
+        }
+        top.flowcutter_budget = None;
+
+        let _meter = crate::meter::arm(epoch);
+        let mut top_stages = Vec::new();
+        let top_td = super::decompose_traced(&projection.graph, &sub_weights, 17, top, &mut |e| {
+            top_stages.push(e.stage)
+        })
+        .unwrap();
+        top_td.validate(&projection.graph).unwrap();
+        let top_recombined = top_stages
+            .iter()
+            .position(|&s| s == Stage::Recombined)
+            .expect("top-level run on projection ran recombine");
+        let top_pre_rel = top_stages[..top_recombined]
+            .iter()
+            .filter(|&&s| s == Stage::RelativeFill)
+            .count();
+        assert_eq!(
+            top_pre_rel, 1,
+            "top-level non-bipartite run (lift={with_lift}) must run sampled relative-fill: {top_stages:?}"
+        );
+    }
+
+    // Inside `run_bipartite_lift`'s internal projected sub-portfolio, sampled
+    // relative-fill is disabled even though the projection is non-bipartite.
+    let mut sub = PortfolioConfig::standard_with_budget(Duration::from_secs(3))
+        .with_hard_budget(Duration::from_secs(6))
+        .with_sampling_runs(16)
+        .with_restarts_to_deadline(false)
+        .without_bipartite_lift()
+        .without_merge_loop();
+    sub.flowcutter_budget = None;
+
+    let _meter = crate::meter::arm(epoch);
+    let mut sub_stages = Vec::new();
+    let sub_td = super::run_bipartite_lift_subrun(
+        &projection.graph,
+        &sub_weights,
+        17,
+        super::standard_orders,
+        sub,
+        &mut |event| sub_stages.push(event.stage),
+    )
+    .unwrap()
+    .expect("projected sub-portfolio produced a decomposition");
+    sub_td.validate(&projection.graph).unwrap();
+    let sub_recombined = sub_stages
+        .iter()
+        .position(|&s| s == Stage::Recombined)
+        .expect("projected sub-portfolio ran recombine");
+    let sub_locally_merged = sub_stages
+        .iter()
+        .position(|&s| s == Stage::LocallyMerged)
+        .expect("projected sub-portfolio ran local merge");
+    let sub_pre_rel = sub_stages[..sub_recombined]
+        .iter()
+        .filter(|&&s| s == Stage::RelativeFill)
+        .count();
+    assert_eq!(
+        sub_pre_rel, 0,
+        "bipartite-lift sub-portfolio must run 0 pre-recombine sampled relative-fill draws: {sub_stages:?}"
+    );
+    assert!(
+        sub_stages.contains(&Stage::Sample),
+        "projected sub-portfolio ran sampled restarts: {sub_stages:?}"
+    );
+    assert!(
+        sub_stages
+            .iter()
+            .enumerate()
+            .all(|(idx, &s)| s != Stage::RelativeFill || idx > sub_locally_merged),
+        "bipartite-lift sub-portfolio must not emit Stage::RelativeFill before closing: {sub_stages:?}"
     );
 }

@@ -1,4 +1,4 @@
-//! The two tie-set-sampling cores.
+//! The tie-set-sampling cores.
 //!
 //! These stay outside `greedy.rs`'s skeleton on purpose. They do not pop from
 //! a heap: they draw a vertex at random from the minimum-priority bucket of a
@@ -10,14 +10,15 @@
 //! hooks that only they use, and the sampling loop would be harder to read
 //! for it, not easier.
 //!
-//! The two fill cores keep their buckets exact. `eliminate_sampled_min_degree`
-//! does not: it marks a neighbour of the eliminated vertex and refiles its
-//! degree at the draw that lands on it. Eliminating `v` leaves `u` at
-//! `deg(u) - 1 + fill(u)`, which can be below the key `u` is filed under, and
-//! while it sits one bucket too high it is outside the minimum band, so the
-//! draw is over the tie set the buckets hold rather than the one the live
-//! degrees define. Refiling eagerly was measured on the counting benchmark and
-//! moved no width on either hard block, so the lazy version stays.
+//! The fill-based sampling cores keep their buckets exact.
+//! `eliminate_sampled_min_degree` does not: it marks a neighbour of the
+//! eliminated vertex and refiles its degree at the draw that lands on it.
+//! Eliminating `v` leaves `u` at `deg(u) - 1 + fill(u)`, which can be below the
+//! key `u` is filed under, and while it sits one bucket too high it is outside
+//! the minimum band, so the draw is over the tie set the buckets hold rather
+//! than the one the live degrees define. Refiling eagerly was measured on the
+//! counting benchmark and moved no width on either hard block, so the lazy
+//! version stays.
 
 use super::*;
 use crate::deadline::expired;
@@ -62,6 +63,12 @@ pub(crate) struct SampleSeed<'a> {
     pub setup_deadline: Option<Instant>,
 }
 
+/// Quantization factor for [`FillPriority::Relative`]: bucket keys are
+/// `ceil(fill * RELATIVE_FILL_SCALE / degree.max(1))`, so key 0 holds
+/// simplicial vertices alone and every vertex with degree `d` has key at most
+/// `8 * (d - 1)`, well inside [`PriorityBuckets`]'s dense slots.
+pub(crate) const RELATIVE_FILL_SCALE: u64 = 16;
+
 /// A vertex's bucket key, and the live vertex count a negative coefficient
 /// counts down from.
 ///
@@ -73,13 +80,14 @@ pub(crate) struct SampleSeed<'a> {
 /// with a small residual is most of the key and pushes the whole run out of
 /// [`BucketMap`]'s dense keys into its overflow map.
 #[derive(Clone, Copy)]
-enum FillPriority {
+pub(super) enum FillPriority {
     Fill,
     FillDegree { coefficient: i8, live: u64 },
+    Relative { scale: u64 },
 }
 
 impl FillPriority {
-    fn key(self, fill: u64, degree: u64) -> u64 {
+    pub(super) fn key(self, fill: u64, degree: u64) -> u64 {
         match self {
             Self::Fill => fill,
             Self::FillDegree { coefficient, .. } if coefficient >= 0 => {
@@ -92,16 +100,20 @@ impl FillPriority {
                         .saturating_mul(u64::from(coefficient.unsigned_abs())),
                 )
             }
+            Self::Relative { scale } => {
+                debug_assert!(scale > 0);
+                fill.saturating_mul(scale).div_ceil(degree.max(1))
+            }
         }
     }
 
-    fn tracks_fill_separately(self) -> bool {
+    pub(super) fn tracks_fill_separately(self) -> bool {
         !matches!(self, Self::Fill)
     }
 }
 
 #[inline]
-fn fill_of(v: u32, fills: Option<&[u64]>, buckets: &BucketMap<'_>) -> u64 {
+pub(super) fn fill_of(v: u32, fills: Option<&[u64]>, buckets: &BucketMap<'_>) -> u64 {
     fills.map_or_else(
         || {
             buckets
@@ -113,7 +125,7 @@ fn fill_of(v: u32, fills: Option<&[u64]>, buckets: &BucketMap<'_>) -> u64 {
 }
 
 #[inline]
-fn set_fill_and_bucket(
+pub(super) fn set_fill_and_bucket(
     v: u32,
     new_fill: u64,
     graph: &EliminationGraph,
@@ -128,11 +140,13 @@ fn set_fill_and_bucket(
 }
 
 /// Move every neighbour of the eliminated vertex to the bucket of its updated
-/// fill, in neighbour order. This is the eager half of
-/// `eliminate_sampled_min_fill`'s bucket maintenance — the sampler cannot
-/// tolerate a stale key, since a stale bucket biases which vertex gets
-/// sampled, not just which entry pops first.
-fn update_neighbours(
+/// score, in neighbour order. This is the eager half of the fill-based
+/// samplers' bucket maintenance — a sampler cannot tolerate a stale key, since
+/// a stale bucket biases which vertex gets sampled, not just which entry pops
+/// first. Every neighbour is refiled even when its fill is unchanged, because
+/// scores that depend on degree (`FillDegree`, `Relative`) still move when a
+/// neighbour's degree changes.
+pub(super) fn update_neighbours(
     affected: &mut FillAffected,
     graph: &EliminationGraph,
     nbrs: &[u32],
@@ -153,7 +167,7 @@ fn update_neighbours(
 /// keeps it separately. Shared by the two ways the seeding loop below reaches a
 /// vertex, so both file it identically.
 #[inline]
-fn seed_bucket(
+pub(super) fn seed_bucket(
     graph: &EliminationGraph,
     v: u32,
     initial_fill: Option<&[u64]>,
@@ -207,7 +221,7 @@ pub(crate) fn eliminate_sampled_min_fill(
     seed: SampleSeed<'_>,
     scratch: &mut SampleScratch,
 ) -> ElimExit {
-    eliminate_sampled_fill_based(graph, draw, sink, stop, seed, None, scratch)
+    eliminate_sampled_fill_based(graph, draw, sink, stop, seed, FillPriority::Fill, scratch)
 }
 
 /// Fill-plus-coefficient-times-degree elimination with weighted sampling from
@@ -221,13 +235,33 @@ pub(crate) fn eliminate_sampled_fill_degree(
     degree_coefficient: i8,
     scratch: &mut SampleScratch,
 ) -> ElimExit {
+    let priority = FillPriority::FillDegree {
+        coefficient: degree_coefficient,
+        live: graph.num_active as u64,
+    };
+    eliminate_sampled_fill_based(graph, draw, sink, stop, seed, priority, scratch)
+}
+
+/// Relative-fill elimination (`ceil(fill * RELATIVE_FILL_SCALE / degree.max(1))`)
+/// with weighted sampling from the complete minimum-score tie set, or from a
+/// `band` above it.
+pub(crate) fn eliminate_sampled_relative_fill(
+    graph: &mut EliminationGraph,
+    draw: SampleDraw<'_>,
+    sink: ElimSink<'_>,
+    stop: ElimStop,
+    seed: SampleSeed<'_>,
+    scratch: &mut SampleScratch,
+) -> ElimExit {
     eliminate_sampled_fill_based(
         graph,
         draw,
         sink,
         stop,
         seed,
-        Some(degree_coefficient),
+        FillPriority::Relative {
+            scale: RELATIVE_FILL_SCALE,
+        },
         scratch,
     )
 }
@@ -238,7 +272,7 @@ fn eliminate_sampled_fill_based(
     mut sink: ElimSink<'_>,
     stop: ElimStop,
     seed: SampleSeed<'_>,
-    degree_coefficient: Option<i8>,
+    priority: FillPriority,
     scratch: &mut SampleScratch,
 ) -> ElimExit {
     // No cheap mode here to degrade into, so the soft deadline is not this
@@ -254,13 +288,6 @@ fn eliminate_sampled_fill_based(
     if graph.should_promote_bitset() {
         graph.promote_bitset();
     }
-    let priority = match degree_coefficient {
-        None => FillPriority::Fill,
-        Some(coefficient) => FillPriority::FillDegree {
-            coefficient,
-            live: graph.num_active as u64,
-        },
-    };
     let n = graph.len();
     assert_eq!(draw.weights.len(), n);
     let uniform_mass = uniform_sampling_mass(draw.weights);
@@ -323,6 +350,11 @@ fn eliminate_sampled_fill_based(
         // path below is only correct for a vertex that adds no fill edge, and a
         // band wider than 0 can draw one that does.
         let sampled_fill = fill_of(v, fills.as_deref(), &buckets);
+        debug_assert_eq!(
+            buckets.key_of(v),
+            Some(priority.key(sampled_fill, graph.degree(v) as u64)),
+            "bucket key of sampled vertex {v} drifted from its live fill and degree",
+        );
         buckets.remove_vertex(v);
 
         let bag = take_bag(graph, v, live_nbrs);

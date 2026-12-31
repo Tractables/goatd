@@ -20,7 +20,7 @@ use crate::adjacency::Adjacency;
 use crate::deadline::{expired, remaining};
 use crate::decomposition;
 use crate::elimination::Order;
-use crate::elimination::engine;
+use crate::elimination::engine::{self, EngineOrder};
 use crate::elimination::execution::ElimStop;
 use crate::embedding::{self, Embedding};
 use crate::flowcutter::{Budget, decompose as flowcutter_decompose};
@@ -57,6 +57,17 @@ const FLOWCUTTER_CANDIDATE_ITERATIONS: u32 = 50;
 /// is the budget the patience and the restart cap were measured on. Only a
 /// longer budget puts the candidate on the other side of this.
 const FLOWCUTTER_CANDIDATE_BASE_WINDOW: Duration = Duration::from_millis(4_750);
+/// Interleave stride for sampled relative-fill inside ordinary restarts on
+/// non-bipartite graphs: restarts `0..7` stay on min-fill and every eighth
+/// (`ordinary_index % 8 == 7`) samples relative fill.
+const RELATIVE_FILL_RESTART_STRIDE: u64 = 8;
+
+/// Sampled relative-fill draws run before the diverse pass and closing pooled
+/// stages on non-bipartite graphs so a relative-fill tree enters the pool under
+/// [`Stage::RelativeFill`] even when the restart loop stops before reaching the
+/// interleaved restarts.
+const RELATIVE_FILL_PRE_RECOMBINE_DRAWS: u64 = 1;
+
 const SAMPLE_SEED_OFFSET: u64 = 100;
 const SAMPLE_SEED_STRIDE: u64 = 7919;
 /// Separates a random hedge weighting from the run's other draws.
@@ -388,6 +399,12 @@ struct Schedule<'a> {
     /// past the caller's size limit, or one where the initial min-fill did not
     /// come back inside its cutoff.
     min_degree_restarts: bool,
+    /// Interleave sampled relative-fill into ordinary restarts on top-level
+    /// non-bipartite graphs. Disabled on bipartite graphs (where every
+    /// neighbourhood is an independent set and `fill(u) / deg(u)` reduces to
+    /// min-degree) and inside [`run_bipartite_lift`]'s projected
+    /// sub-portfolios.
+    relative_fill_restarts: bool,
     /// Ordinary restarts on offer: the configured count, or `u64::MAX` where
     /// the restart deadline ends them instead of the count.
     ordinary_runs: u64,
@@ -600,10 +617,14 @@ impl StageBudget {
 /// One candidate of the sampling phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sample<'a> {
-    order: Order<'a>,
+    order: EngineOrder<'a>,
     seed: u64,
     pass: Pass,
     stage: Stage,
+    /// Which bag-pool slot receives this candidate's tree. Matches
+    /// `stage.slot()` except for interleaved relative-fill restarts, which
+    /// trace as [`Stage::Sample`] and pool under [`Stage::RelativeFill`].
+    pool_slot: u32,
     /// How far above the minimum score this candidate's tie set reaches. Only
     /// the ordinary restarts ever carry a band.
     band: u64,
@@ -611,11 +632,13 @@ struct Sample<'a> {
 
 /// One sample, labelled as `phase` labels its order.
 fn sample_at(order: Order<'_>, seed: u64, pass: Pass, phase: EliminationPhase) -> Sample<'_> {
+    let stage = stage_of(order, phase);
     Sample {
-        order,
+        order: order.into(),
         seed,
         pass,
-        stage: stage_of(order, phase),
+        stage,
+        pool_slot: stage.slot(),
         band: 0,
     }
 }
@@ -671,14 +694,40 @@ fn extra_sample(schedule: Schedule<'_>, index: u64) -> Option<Sample<'_>> {
     if ordinary_index >= schedule.ordinary_runs {
         return None;
     }
+    let pass = schedule.pass(true, 0);
+    let seed = sample_seed(base_seed, ordinary_index);
+    if schedule.relative_fill_restarts
+        && ordinary_index % RELATIVE_FILL_RESTART_STRIDE == RELATIVE_FILL_RESTART_STRIDE - 1
+    {
+        let relative_index = ordinary_index / RELATIVE_FILL_RESTART_STRIDE;
+        // Relative-fill keys are in 1/16 fill-per-degree units, so alternating
+        // 0 and `band.width` mixes exact quantized relative-fill (strict
+        // simpliciality, no dilution on high-degree graphs) with a narrow
+        // fractional band that breaks singleton ties on sparse graphs.
+        let band = if relative_index.is_multiple_of(2) {
+            0
+        } else {
+            schedule.band.width
+        };
+        return Some(Sample {
+            order: EngineOrder::RelativeFillSampled {
+                weights: schedule.weights,
+            },
+            seed,
+            pass,
+            stage: Stage::Sample,
+            pool_slot: Stage::RelativeFill.slot(),
+            band,
+        });
+    }
     // Nothing is given up here: the restarts are the whole sequence a
     // portfolio without the hedge runs, seed for seed.
     let mut restart = sample_at(
         Order::MinFillSampled {
             weights: schedule.weights,
         },
-        sample_seed(base_seed, ordinary_index),
-        schedule.pass(true, 0),
+        seed,
+        pass,
         EliminationPhase::ExtraSampling,
     );
     restart.band = schedule.band.at(ordinary_index);
@@ -1240,6 +1289,11 @@ struct Collection {
     /// back its share of the hard window. Sub-runs such as the bipartite lift
     /// and [`sampled_min_fill_candidates`] leave it off.
     reinserts_after: bool,
+    /// Whether sampled relative-fill may run on non-bipartite graphs.
+    /// Enabled for every top-level portfolio call (including when
+    /// `bipartite_lift` is disabled) and turned off only for the recursive
+    /// projected sub-portfolios inside [`run_bipartite_lift`].
+    allow_relative_fill_sampling: bool,
 }
 
 impl Collection {
@@ -1248,6 +1302,7 @@ impl Collection {
             retention: CandidateRetention::All,
             traced,
             reinserts_after: false,
+            allow_relative_fill_sampling: true,
         }
     }
 
@@ -1256,12 +1311,20 @@ impl Collection {
             retention: CandidateRetention::BestOnly,
             traced,
             reinserts_after: false,
+            allow_relative_fill_sampling: true,
         }
     }
 
     fn reinserting(self) -> Self {
         Collection {
             reinserts_after: true,
+            ..self
+        }
+    }
+
+    fn without_relative_fill_sampling(self) -> Self {
+        Collection {
+            allow_relative_fill_sampling: false,
             ..self
         }
     }
@@ -1344,6 +1407,11 @@ const BIPARTITE_LIFT_SHARE: f64 = 0.25;
 /// sub-run with a deadline of its own, so this is where a stop request or a
 /// window the rungs before it overran ends the stage.
 ///
+/// Returns `Ok(Some(true))` when the input was found to be bipartite,
+/// `Ok(Some(false))` when 2-colouring found an odd cycle, and `Ok(None)` when
+/// the stage returned early without colouring the graph (because the lift or
+/// soft budget is unset).
+///
 /// # Errors
 ///
 /// Returns an error when the sub-run does, and when a lift finds no bag to put
@@ -1357,7 +1425,7 @@ fn run_bipartite_lift(
     config: PortfolioConfig,
     candidates: &mut CandidateSet,
     trace: &mut TraceSink<'_>,
-) -> Result<(), crate::Error> {
+) -> Result<Option<bool>, crate::Error> {
     let hard_deadline = candidates.deadline();
     let origin = CandidateOrigin {
         stage: Stage::BipartiteLift,
@@ -1372,22 +1440,22 @@ fn run_bipartite_lift(
     let (Some(edge_factor), Some(soft_budget)) =
         (config.bipartite_lift.map(|f| f.0), config.soft_budget)
     else {
-        return Ok(());
+        return Ok(None);
     };
     if graph.num_vertices() == 0 {
-        return Ok(());
+        return Ok(Some(true));
     }
     let adjacency = bipartite_lift::adjacency(graph);
     // A graph with an odd cycle has no side to eliminate, and the stage
     // reports nothing: there was no candidate to give up on.
     let Some([first, second]) = bipartite_lift::sides(&adjacency) else {
-        return Ok(());
+        return Ok(Some(false));
     };
     // A side to keep and a side to eliminate, whichever way round they are
     // taken: an empty one leaves nothing to project either way.
     if first.is_empty() || second.is_empty() {
         give_up(trace);
-        return Ok(());
+        return Ok(Some(true));
     }
 
     // Both sides are measured before either is built: a side whose
@@ -1406,7 +1474,7 @@ fn run_bipartite_lift(
             .collect();
     if sides.is_empty() {
         give_up(trace);
-        return Ok(());
+        return Ok(Some(true));
     }
     sides.sort_by_key(|&(_, _, priced)| priced.work());
 
@@ -1429,7 +1497,7 @@ fn run_bipartite_lift(
     let cheapest = (graph.edges().len() + sides[0].2.work()) as f64;
     if cheapest > affordable {
         give_up(trace);
-        return Ok(());
+        return Ok(Some(true));
     }
 
     for (keep, drop, whole) in sides {
@@ -1495,18 +1563,14 @@ fn run_bipartite_lift(
                 .map(|_| slice / 2)
                 .filter(|budget| *budget >= Duration::from_millis(MIN_FLOWCUTTER_CANDIDATE_MS));
             let sub_weights = projection.weights(weights);
-            let found = run_portfolio(
+            let found = run_bipartite_lift_subrun(
                 &projection.graph,
                 &sub_weights,
                 seed,
                 initial_orders,
                 sub,
-                Collection::best_only(false),
                 &mut |_| {},
-            )?
-            .into_decompositions()
-            .into_iter()
-            .next();
+            )?;
             // What the lift would be worth is known from the projection's
             // width and the degrees of the vertices that were eliminated, so a
             // lift that cannot beat what is already there is not built.
@@ -1548,11 +1612,35 @@ fn run_bipartite_lift(
             // the gates refused before any work reports as unstarted.
             let outcome = reported.unwrap_or(CandidateOutcome::WidthAborted);
             trace.report(origin, outcome);
-            return Ok(());
+            return Ok(Some(true));
         }
     }
     give_up(trace);
-    Ok(())
+    Ok(Some(true))
+}
+
+/// Run the projected sub-portfolio for one [`run_bipartite_lift`] rung, keeping
+/// sampled relative-fill disabled inside the recursive call.
+fn run_bipartite_lift_subrun(
+    graph: &Graph,
+    weights: &[u32],
+    seed: u64,
+    initial_orders: InitialOrderBuilder,
+    config: PortfolioConfig,
+    trace: &mut dyn FnMut(CandidateTrace),
+) -> Result<Option<TreeDecomposition>, crate::Error> {
+    Ok(run_portfolio(
+        graph,
+        weights,
+        seed,
+        initial_orders,
+        config,
+        Collection::best_only(false).without_relative_fill_sampling(),
+        trace,
+    )?
+    .into_decompositions()
+    .into_iter()
+    .next())
 }
 
 /// Run a portfolio: the initial orders the residual's size allows, then extra
@@ -1587,8 +1675,12 @@ fn run_portfolio(
     // itself, so that what it finds is the incumbent they are bounded against
     // and the time it spends is time they would have spent on a graph it
     // decomposes a smaller version of. On a graph that is not bipartite it
-    // costs one 2-colouring.
-    run_bipartite_lift(
+    // costs one 2-colouring, which we reuse to decide whether sampled
+    // relative-fill runs in the sampling phase; when the lift returns early
+    // without colouring the graph (for instance when the lift or soft budget
+    // is unset), a single 2-colouring decides it here whenever sampled
+    // relative-fill is allowed.
+    let is_bipartite = match run_bipartite_lift(
         graph,
         weights,
         seed,
@@ -1596,13 +1688,18 @@ fn run_portfolio(
         config,
         &mut prepared.candidates,
         &mut trace,
-    )?;
+    )? {
+        Some(bipartite) => bipartite,
+        None if prepared.allow_relative_fill_sampling => bipartite_lift::is_bipartite(graph),
+        None => false,
+    };
     let initial = run_initial_orders(graph, &orders, &mut prepared, &mut trace);
     run_sampling_phase(
         graph,
         weights,
         initial_orders,
         &initial,
+        is_bipartite,
         &mut prepared,
         &mut trace,
     );
@@ -1622,6 +1719,7 @@ fn run_portfolio(
 struct PreparedPortfolio {
     seed: u64,
     config: PortfolioConfig,
+    allow_relative_fill_sampling: bool,
     started: Instant,
     started_units: u64,
     soft_deadline: Option<Instant>,
@@ -1666,6 +1764,7 @@ fn prepare_portfolio_run(
     Ok(PreparedPortfolio {
         seed,
         config,
+        allow_relative_fill_sampling: collection.allow_relative_fill_sampling,
         started,
         started_units,
         soft_deadline: deadlines.soft,
@@ -1804,7 +1903,7 @@ fn run_initial_orders(
         let run = engine::run_order_prebuilt(
             &mut prepared.prebuilt,
             engine::RunSpec {
-                order,
+                order: order.into(),
                 seed: candidate.seed,
                 // Only the restarts draw from a band; see the sampling phase
                 // below.
@@ -1924,6 +2023,7 @@ fn run_sampling_phase(
     weights: &[u32],
     order_builder: InitialOrderBuilder,
     initial: &InitialOrdersResult,
+    is_bipartite: bool,
     prepared: &mut PreparedPortfolio,
     trace: &mut TraceSink<'_>,
 ) {
@@ -2016,9 +2116,34 @@ fn run_sampling_phase(
         Residual::Admitted => !initial.min_fill_finished,
         Residual::Large => true,
     };
+    // On a bipartite graph every neighbourhood is an independent set, so
+    // `fill(u) = deg(u) * (deg(u) - 1) / 2` and `fill(u) / deg(u)` reduces to
+    // min-degree. Gate sampled relative-fill on top-level non-bipartite graphs
+    // so bipartite inputs — both their direct elimination and the projected
+    // sub-portfolios inside `run_bipartite_lift` — keep all ordinary restarts
+    // on min-fill.
+    let relative_fill_enabled = prepared.allow_relative_fill_sampling && !is_bipartite;
+    let relative_fill_cost = if relative_fill_enabled
+        && !min_degree_restarts
+        && !initial.hard_deadline_tripped
+        && prepared.prebuilt.num_active() > 0
+        && (diverse_samples > 0 || prepared.closing.recombine || prepared.closing.local_merge)
+    {
+        run_relative_fill_samples(
+            weights,
+            !modified.is_empty(),
+            restart_deadline,
+            hard_deadline,
+            prepared,
+            trace,
+        )
+    } else {
+        Duration::ZERO
+    };
     let schedule = Schedule {
         base_seed: seed,
         min_degree_restarts,
+        relative_fill_restarts: relative_fill_enabled,
         ordinary_runs,
         diverse_runs: diverse_samples,
         modified: &modified,
@@ -2098,7 +2223,9 @@ fn run_sampling_phase(
             let stage_index = (sample_index - stages_start) / stage_length;
             let budget = stage_budget.get_or_insert_with(|| {
                 StageBudget::new(
-                    elapsed.saturating_sub(cardinality_search_cost),
+                    elapsed
+                        .saturating_sub(cardinality_search_cost)
+                        .saturating_sub(relative_fill_cost),
                     restart_deadline.map(remaining),
                     config.hedge_reserve.0,
                 )
@@ -2163,7 +2290,10 @@ fn run_sampling_phase(
             seed: candidate.seed,
             pass: candidate.pass,
         };
-        let (outcome, _) = prepared.candidates.record_elimination(run, origin);
+        let (outcome, _) =
+            prepared
+                .candidates
+                .record_elimination_in_slot(run, origin, candidate.pool_slot);
         let finished = crate::meter::now();
         previous_restart = Some(finished.saturating_duration_since(restart_finished));
         restart_finished = finished;
@@ -2263,6 +2393,64 @@ impl ClosingWindows {
     }
 }
 
+/// Sampled relative-fill draw run before the diverse pass so a relative-fill
+/// tree enters the bag pool under [`Stage::RelativeFill`] before recombination
+/// and local merge, and tightens the incumbent width bound ahead of the diverse
+/// and hedged stages. Draw 0 uses the exact quantized minimum (band 0); any
+/// further draws open to `config.sample_band`.
+fn run_relative_fill_samples(
+    weights: &[u32],
+    hedged: bool,
+    restart_deadline: Option<Instant>,
+    hard_deadline: Option<Instant>,
+    prepared: &mut PreparedPortfolio,
+    trace: &mut TraceSink<'_>,
+) -> Duration {
+    let seed = prepared.seed;
+    let config = prepared.config;
+    let pass = if hedged { Pass::Plain } else { Pass::Only };
+    let before = crate::meter::now();
+    for draw_index in 0..RELATIVE_FILL_PRE_RECOMBINE_DRAWS {
+        if expired(restart_deadline) {
+            break;
+        }
+        let draw_seed = sample_seed(seed, draw_index);
+        let band = if draw_index == 0 {
+            0
+        } else {
+            config.sample_band
+        };
+        let run = engine::run_order_prebuilt(
+            &mut prepared.prebuilt,
+            engine::RunSpec {
+                order: EngineOrder::RelativeFillSampled { weights },
+                seed: draw_seed,
+                sample_band: band,
+                update_order_ties: false,
+                stop: elimination_stop(
+                    EliminationPhase::ExtraSampling,
+                    restart_deadline,
+                    hard_deadline,
+                    prepared.candidates.best_width(),
+                ),
+                complete_on_deadline: false,
+                setup_deadline: None,
+            },
+        );
+        let origin = CandidateOrigin {
+            stage: Stage::RelativeFill,
+            seed: draw_seed,
+            pass,
+        };
+        let (outcome, _) = prepared.candidates.record_elimination(run, origin);
+        trace.report(origin, outcome);
+        if matches!(outcome, CandidateOutcome::DeadlineReached) {
+            break;
+        }
+    }
+    crate::meter::now().saturating_duration_since(before)
+}
+
 /// The cardinality-search candidates between the fixed orders and the restarts:
 /// first the plain maximum cardinality search, then MCS-M, which is the same
 /// search with a longer reach. Both eliminate along a numbering rather than a
@@ -2299,7 +2487,7 @@ fn run_cardinality_searches(
         let run = engine::run_order_prebuilt(
             &mut prepared.prebuilt,
             engine::RunSpec {
-                order,
+                order: order.into(),
                 seed,
                 // Neither search samples a tie set, so the band means nothing
                 // to it, and neither reads the initial fill counts, so there
@@ -2589,7 +2777,7 @@ fn run_closing_stages(
         let run = engine::run_order_prebuilt(
             &mut prepared.prebuilt,
             engine::RunSpec {
-                order: Order::RelativeFill,
+                order: Order::RelativeFill.into(),
                 seed,
                 sample_band: 0,
                 update_order_ties: false,
@@ -2938,7 +3126,7 @@ fn variety_draws(
         let drawn = match engine::run_order_prebuilt(
             prebuilt,
             engine::RunSpec {
-                order,
+                order: order.into(),
                 seed: seed.wrapping_add(index as u64 + 1),
                 sample_band: 0,
                 update_order_ties: false,

@@ -78,7 +78,7 @@ fn complete_at_immediate_deadline(
     let run = run_order_prebuilt(
         &mut prebuilt,
         RunSpec {
-            order,
+            order: order.into(),
             seed: 0,
             sample_band: 0,
             update_order_ties: false,
@@ -115,7 +115,7 @@ pub(super) fn run_order(
         None,
         None,
         RunSpec {
-            order,
+            order: order.into(),
             seed,
             sample_band: 0,
             update_order_ties: false,
@@ -145,7 +145,7 @@ fn partial_eliminations_are_never_returned_as_decompositions() {
         run_order_prebuilt(
             &mut prebuilt,
             RunSpec {
-                order: Order::MinDegree,
+                order: Order::MinDegree.into(),
                 seed: 0,
                 sample_band: 0,
                 update_order_ties: false,
@@ -172,7 +172,7 @@ fn partial_eliminations_are_never_returned_as_decompositions() {
     let width_limited = run_order_prebuilt(
         &mut prebuilt,
         RunSpec {
-            order: Order::MinDegree,
+            order: Order::MinDegree.into(),
             seed: 0,
             sample_band: 0,
             update_order_ties: false,
@@ -210,7 +210,7 @@ fn a_soft_cutoff_leaves_the_components_after_it_their_own_orders() {
     let run = run_order_prebuilt(
         &mut prebuilt,
         RunSpec {
-            order: Order::MinDegree,
+            order: Order::MinDegree.into(),
             seed: 0,
             sample_band: 0,
             update_order_ties: false,
@@ -312,15 +312,17 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             .saturating_add(2 * prebuilt.residual().num_edges as u64)
             .saturating_add(prebuilt.residual().bitset.len() as u64 / 2);
 
-        let make_spec = |order, seed| RunSpec {
-            order,
-            seed,
-            sample_band: 0,
-            update_order_ties: false,
-            stop: ElimStop::default(),
-            complete_on_deadline: false,
-            setup_deadline: None,
-        };
+        fn make_spec<'a>(order: EngineOrder<'a>, seed: u64) -> RunSpec<'a> {
+            RunSpec {
+                order,
+                seed,
+                sample_band: 0,
+                update_order_ties: false,
+                stop: ElimStop::default(),
+                complete_on_deadline: false,
+                setup_deadline: None,
+            }
+        }
 
         let _meter = crate::meter::arm(std::time::Instant::now());
 
@@ -329,7 +331,8 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
         let first_spec = make_spec(
             Order::MinDegreeSampled {
                 weights: &tie_weights,
-            },
+            }
+            .into(),
             11,
         );
         let start = crate::meter::units_spent();
@@ -360,19 +363,17 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
 
         // 2. First promoting order populates both `initial_fill` and `promoted`
         // while keeping `residual` sparse.
-        let fill_spec = make_spec(
-            Order::MinFillSampled {
-                weights: &tie_weights,
-            },
-            1,
-        );
+        let fill_order = Order::MinFillSampled {
+            weights: &tie_weights,
+        };
+        let fill_spec = make_spec(fill_order.into(), 1);
         let OrderRun::Completed(first_fill_td) = run_order_prebuilt(&mut prebuilt, fill_spec)
         else {
             panic!("unbounded run must complete");
         };
         assert!(prebuilt.has_promoted());
         assert_eq!(prebuilt.residual().bitset_words, 0);
-        let fresh_fill_td = run_order(n, graph.edges(), fill_spec.order, fill_spec.seed);
+        let fresh_fill_td = run_order(n, graph.edges(), fill_order, fill_spec.seed);
         assert_eq!(
             first_fill_td, fresh_fill_td,
             "first MinFillSampled TD (n={n})"
@@ -381,12 +382,13 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
         // 3. Interleave promoting and non-promoting orders on the same Prebuilt
         // and verify exact TD equality and exact meter parity (including the
         // refill charge computed from `residual`, not `promoted`).
-        let interleaved: [(&str, Order<'_>, u64); 13] = [
+        let interleaved: [(&str, EngineOrder<'_>, u64); 14] = [
             (
                 "MinDegreeSampled-after-bitset",
                 Order::MinDegreeSampled {
                     weights: &tie_weights,
-                },
+                }
+                .into(),
                 2,
             ),
             (
@@ -394,37 +396,56 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
                 Order::FillDegreeSampled {
                     weights: &tie_weights,
                     degree_coefficient: 1,
-                },
+                }
+                .into(),
                 3,
             ),
-            ("RelativeFill", Order::RelativeFill, 4),
+            ("RelativeFill", Order::RelativeFill.into(), 4),
+            (
+                "RelativeFillSampled",
+                EngineOrder::RelativeFillSampled {
+                    weights: &tie_weights,
+                },
+                15,
+            ),
             (
                 "MinFillSampled-second",
                 Order::MinFillSampled {
                     weights: &tie_weights,
-                },
+                }
+                .into(),
                 5,
             ),
-            ("MinDegree", Order::MinDegree, 6),
-            ("MinFill", Order::MinFill, 7),
-            ("MinFillRanked", Order::MinFillRanked { ranks: &ranks }, 8),
+            ("MinDegree", Order::MinDegree.into(), 6),
+            ("MinFill", Order::MinFill.into(), 7),
+            (
+                "MinFillRanked",
+                Order::MinFillRanked { ranks: &ranks }.into(),
+                8,
+            ),
             (
                 "MinFillWeighted",
                 Order::MinFillWeighted {
                     ranks: &ranks,
                     weights: &vertex_weights,
-                },
+                }
+                .into(),
                 9,
             ),
-            ("NestedDissection", Order::NestedDissection, 10),
-            ("MinimalTriangulation", Order::MinimalTriangulation, 12),
-            ("MaximumCardinality", Order::MaximumCardinality, 13),
-            ("Ranked", Order::Ranked { ranks: &ranks }, 14),
+            ("NestedDissection", Order::NestedDissection.into(), 10),
+            (
+                "MinimalTriangulation",
+                Order::MinimalTriangulation.into(),
+                12,
+            ),
+            ("MaximumCardinality", Order::MaximumCardinality.into(), 13),
+            ("Ranked", Order::Ranked { ranks: &ranks }.into(), 14),
             (
                 "MinFillSampled-repeat-seed-1",
                 Order::MinFillSampled {
                     weights: &tie_weights,
-                },
+                }
+                .into(),
                 1,
             ),
         ];
@@ -467,7 +488,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
         // Also check a fresh Prebuilt whose very first run is a promoting order
         // (`prebuilt.work` starts as `None`, so refill charge is 0).
         let mut promoting_first = prebuild(&graph, None);
-        let rel_spec = make_spec(Order::RelativeFill, 21);
+        let rel_spec = make_spec(Order::RelativeFill.into(), 21);
         let start = crate::meter::units_spent();
         let OrderRun::Completed(td) = run_order_prebuilt(&mut promoting_first, rel_spec) else {
             panic!("RelativeFill must complete");
@@ -494,5 +515,214 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             actual_units, ref_units,
             "first-run RelativeFill meter mismatch (n={n})"
         );
+
+        // And check a fresh Prebuilt whose first run is RelativeFillSampled:
+        // it must populate `promoted` and match a fresh graph on both TD and
+        // meter units across first and second runs.
+        let mut rel_sampled_first = prebuild(&graph, None);
+        let rel_sampled_spec = make_spec(
+            EngineOrder::RelativeFillSampled {
+                weights: &tie_weights,
+            },
+            22,
+        );
+        let OrderRun::Completed(td_first) =
+            run_order_prebuilt(&mut rel_sampled_first, rel_sampled_spec)
+        else {
+            panic!("first-run RelativeFillSampled must complete");
+        };
+        assert!(rel_sampled_first.has_promoted());
+        assert_eq!(rel_sampled_first.residual().bitset_words, 0);
+
+        let OrderRun::Completed(ref_td_first) = run_order_on_residual(
+            &mut rel_sampled_first.residual().clone(),
+            rel_sampled_first.prefix(),
+            rel_sampled_first.components(),
+            rel_sampled_first.initial_fill(),
+            Some(rel_sampled_first.active()),
+            rel_sampled_spec,
+            &mut RunScratch::new(),
+        ) else {
+            panic!("RelativeFillSampled reference must complete");
+        };
+        assert_eq!(
+            td_first, ref_td_first,
+            "first-run RelativeFillSampled TD mismatch (n={n})"
+        );
+        // Verify a second run reusing both `promoted` and `initial_fill`
+        // matches a fresh graph on both TD and meter units (+ refill charge).
+        let rel_sampled_second = make_spec(
+            EngineOrder::RelativeFillSampled {
+                weights: &tie_weights,
+            },
+            23,
+        );
+        let start = crate::meter::units_spent();
+        let OrderRun::Completed(td_second) =
+            run_order_prebuilt(&mut rel_sampled_first, rel_sampled_second)
+        else {
+            panic!("second-run RelativeFillSampled must complete");
+        };
+        let second_units = crate::meter::units_spent() - start;
+
+        let ref_start = crate::meter::units_spent();
+        let OrderRun::Completed(ref_td_second) = run_order_on_residual(
+            &mut rel_sampled_first.residual().clone(),
+            rel_sampled_first.prefix(),
+            rel_sampled_first.components(),
+            rel_sampled_first.initial_fill(),
+            Some(rel_sampled_first.active()),
+            rel_sampled_second,
+            &mut RunScratch::new(),
+        ) else {
+            panic!("second-run RelativeFillSampled reference must complete");
+        };
+        let ref_units_second = crate::meter::units_spent() - ref_start;
+        assert_eq!(
+            td_second, ref_td_second,
+            "second-run RelativeFillSampled TD mismatch (n={n})"
+        );
+        assert_eq!(
+            second_units,
+            ref_units_second + refill_charge,
+            "second-run RelativeFillSampled meter mismatch (n={n})"
+        );
     }
+}
+
+#[test]
+fn sampled_relative_fill_validates_sparse_dense_disconnected_and_reuses_fill_cache() {
+    let sparse = chorded_ring(120);
+    // Dense bipartite + extra chords to trigger bitset promotion in the residual.
+    let mut dense_edges = Vec::new();
+    for u in 0..36u32 {
+        for v in (u + 1)..36u32 {
+            if (u + v) % 3 != 0 {
+                dense_edges.push((u, v));
+            }
+        }
+    }
+    let dense = crate::Graph::new(36, dense_edges);
+    let disconnected = disjoint_grids(6);
+
+    for (label, graph) in [
+        ("sparse", &sparse),
+        ("dense", &dense),
+        ("disconnected", &disconnected),
+    ] {
+        let n = graph.num_vertices() as usize;
+        let weights: Vec<u32> = (0..n).map(|i| 1 + (i as u32 % 5)).collect();
+        let mut prebuilt = prebuild(graph, None);
+        assert!(
+            prebuilt.initial_fill().is_none(),
+            "{label}: cache starts empty"
+        );
+
+        let run_once = |prebuilt: &mut Prebuilt, seed: u64, band: u64| {
+            run_order_prebuilt(
+                prebuilt,
+                RunSpec {
+                    order: EngineOrder::RelativeFillSampled { weights: &weights },
+                    seed,
+                    sample_band: band,
+                    update_order_ties: false,
+                    stop: ElimStop::default(),
+                    complete_on_deadline: false,
+                    setup_deadline: None,
+                },
+            )
+        };
+
+        let OrderRun::Completed(first) = run_once(&mut prebuilt, 17, 0) else {
+            panic!("{label}: unbounded sampled relative-fill must complete");
+        };
+        first.validate(graph).unwrap();
+        assert!(
+            prebuilt.initial_fill().is_some(),
+            "{label}: sampled relative-fill populates the shared initial-fill cache"
+        );
+        let cached_ptr = prebuilt.initial_fill().unwrap().as_ptr();
+
+        let OrderRun::Completed(second) = run_once(&mut prebuilt, 29, 3) else {
+            panic!("{label}: banded sampled relative-fill must complete");
+        };
+        second.validate(graph).unwrap();
+        assert_eq!(
+            prebuilt.initial_fill().unwrap().as_ptr(),
+            cached_ptr,
+            "{label}: subsequent runs reuse the cached initial-fill buffer"
+        );
+
+        // Width bound prunes cleanly.
+        let pruned = run_order_prebuilt(
+            &mut prebuilt,
+            RunSpec {
+                order: EngineOrder::RelativeFillSampled { weights: &weights },
+                seed: 17,
+                sample_band: 0,
+                update_order_ties: false,
+                stop: ElimStop {
+                    soft_deadline: None,
+                    hard_deadline: None,
+                    width_bound: Some(0),
+                },
+                complete_on_deadline: false,
+                setup_deadline: None,
+            },
+        );
+        assert!(
+            matches!(pruned, OrderRun::WidthAborted),
+            "{label}: width bound 0 must abort"
+        );
+
+        // Metered repeatability: identical answer and identical work units.
+        let epoch = std::time::Instant::now();
+        let (a, units_a) = {
+            let _meter = crate::meter::arm(epoch);
+            let start = crate::meter::units_spent();
+            let mut pb = prebuild(graph, None);
+            let OrderRun::Completed(td) = run_once(&mut pb, 41, 3) else {
+                panic!("{label}: metered run must complete");
+            };
+            (td, crate::meter::units_spent() - start)
+        };
+        let (b, units_b) = {
+            let _meter = crate::meter::arm(epoch);
+            let start = crate::meter::units_spent();
+            let mut pb = prebuild(graph, None);
+            let OrderRun::Completed(td) = run_once(&mut pb, 41, 3) else {
+                panic!("{label}: metered repeat must complete");
+            };
+            (td, crate::meter::units_spent() - start)
+        };
+        assert_eq!(a, b, "{label}: metered repeats must match");
+        assert_eq!(units_a, units_b, "{label}: metered units must match");
+    }
+
+    // Immediate deadline completion still produces a valid decomposition.
+    let graph = chorded_ring(200);
+    let weights = vec![1u32; graph.num_vertices() as usize];
+    let mut prebuilt = prebuild(&graph, None);
+    let epoch = std::time::Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let run = run_order_prebuilt(
+        &mut prebuilt,
+        RunSpec {
+            order: EngineOrder::RelativeFillSampled { weights: &weights },
+            seed: 0,
+            sample_band: 0,
+            update_order_ties: false,
+            stop: ElimStop {
+                soft_deadline: None,
+                hard_deadline: Some(epoch),
+                width_bound: None,
+            },
+            complete_on_deadline: true,
+            setup_deadline: None,
+        },
+    );
+    let OrderRun::CompletedAtDeadline(_, td) = run else {
+        panic!("immediate deadline completion must return a decomposition");
+    };
+    td.validate(&graph).unwrap();
 }

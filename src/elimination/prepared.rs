@@ -197,7 +197,7 @@ impl<'g> Prepared<'g> {
         let result = engine::run_order_prebuilt(
             &mut self.prebuilt,
             engine::RunSpec {
-                order,
+                order: order.into(),
                 seed,
                 sample_band: 0,
                 update_order_ties: false,

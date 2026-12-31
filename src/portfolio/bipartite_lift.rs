@@ -79,6 +79,41 @@ pub(super) fn sides(adjacency: &[Vec<u32>]) -> Option<[Vec<u32>; 2]> {
     Some(out)
 }
 
+/// Whether `graph` is 2-colourable (has no odd cycle).
+///
+/// Walks the graph once on flat compressed adjacency, without building the two
+/// side lists that [`sides`] returns for a projection.
+pub(super) fn is_bipartite(graph: &Graph) -> bool {
+    if graph.edges().is_empty() {
+        return true;
+    }
+    crate::meter::charge((graph.num_vertices() as u64).saturating_add(graph.edges().len() as u64));
+    let adjacency = crate::adjacency::Adjacency::of(graph);
+    let num_vertices = adjacency.vertex_count();
+    let mut colour = vec![u8::MAX; num_vertices];
+    let mut stack = Vec::new();
+    for start in 0..num_vertices {
+        if colour[start] != u8::MAX || adjacency.neighbours(start).is_empty() {
+            continue;
+        }
+        colour[start] = 0;
+        stack.push(start as u32);
+        while let Some(vertex) = stack.pop() {
+            let next = 1 - colour[vertex as usize];
+            for &neighbour in adjacency.neighbours(vertex as usize) {
+                let neighbour_colour = colour[neighbour as usize];
+                if neighbour_colour == u8::MAX {
+                    colour[neighbour as usize] = next;
+                    stack.push(neighbour);
+                } else if neighbour_colour == colour[vertex as usize] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// The graph left when part of one side is eliminated, and what it takes to
 /// put those vertices back.
 pub(super) struct Projection {

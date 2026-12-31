@@ -158,8 +158,17 @@ impl CandidateSet {
         decomposition: TreeDecomposition,
         origin: CandidateOrigin,
     ) -> CandidateOutcome {
+        self.push_in_slot(decomposition, origin, origin.stage.slot())
+    }
+
+    pub(super) fn push_in_slot(
+        &mut self,
+        decomposition: TreeDecomposition,
+        origin: CandidateOrigin,
+        pool_slot: u32,
+    ) -> CandidateOutcome {
         if let Some(pool) = &mut self.pool {
-            pool.absorb(&decomposition, origin.stage.slot());
+            pool.absorb(&decomposition, pool_slot);
         }
         let (width, total_bag_size) = decomposition.quality_key();
         crate::meter::charge(
@@ -220,20 +229,34 @@ impl CandidateSet {
         run: OrderRun,
         origin: CandidateOrigin,
     ) -> (CandidateOutcome, ScheduleStop) {
+        self.record_elimination_in_slot(run, origin, origin.stage.slot())
+    }
+
+    pub(super) fn record_elimination_in_slot(
+        &mut self,
+        run: OrderRun,
+        origin: CandidateOrigin,
+        pool_slot: u32,
+    ) -> (CandidateOutcome, ScheduleStop) {
         match run {
-            OrderRun::Completed(decomposition) => {
-                (self.push(decomposition, origin), ScheduleStop::Continue)
-            }
-            OrderRun::CompletedAtDeadline(Cutoff::Soft, decomposition) => {
-                (self.push(decomposition, origin), ScheduleStop::Continue)
-            }
+            OrderRun::Completed(decomposition) => (
+                self.push_in_slot(decomposition, origin, pool_slot),
+                ScheduleStop::Continue,
+            ),
+            OrderRun::CompletedAtDeadline(Cutoff::Soft, decomposition) => (
+                self.push_in_slot(decomposition, origin, pool_slot),
+                ScheduleStop::Continue,
+            ),
             OrderRun::CompletedAtDeadline(Cutoff::Hard, decomposition) => {
                 // The candidate produced a decomposition and the hard cutoff
                 // ends the schedule. The trace reports both, so a reader can
                 // still see which candidate the run returns: where this is the
                 // first candidate it is the winner, and no later event carries
                 // `best`.
-                (self.push(decomposition, origin), ScheduleStop::HardDeadline)
+                (
+                    self.push_in_slot(decomposition, origin, pool_slot),
+                    ScheduleStop::HardDeadline,
+                )
             }
             OrderRun::DeadlineAborted(Cutoff::Soft) => {
                 (CandidateOutcome::DeadlineReached, ScheduleStop::Continue)
