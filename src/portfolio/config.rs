@@ -99,6 +99,11 @@ pub(super) const RECOMBINATION_PASSES: u64 = 3;
 /// a vertex list per component it cuts out and hashes each one, which costs far
 /// more per edge than the work the meter is calibrated on.
 pub(super) const RECOMBINATION_RATE_PER_MS: u64 = 12_000;
+/// What residual projection and prefix stitching cover in a millisecond, in raw
+/// vertices, residual edges and bag entries combined. Covers building the
+/// residual graph, hash-projecting the bags, two compactions, checking residual
+/// edge coverage and stitching the preprocessing prefix back.
+pub(super) const RESIDUAL_SURGERY_RATE_PER_MS: u64 = 4_000;
 /// Where the pool slots of the extra draws start, past every stage's own.
 pub(super) const VARIETY_SLOT: u32 = 400;
 /// How large a projection the bipartite lift will build before it is allowed

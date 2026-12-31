@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
-use crate::decomposition::{minimalize_at, vertex_rebuild};
+use crate::decomposition::{completion_fits, minimalize_at, vertex_rebuild};
 use crate::elimination::{Order, decompose, engine};
 use crate::portfolio::candidates::CandidateSet;
 use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
 use crate::portfolio::{
     PortfolioConfig, SamplingPatience, TraceSink, candidates_traced, post_reinsert_merge_loop,
-    project_to_residual, reinsert_at_end, reinsertion_reserve, residual_vertex_count,
-    stitch_prefix_back,
+    project_to_residual, reinsert_at_end, reinsertion_reserve, residual_surgery_cost,
+    residual_vertex_count, run_minimalize_stage, stitch_prefix_back,
 };
 use crate::{Graph, TreeDecomposition};
 
@@ -775,4 +775,527 @@ fn post_reinsert_merge_is_valid_and_strictly_monotone_on_raw_and_shrunken_residu
         res_ran_merge >= 4,
         "expected post-reinsertion merge loop to execute on shrunken residuals (got {res_ran_merge})"
     );
+}
+
+#[test]
+fn expired_hard_deadline_skips_minimalize_stage_with_zero_meter_units() {
+    let mut edges = torus_edges(4, 5, 0);
+    for i in 0..60u32 {
+        let clause = 20 + i;
+        edges.push((clause, i % 20));
+        edges.push((clause, (i + 7) % 20));
+    }
+    let graph = Graph::new(80, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 20);
+    let bloated = TreeDecomposition::new(&graph, [(0..80).collect::<Vec<_>>()], []).unwrap();
+
+    // Expired hard_deadline: Stage::Minimalized must exit immediately with 0 meter units.
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(
+            crate::meter::units_spent() - before,
+            0,
+            "expired hard_deadline must skip Stage::Minimalized with 0 meter units"
+        );
+        assert!(trace.is_empty());
+        assert_eq!(candidates.best().unwrap().treewidth(), bloated.treewidth());
+    }
+
+    // Sanity check: an unexpired deadline runs Stage::Minimalized and narrows the bloated TD.
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch + Duration::from_secs(2)),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert!(crate::meter::units_spent() - before > 0);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].stage, Stage::Minimalized);
+        assert!(candidates.best().unwrap().treewidth() < bloated.treewidth());
+    }
+}
+
+#[test]
+fn tight_deadline_skips_residual_projection_in_minimalize_and_reinsert() {
+    // 20-vertex 4x5 torus core + 1,980 degree-2 clauses => raw_n = 2,000, active = 20.
+    let mut edges = torus_edges(4, 5, 0);
+    for i in 0..1_980u32 {
+        let clause = 20 + i;
+        edges.push((clause, i % 20));
+        edges.push((clause, (i + 7) % 20));
+    }
+    let graph = Graph::new(2_000, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 20);
+
+    // Valid bloated TD: 20 identical bags of all 2,000 vertices chained in a path.
+    // total_bag_size = 40,000 => surgery >= 10 ms; max_bag = 2,000 => ms(max_bag^2) = 5 ms.
+    let all_vertices: Vec<u32> = (0..2_000).collect();
+    let bags: Vec<Vec<u32>> = (0..20).map(|_| all_vertices.clone()).collect();
+    let tree_edges: Vec<(usize, usize)> = (0..19).map(|i| (i, i + 1)).collect();
+    let bloated = TreeDecomposition::new(&graph, bags, tree_edges).unwrap();
+    let surgery = residual_surgery_cost(&bloated, &prebuilt, &graph);
+    assert!(
+        surgery >= Duration::from_millis(10),
+        "expected surgery >= 10 ms, got {surgery:?}"
+    );
+    let tight = Duration::from_millis(20);
+    assert!(surgery > tight / 4);
+
+    // Stage::Minimalized skips project_to_residual when surgery > remaining / 4.
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch + tight),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(
+            crate::meter::units_spent() - before,
+            0,
+            "tight deadline must skip project_to_residual in Stage::Minimalized with 0 units"
+        );
+        assert!(trace.is_empty());
+    }
+
+    // reinsert_at_end skips project_to_residual when surgery > remaining / 4.
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only().with_deadline(Some(epoch + tight));
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        reinsert_at_end(
+            &graph,
+            Some(&prebuilt),
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(
+            crate::meter::units_spent() - before,
+            0,
+            "tight deadline must skip project_to_residual in reinsert_at_end with 0 units"
+        );
+        assert_eq!(trace.len(), 1);
+        assert!(matches!(
+            trace[0].outcome,
+            CandidateOutcome::Produced {
+                best: false,
+                total_bag_size: 40_000,
+                ..
+            }
+        ));
+    }
+
+    // Stage::Minimalized also skips project_to_residual when surgery <= remaining / 4
+    // but surgery + ms(active^2) >= remaining.
+    {
+        // 400 disjoint 4x4 tori => 6,400 active vertices (ms(active^2) = 52 ms), plus 20 clauses.
+        let mut edges2 = Vec::new();
+        for t in 0..400u32 {
+            edges2.extend(torus_edges(4, 4, t * 16));
+        }
+        for i in 0..20u32 {
+            let clause = 6_400 + i;
+            let base = i * 16;
+            edges2.push((clause, base));
+            edges2.push((clause, base + 5));
+        }
+        let graph2 = Graph::new(6_420, edges2);
+        let prebuilt2 = engine::prebuild(&graph2, None);
+        assert_eq!(prebuilt2.num_active(), 6_400);
+        let seed_td = decompose(&graph2, Order::MinDegree, 0, None).unwrap();
+        let surgery2 = residual_surgery_cost(&seed_td, &prebuilt2, &graph2);
+        let active_sq = Duration::from_millis(crate::meter::milliseconds_for_units(6_400 * 6_400));
+        let rem2 = surgery2 * 4;
+        assert!(surgery2 <= rem2 / 4);
+        assert!(
+            surgery2 + active_sq >= rem2,
+            "expected surgery ({surgery2:?}) + active_sq ({active_sq:?}) >= rem ({rem2:?})"
+        );
+
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(seed_td, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph2,
+            &prebuilt2,
+            0,
+            Some(u32::MAX),
+            Some(epoch + rem2),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(
+            crate::meter::units_spent() - before,
+            0,
+            "surgery + ms(active^2) >= remaining must skip project_to_residual with 0 units"
+        );
+        assert!(trace.is_empty());
+    }
+
+    // With a generous deadline, the original bloated graph projects and narrows cleanly.
+    {
+        let epoch = Instant::now();
+        let mut candidates =
+            CandidateSet::best_only().with_deadline(Some(epoch + Duration::from_secs(2)));
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        reinsert_at_end(
+            &graph,
+            Some(&prebuilt),
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |_| {},
+            },
+        );
+        assert!(crate::meter::units_spent() - before >= bloated.total_bag_size() as u64);
+        assert!(candidates.best().unwrap().treewidth() < bloated.treewidth());
+    }
+}
+
+#[test]
+fn reinsert_at_end_reserves_stitch_reserve_off_vertex_rebuild_deadline() {
+    // 240 disjoint 4x4 tori => 3,840 active vertices; projected single bag has
+    // bag_squares = 3,840^2 = 14,745,600 => 19 ms setup estimate in vertex_rebuild.
+    let mut edges = Vec::new();
+    for t in 0..240u32 {
+        edges.extend(torus_edges(4, 4, t * 16));
+    }
+    for i in 0..160u32 {
+        let clause = 3_840 + i;
+        let base = i * 16;
+        edges.push((clause, base));
+        edges.push((clause, base + 5));
+    }
+    let graph = Graph::new(4_000, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 3_840);
+
+    // 25 identical bags of all 4,000 vertices => total_bag_size = 100,000 (< 1 ms on meter),
+    // surgery ~ 27 ms, stitch_reserve ~ 13 ms.
+    let all_vertices: Vec<u32> = (0..4_000).collect();
+    let bags: Vec<Vec<u32>> = (0..25).map(|_| all_vertices.clone()).collect();
+    let tree_edges: Vec<(usize, usize)> = (0..24).map(|i| (i, i + 1)).collect();
+    let bloated = TreeDecomposition::new(&graph, bags, tree_edges).unwrap();
+    let proj_before = crate::meter::units_spent();
+    let _ = project_to_residual(&bloated, &prebuilt, &graph).expect("bloated covers residual");
+    let projection_units = crate::meter::units_spent() - proj_before;
+    assert!(projection_units < crate::meter::UNITS_PER_MS);
+
+    let surgery = residual_surgery_cost(&bloated, &prebuilt, &graph);
+    let stitch_reserve = surgery / 2;
+    assert!(
+        stitch_reserve >= Duration::from_millis(10),
+        "expected stitch_reserve >= 10 ms, got {stitch_reserve:?}"
+    );
+    let setup_ms = crate::meter::milliseconds_for_units(3_840 * 3_840);
+    assert_eq!(setup_ms, 19);
+
+    // Choose D_tight so that:
+    //   surgery <= D_tight / 4                      (project_to_residual runs)
+    //   D_tight / 8 >= setup_ms                     (without stitch_reserve, setup would run)
+    //   (D_tight - stitch_reserve) / 8 < setup_ms   (with stitch_reserve, setup pauses)
+    let threshold = Duration::from_millis(setup_ms * 8) + stitch_reserve;
+    let d_tight = threshold - Duration::from_millis(1);
+    assert!(surgery <= d_tight / 4);
+    assert!(d_tight / 8 >= Duration::from_millis(setup_ms));
+    assert!((d_tight - stitch_reserve) / 8 < Duration::from_millis(setup_ms));
+
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only().with_deadline(Some(epoch + d_tight));
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        reinsert_at_end(
+            &graph,
+            Some(&prebuilt),
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |_| {},
+            },
+        );
+        let spent = crate::meter::units_spent() - before;
+        assert_eq!(
+            spent, projection_units,
+            "with stitch_reserve subtracted, vertex_rebuild must pause at SetupEstimate after projection alone"
+        );
+    }
+
+    // Adding 1 ms reaches (D_loose - stitch_reserve) / 8 == setup_ms, so vertex_rebuild
+    // enters setup and completes the bags (bounded in wall time by WallGuard).
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only().with_deadline(Some(epoch + threshold));
+        candidates.push(bloated, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let _wall = crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_secs(2)));
+        let before = crate::meter::units_spent();
+        reinsert_at_end(
+            &graph,
+            Some(&prebuilt),
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |_| {},
+            },
+        );
+        let spent = crate::meter::units_spent() - before;
+        assert!(
+            spent > projection_units,
+            "with 1 ms more budget, vertex_rebuild must clear SetupEstimate and charge setup work (spent {spent} vs {projection_units})"
+        );
+    }
+}
+
+#[test]
+fn raw_reinsert_skips_compaction_when_width_lower_bound_or_vertex_cap_fails() {
+    // Part 1: (tw + 1)^2 > remaining / 8 skips cloning and compacting `best`.
+    {
+        let graph = Graph::new(1_000, []);
+        let mut bags = vec![(0..1_000u32).collect::<Vec<_>>()];
+        let mut tree_edges = Vec::new();
+        for v in 0..5u32 {
+            bags.push(vec![v]);
+            tree_edges.push((0, (v + 1) as usize));
+        }
+        let bloated = TreeDecomposition::new(&graph, bags, tree_edges).unwrap();
+        assert_eq!(bloated.treewidth(), 999);
+        assert_eq!(bloated.total_bag_size(), 1_005);
+
+        let epoch = Instant::now();
+        let mut candidates =
+            CandidateSet::best_only().with_deadline(Some(epoch + Duration::from_millis(4)));
+        candidates.push(bloated, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        reinsert_at_end(
+            &graph,
+            None,
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(trace.len(), 1);
+        // Reporting the uncompacted total_bag_size (1,005 vs compacted 1,000) proves
+        // `improve_trusted_with_stop` (and its upfront `compact(best.clone())`) was skipped.
+        assert!(matches!(
+            trace[0].outcome,
+            CandidateOutcome::Produced {
+                width: 999,
+                total_bag_size: 1_005,
+                best: false,
+                ..
+            }
+        ));
+    }
+
+    // Part 2: raw_n > MAX_VERTICES (92,672) skips cloning and compacting `best`
+    // even under a generous deadline where (tw + 1)^2 == 1 fits easily.
+    {
+        assert!(completion_fits(92_672));
+        assert!(!completion_fits(92_673));
+        let n = 92_673u32;
+        let graph = Graph::new(n, []);
+        let mut bags: Vec<Vec<u32>> = (0..n).map(|v| vec![v]).collect();
+        bags.push(vec![0]);
+        let td = TreeDecomposition::new(&graph, bags, [(0, n as usize)]).unwrap();
+        assert_eq!(td.treewidth(), 0);
+        assert_eq!(td.total_bag_size(), 92_674);
+
+        let epoch = Instant::now();
+        let mut candidates =
+            CandidateSet::best_only().with_deadline(Some(epoch + Duration::from_secs(10)));
+        candidates.push(td, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        reinsert_at_end(
+            &graph,
+            None,
+            0,
+            PortfolioConfig::standard(),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(trace.len(), 1);
+        assert!(matches!(
+            trace[0].outcome,
+            CandidateOutcome::Produced {
+                width: 0,
+                total_bag_size: 92_674,
+                best: false,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn medium_incidence_residual_runs_under_10s_and_30s_budgets() {
+    // Models a ~5,614-vertex incidence graph shrinking to a ~4,512-vertex active
+    // residual (282 disjoint 4x4 tori + 1,102 degree-2 clauses).
+    let mut edges = Vec::new();
+    for t in 0..282u32 {
+        edges.extend(torus_edges(4, 4, t * 16));
+    }
+    for i in 0..1_102u32 {
+        let clause = 4_512 + i;
+        let base = (i % 282) * 16;
+        let u = base + (i % 16);
+        let v = base + ((i + 5) % 16);
+        edges.push((clause, u));
+        edges.push((clause, v));
+    }
+    let graph = Graph::new(5_614, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 4_512);
+    let seed_td = decompose(&graph, Order::MinDegree, 0, None).unwrap();
+    let proj_before = crate::meter::units_spent();
+    let _ = project_to_residual(&seed_td, &prebuilt, &graph).expect("seed covers residual");
+    let projection_units = crate::meter::units_spent() - proj_before;
+
+    // Check both 10 s (9,500 ms hard window) and 30 s (30,000 ms hard window) budgets.
+    for hard_window in [Duration::from_millis(9_500), Duration::from_secs(30)] {
+        let epoch = Instant::now();
+        let share = reinsertion_reserve(
+            residual_vertex_count(&graph, &prebuilt),
+            epoch,
+            Some(epoch + hard_window),
+        )
+        .expect("reinsertion_reserve must admit a ~4.5k residual under 10s/30s budgets");
+
+        // Stage::Minimalized runs on the residual under the remaining window.
+        {
+            let mut candidates = CandidateSet::best_only();
+            candidates.push(seed_td.clone(), SEED_ORIGIN);
+            let _clock = crate::meter::arm(epoch);
+            let before = crate::meter::units_spent();
+            let mut trace = Vec::new();
+            run_minimalize_stage(
+                &graph,
+                &prebuilt,
+                0,
+                Some(u32::MAX),
+                Some(epoch + share),
+                &mut candidates,
+                &mut TraceSink {
+                    started: epoch,
+                    sink: &mut |event| trace.push(event),
+                },
+            );
+            assert!(
+                crate::meter::units_spent() - before > projection_units,
+                "Stage::Minimalized should project and run on ~4.5k residual at {hard_window:?}"
+            );
+            assert_eq!(trace.len(), 1);
+            assert_eq!(trace[0].stage, Stage::Minimalized);
+            candidates.best().unwrap().validate(&graph).unwrap();
+        }
+
+        // reinsert_at_end projects and enters vertex_rebuild under the carved share
+        // (WallGuard bounds wall time once vertex_rebuild has started).
+        {
+            let mut candidates = CandidateSet::best_only().with_deadline(Some(epoch + share));
+            candidates.push(seed_td.clone(), SEED_ORIGIN);
+            let _clock = crate::meter::arm(epoch);
+            let _wall =
+                crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_millis(400)));
+            let before = crate::meter::units_spent();
+            let mut trace = Vec::new();
+            reinsert_at_end(
+                &graph,
+                Some(&prebuilt),
+                0,
+                PortfolioConfig::standard(),
+                &mut candidates,
+                &mut TraceSink {
+                    started: epoch,
+                    sink: &mut |event| trace.push(event),
+                },
+            );
+            assert!(
+                crate::meter::units_spent() - before > projection_units,
+                "reinsert_at_end should project and run vertex_rebuild on ~4.5k residual at {hard_window:?}"
+            );
+            assert_eq!(trace.len(), 1);
+            assert_eq!(trace[0].stage, Stage::Reinserted);
+            candidates.best().unwrap().validate(&graph).unwrap();
+        }
+    }
 }

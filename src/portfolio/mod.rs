@@ -30,7 +30,8 @@ use candidates::{CandidateSet, ScheduleStop};
 use config::{
     DIVERSE_PASS_RESERVE, FLOWCUTTER_RESERVE, MIN_FLOWCUTTER_CANDIDATE_MS,
     MIN_RECOMBINATION_RESERVE, RECOMBINATION_PASSES, RECOMBINATION_RATE_PER_MS,
-    RECOMBINATION_WINDOW_SHARE, REINSERTION_WINDOW_SHARE, VARIETY_SLOT,
+    RECOMBINATION_WINDOW_SHARE, REINSERTION_WINDOW_SHARE, RESIDUAL_SURGERY_RATE_PER_MS,
+    VARIETY_SLOT,
 };
 
 pub use config::{
@@ -2602,82 +2603,15 @@ fn run_closing_stages(
         local_merge,
         pooled_end,
     } = prepared.closing;
-    // Last, the fill edges the winner's bags do not need. The pass rebuilds the
-    // decomposition on a minimal triangulation of the preprocessed residual
-    // when the winner projects cleanly onto it (and falls back to the raw graph
-    // otherwise), then hands the result back as one more candidate so the set
-    // compares it the way it compares every other.
-    //
-    // The vertex gate is the cheap filter, asked before the winner is priced.
-    // What it costs in time follows the bags rather than the vertices, so the
-    // clock rule is the winner's own size against what is left of the hard
-    // deadline, asked before the winner is copied.
-    if let Some(gate) = config.triangulation_refinement
-        && residual_vertex_count(graph, &prepared.prebuilt) <= gate
-        && let Some(best) = prepared.candidates.best()
-    {
-        let before = best.quality_key();
-        let origin = CandidateOrigin {
-            stage: Stage::Minimalized,
-            seed,
-            pass: Pass::Only,
-        };
-        if let Some(projected) = project_to_residual(best, &prepared.prebuilt, graph) {
-            if projected.graph.num_vertices() <= gate
-                && decomposition::minimalize_fits(
-                    &projected.decomposition,
-                    &projected.graph,
-                    hard_deadline,
-                )
-            {
-                let res_before = projected.decomposition.quality_key();
-                let minimalized_res = decomposition::minimalize_at(
-                    projected.decomposition,
-                    &projected.graph,
-                    hard_deadline,
-                );
-                let improved = if minimalized_res.quality_key() < res_before {
-                    let stitched = stitch_prefix_back(minimalized_res, &prepared.prebuilt, graph);
-                    let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
-                    (decomposition::vertex_rebuild::quality(&stitched)
-                        < decomposition::vertex_rebuild::quality(&best_compacted))
-                    .then_some(stitched)
-                } else {
-                    None
-                };
-                if let Some(stitched) = improved {
-                    close_stage(
-                        &mut prepared.candidates,
-                        trace,
-                        seed,
-                        Stage::Minimalized,
-                        before,
-                        Some(stitched),
-                    );
-                } else {
-                    let outcome = prepared.candidates.report_unchanged(best);
-                    trace.report(origin, outcome);
-                }
-            }
-        } else if graph.num_vertices() <= gate
-            && decomposition::minimalize_fits(best, graph, hard_deadline)
-        {
-            let best_owned = best.clone();
-            let minimalized = decomposition::minimalize_at(best_owned, graph, hard_deadline);
-            // The pass returns its input where it found nothing to drop, and the
-            // set holds that decomposition already, so only an improvement is
-            // recorded. The trace reports the pass either way, so a caller can see
-            // what it cost on a graph where it changed nothing.
-            close_stage(
-                &mut prepared.candidates,
-                trace,
-                seed,
-                Stage::Minimalized,
-                before,
-                Some(minimalized),
-            );
-        }
-    }
+    run_minimalize_stage(
+        graph,
+        &prepared.prebuilt,
+        seed,
+        config.triangulation_refinement,
+        hard_deadline,
+        &mut prepared.candidates,
+        trace,
+    );
     // Last of all, the bags of every candidate together. The pool holds the
     // winner's bags among the rest, so the search cannot come back wider than
     // the set already has; it is recorded only where it is narrower, and a
@@ -2928,6 +2862,157 @@ fn residual_vertex_count(graph: &Graph, prebuilt: &engine::Prebuilt) -> u32 {
         active as u32
     } else {
         graph.num_vertices()
+    }
+}
+
+/// Estimated time for projecting `best` onto `prebuilt`'s residual graph and
+/// stitching a modified residual decomposition back onto `raw_graph`.
+///
+/// Covers building the residual graph, hash-projection, two compactions,
+/// residual edge coverage checking, and prefix stitching.
+fn residual_surgery_cost(
+    best: &TreeDecomposition,
+    prebuilt: &engine::Prebuilt,
+    raw_graph: &Graph,
+) -> Duration {
+    let work = (raw_graph.num_vertices() as u64)
+        .saturating_add(prebuilt.num_residual_edges() as u64)
+        .saturating_add(best.total_bag_size() as u64);
+    Duration::from_millis(work / RESIDUAL_SURGERY_RATE_PER_MS)
+}
+
+/// Whether `candidate` strictly improves on `best` in `(treewidth, exact_bag_mass)`
+/// after subsumed-bag compaction, avoiding cloning and compacting `best`
+/// whenever the widths differ.
+fn beats_compacted_best(
+    candidate: &TreeDecomposition,
+    best: &TreeDecomposition,
+    best_quality: &OnceCell<(u32, usize, Vec<u64>)>,
+) -> bool {
+    match candidate.treewidth().cmp(&best.treewidth()) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => {
+            let incumbent = best_quality.get_or_init(|| {
+                let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
+                decomposition::vertex_rebuild::quality(&best_compacted)
+            });
+            decomposition::vertex_rebuild::quality(candidate) < *incumbent
+        }
+    }
+}
+
+/// Drop fill edges the winner's bags do not need, rebuilding the decomposition
+/// on a minimal triangulation of the preprocessed residual when the winner
+/// projects cleanly onto it within budget and falling back to the raw graph
+/// otherwise.
+///
+/// The vertex gate and expired-deadline check run before any copy or
+/// projection. On the residual path, projection and stitching cost are priced
+/// against the remaining window, and half of that estimate (capped at a quarter
+/// of the remaining window) is held back from the inner minimalization deadline
+/// for prefix stitching.
+fn run_minimalize_stage(
+    graph: &Graph,
+    prebuilt: &engine::Prebuilt,
+    seed: u64,
+    gate: Option<u32>,
+    hard_deadline: Option<Instant>,
+    candidates: &mut CandidateSet,
+    trace: &mut TraceSink<'_>,
+) {
+    let Some(gate) = gate else {
+        return;
+    };
+    if expired(hard_deadline) || residual_vertex_count(graph, prebuilt) > gate {
+        return;
+    }
+    let Some(best) = candidates.best() else {
+        return;
+    };
+    let origin = CandidateOrigin {
+        stage: Stage::Minimalized,
+        seed,
+        pass: Pass::Only,
+    };
+    let raw_n = graph.num_vertices() as usize;
+    let active = prebuilt.num_active();
+    let residual_projection = (active > 0
+        && active < raw_n
+        && active <= gate as usize
+        && decomposition::completion_fits(active))
+    .then(|| {
+        let surgery = residual_surgery_cost(best, prebuilt, graph);
+        let fits = hard_deadline.is_none_or(|d| {
+            let rem = remaining(d);
+            let active_sq = Duration::from_millis(crate::meter::milliseconds_for_units(
+                (active as u64).saturating_mul(active as u64),
+            ));
+            surgery <= rem / 4 && surgery.saturating_add(active_sq) < rem
+        });
+        fits.then(|| project_to_residual(best, prebuilt, graph))
+            .flatten()
+            .map(|projected| (surgery, projected))
+    })
+    .flatten();
+    if let Some((surgery, projected)) = residual_projection {
+        let min_deadline = hard_deadline.map(|d| {
+            let stitch_reserve = (surgery / 2).min(remaining(d) / 4);
+            d.checked_sub(stitch_reserve).unwrap_or(d)
+        });
+        if projected.graph.num_vertices() <= gate
+            && decomposition::minimalize_fits(
+                &projected.decomposition,
+                &projected.graph,
+                min_deadline,
+            )
+        {
+            let before = best.quality_key();
+            let res_before = projected.decomposition.quality_key();
+            let minimalized_res = decomposition::minimalize_at(
+                projected.decomposition,
+                &projected.graph,
+                min_deadline,
+            );
+            let improved = if minimalized_res.quality_key() < res_before {
+                let stitched = stitch_prefix_back(minimalized_res, prebuilt, graph);
+                let best_quality = OnceCell::new();
+                beats_compacted_best(&stitched, best, &best_quality).then_some(stitched)
+            } else {
+                None
+            };
+            if let Some(stitched) = improved {
+                close_stage(
+                    candidates,
+                    trace,
+                    seed,
+                    Stage::Minimalized,
+                    before,
+                    Some(stitched),
+                );
+            } else {
+                let outcome = candidates.report_unchanged(best);
+                trace.report(origin, outcome);
+            }
+        }
+    } else if graph.num_vertices() <= gate
+        && decomposition::minimalize_fits(best, graph, hard_deadline)
+    {
+        let before = best.quality_key();
+        let best_owned = best.clone();
+        let minimalized = decomposition::minimalize_at(best_owned, graph, hard_deadline);
+        // The pass returns its input where it found nothing to drop, and the
+        // set holds that decomposition already, so only an improvement is
+        // recorded. The trace reports the pass either way, so a caller can see
+        // what it cost on a graph where it changed nothing.
+        close_stage(
+            candidates,
+            trace,
+            seed,
+            Stage::Minimalized,
+            before,
+            Some(minimalized),
+        );
     }
 }
 
@@ -3319,50 +3404,69 @@ fn reinsert_at_end(
         seed,
         pass: Pass::Only,
     };
-    let outcome = if let Some(prebuilt) = prebuilt
-        && let Some(projected) = project_to_residual(best, prebuilt, graph)
-    {
+    let raw_n = graph.num_vertices() as usize;
+    let residual_projection = prebuilt.and_then(|prebuilt| {
+        let active = prebuilt.num_active();
+        if active == 0 || active >= raw_n || !decomposition::completion_fits(active) {
+            return None;
+        }
+        let surgery = residual_surgery_cost(best, prebuilt, graph);
+        if surgery > remaining(deadline) / 4 {
+            return None;
+        }
+        project_to_residual(best, prebuilt, graph).map(|projected| (prebuilt, surgery, projected))
+    });
+    let outcome = if let Some((prebuilt, surgery, projected)) = residual_projection {
+        let stitch_reserve = (surgery / 2).min(remaining(deadline) / 4);
+        let inner_deadline = deadline.checked_sub(stitch_reserve).unwrap_or(deadline);
         let (res_initial, stats, stop) = decomposition::vertex_rebuild::improve_trusted_with_stop(
             &projected.graph,
             &projected.decomposition,
-            deadline,
+            inner_deadline,
         );
         let saved_initial = (stats.improved > 0
-            && can_run_post_reinsert_merge(&projected.graph, stop, config, deadline))
+            && can_run_post_reinsert_merge(&projected.graph, stop, config, inner_deadline))
         .then(|| res_initial.clone());
-        let (res_found, merge_rounds) =
-            post_reinsert_merge_loop(&projected.graph, res_initial, stop, seed, config, deadline);
+        let (res_found, merge_rounds) = post_reinsert_merge_loop(
+            &projected.graph,
+            res_initial,
+            stop,
+            seed,
+            config,
+            inner_deadline,
+        );
         if stats.improved > 0 || merge_rounds > 0 {
-            let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
-            let best_quality = decomposition::vertex_rebuild::quality(&best_compacted);
+            let best_quality = OnceCell::new();
             let stitched = stitch_prefix_back(res_found, prebuilt, graph);
-            let stitched_quality = decomposition::vertex_rebuild::quality(&stitched);
             if merge_rounds > 0 {
-                let merged_wins =
-                    stitched_quality < best_quality && stitched.quality_key() < best_key;
+                let merged_wins = stitched.quality_key() < best_key
+                    && beats_compacted_best(&stitched, best, &best_quality);
                 let initial_stitched = saved_initial
                     .map(|initial_res| stitch_prefix_back(initial_res, prebuilt, graph));
-                let initial_wins = initial_stitched.as_ref().is_some_and(|td| {
-                    decomposition::vertex_rebuild::quality(td) < best_quality
-                        && td.quality_key() < best_key
-                });
+                let initial_beats_best = initial_stitched
+                    .as_ref()
+                    .is_some_and(|td| beats_compacted_best(td, best, &best_quality));
+                let initial_wins = initial_beats_best
+                    && initial_stitched
+                        .as_ref()
+                        .is_some_and(|td| td.quality_key() < best_key);
                 match (merged_wins, initial_wins, initial_stitched) {
                     (true, true, Some(initial_td)) => {
-                        if stitched_quality < decomposition::vertex_rebuild::quality(&initial_td) {
+                        if decomposition::vertex_rebuild::quality(&stitched)
+                            < decomposition::vertex_rebuild::quality(&initial_td)
+                        {
                             candidates.push(stitched, origin)
                         } else {
                             candidates.push(initial_td, origin)
                         }
                     }
                     (true, _, _) => candidates.push(stitched, origin),
-                    (false, _, Some(initial_td))
-                        if decomposition::vertex_rebuild::quality(&initial_td) < best_quality =>
-                    {
+                    (false, _, Some(initial_td)) if initial_beats_best => {
                         candidates.push(initial_td, origin)
                     }
                     _ => candidates.report_unchanged(best),
                 }
-            } else if stitched_quality < best_quality {
+            } else if beats_compacted_best(&stitched, best, &best_quality) {
                 candidates.push(stitched, origin)
             } else {
                 candidates.report_unchanged(best)
@@ -3371,29 +3475,40 @@ fn reinsert_at_end(
             candidates.report_unchanged(best)
         }
     } else {
-        let (initial, stats, stop) =
-            decomposition::vertex_rebuild::improve_trusted_with_stop(graph, best, deadline);
-        let saved_initial = (stats.improved > 0
-            && can_run_post_reinsert_merge(graph, stop, config, deadline))
-        .then(|| initial.clone());
-        let (found, merge_rounds) =
-            post_reinsert_merge_loop(graph, initial, stop, seed, config, deadline);
-        if merge_rounds > 0 {
-            let best_compacted = decomposition::vertex_rebuild::compact(best.clone());
-            let best_quality = decomposition::vertex_rebuild::quality(&best_compacted);
-            if decomposition::vertex_rebuild::quality(&found) < best_quality
-                && found.quality_key() < best_key
-            {
-                candidates.push(found, origin)
-            } else if let Some(initial) = saved_initial {
-                candidates.push(initial, origin)
-            } else {
-                candidates.report_unchanged(best)
-            }
-        } else if stats.improved > 0 {
-            candidates.push(found, origin)
+        // Compaction never lowers the maximum bag size, so `(tw + 1)^2` is a
+        // sound lower bound on the compacted `bag_squares` setup check inside
+        // `vertex_rebuild::Session::advance_inner`. Rejecting here avoids
+        // cloning and compacting a large decomposition that setup will decline.
+        let max_bag = u64::from(best.treewidth()).saturating_add(1);
+        let min_setup = Duration::from_millis(crate::meter::milliseconds_for_units(
+            max_bag.saturating_mul(max_bag),
+        ));
+        if !decomposition::completion_fits(raw_n) || min_setup > remaining(deadline) / 8 {
+            candidates.report_unchanged(best)
         } else {
-            candidates.report_unchanged(&found)
+            let (initial, stats, stop) =
+                decomposition::vertex_rebuild::improve_trusted_with_stop(graph, best, deadline);
+            let saved_initial = (stats.improved > 0
+                && can_run_post_reinsert_merge(graph, stop, config, deadline))
+            .then(|| initial.clone());
+            let (found, merge_rounds) =
+                post_reinsert_merge_loop(graph, initial, stop, seed, config, deadline);
+            if merge_rounds > 0 {
+                let best_quality = OnceCell::new();
+                if found.quality_key() < best_key
+                    && beats_compacted_best(&found, best, &best_quality)
+                {
+                    candidates.push(found, origin)
+                } else if let Some(initial) = saved_initial {
+                    candidates.push(initial, origin)
+                } else {
+                    candidates.report_unchanged(best)
+                }
+            } else if stats.improved > 0 {
+                candidates.push(found, origin)
+            } else {
+                candidates.report_unchanged(&found)
+            }
         }
     };
     trace.report(origin, outcome);

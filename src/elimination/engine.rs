@@ -161,6 +161,11 @@ impl Prebuilt {
         self.reduced.graph.num_active
     }
 
+    /// Number of edges in the preprocessed residual graph.
+    pub(crate) fn num_residual_edges(&self) -> usize {
+        self.reduced.graph.num_edges
+    }
+
     /// Active vertices of the preprocessed residual in ascending global id order.
     pub(crate) fn active_vertices(&self) -> &[u32] {
         &self.active
