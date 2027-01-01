@@ -1425,7 +1425,7 @@ fn minimalization_candidate_with<A: Adjacency>(
 const MAX_VERTICES: usize = 92_672;
 
 /// Whether a graph of `vertices` vertices is within [`MAX_VERTICES`].
-fn completion_fits(vertices: usize) -> bool {
+pub(crate) fn completion_fits(vertices: usize) -> bool {
     vertices <= MAX_VERTICES
 }
 

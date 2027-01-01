@@ -14,7 +14,7 @@ use std::time::Duration;
 pub enum Stage {
     /// Min-fill, deterministic or sampled.
     MinFill,
-    /// The final fill-per-degree construction.
+    /// A fill-per-degree construction.
     RelativeFill,
     /// Min-degree, deterministic or sampled.
     MinDegree,
@@ -25,7 +25,7 @@ pub enum Stage {
         /// The candidate's degree coefficient.
         degree_coefficient: i8,
     },
-    /// An ordinary sampled min-fill restart.
+    /// An ordinary sampled restart.
     Sample,
     /// The maximum cardinality search candidate.
     MaximumCardinality,

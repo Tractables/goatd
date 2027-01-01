@@ -5,6 +5,8 @@
 //! when used with another construction.
 
 use std::io::{BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::unix::io::{AsFd, AsRawFd, RawFd};
 use std::process::exit;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -1089,7 +1091,7 @@ extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
 
 /// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
 /// that runs the tool under a wall clock still gets the decomposition found so
-/// far. It is installed once the inputs have been read, so a `SIGTERM` during
+/// far. Installed once the inputs have been read, so a `SIGTERM` during
 /// argument parsing or input reading keeps the default behaviour of ending the
 /// process.
 #[cfg(unix)]
@@ -1109,8 +1111,8 @@ fn install_terminate_handler() {
 #[cfg(not(unix))]
 fn install_terminate_handler() {}
 
-/// Restore the default `SIGTERM` action once the search has finished, so a
-/// blocked output write still ends the process on `SIGTERM`.
+/// Restore the default `SIGTERM` action so a blocked non-regular output write
+/// ends the process on `SIGTERM`.
 #[cfg(unix)]
 fn restore_terminate_handler() {
     // SAFETY: `action` is fully initialized below with `SIG_DFL`. `sigaction`
@@ -1123,8 +1125,34 @@ fn restore_terminate_handler() {
     }
 }
 
+/// Whether `fd` refers to a regular file rather than a pipe, FIFO, socket, or
+/// terminal.
+#[cfg(unix)]
+fn is_regular_file(fd: RawFd) -> bool {
+    // SAFETY: `stat` is zeroed before `fstat` writes into it; `fstat` checks
+    // `fd` validity and returns -1 on error.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &raw mut stat) == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+    }
+}
+
+#[cfg(unix)]
+fn write_output<W: Write + AsFd>(td: &TreeDecomposition, writer: W) -> std::io::Result<()> {
+    if !is_regular_file(writer.as_fd().as_raw_fd()) {
+        // Restore SIG_DFL for non-regular descriptors (pipes, FIFOs, sockets,
+        // terminals) so a SIGTERM during output writing ends a blocked write.
+        // Regular files keep `on_terminate` installed through output writing so
+        // a SIGTERM arriving during flush grace cannot truncate the `.td`.
+        restore_terminate_handler();
+    }
+    write_decomposition(td, writer)
+}
+
 #[cfg(not(unix))]
-fn restore_terminate_handler() {}
+fn write_output(td: &TreeDecomposition, writer: impl Write) -> std::io::Result<()> {
+    write_decomposition(td, writer)
+}
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1149,13 +1177,12 @@ fn main() {
         td = refine_with_flowcutter(td, &graph, args.budget)
             .unwrap_or_else(|error| fail(&error.to_string()));
     }
-    restore_terminate_handler();
 
     let written = match &args.out {
         Some(path) => std::fs::File::create(path)
-            .and_then(|file| write_decomposition(&td, file))
+            .and_then(|file| write_output(&td, file))
             .map_err(|e| format!("cannot write {path}: {e}")),
-        None => write_decomposition(&td, std::io::stdout().lock())
+        None => write_output(&td, std::io::stdout().lock())
             .map_err(|e| format!("cannot write to stdout: {e}")),
     };
     if let Err(e) = written {

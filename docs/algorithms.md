@@ -125,7 +125,9 @@ and stops as soon as a bag of its own is too wide to win.
 6. the two cardinality searches, where the residual is small enough for
    each;
 7. a *diverse pass* over sampled fill and degree scores, then sampled
-   min-fill *restarts* on fresh seeds while time remains;
+   min-fill *restarts* on fresh seeds while time remains (on top-level
+   non-bipartite graphs, preceded by one quantized sampled relative-fill draw
+   and interleaved with sampled relative-fill on every eighth restart);
 8. a trailing FlowCutter candidate on what the restarts leave.
 
 The sampled orders and the diverse pass run a second time on the embedding's
@@ -208,7 +210,13 @@ rebuilds the bags; it never widens. A closing **relative-fill** draw runs
 when a fill pass is cheap enough for the time left. **Vertex reinsertion**
 reserves 1/8 off the end of a budgeted window, takes a vertex out of the
 widest bags, and rebuilds its attachment through neighbour and separator
-bags, keeping a strict improvement in width and then total bag size.
+bags, keeping a strict improvement in width and then exact bag mass. When
+preprocessing shrank the graph and the winner projects onto the residual
+without missing residual edges, minimalization and vertex reinsertion run on
+the residual and reattach the preprocessing prefix. When reinsertion exhausts
+with sampling patience off and enough time left for a merge search on the
+working graph, bounded merge-and-rebuild bursts run while width or exact bag
+mass strictly improves.
 
 ## Validation and reproducibility
 

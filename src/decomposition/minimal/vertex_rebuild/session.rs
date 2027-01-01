@@ -128,7 +128,11 @@ impl<'g> Session<'g> {
         (self.best, self.stats)
     }
 
-    fn advance_inner(&mut self, budget: Budget, deadline: Option<Instant>) -> Advance<'_> {
+    pub(super) fn advance_inner(
+        &mut self,
+        budget: Budget,
+        deadline: Option<Instant>,
+    ) -> Advance<'_> {
         let mut slice = budget.begin();
         let _wall = slice.wall_guard();
         loop {
@@ -158,9 +162,7 @@ impl<'g> Session<'g> {
                             .map(|end| end.saturating_duration_since(Instant::now()))
                     });
                 if let Some(remaining) = remaining {
-                    let n = u64::from(self.graph.num_vertices());
-                    let squares = bag_squares(&self.best);
-                    let projected = (n.saturating_mul(n) / 64).saturating_add(squares);
+                    let projected = bag_squares(&self.best);
                     if Duration::from_millis(crate::meter::milliseconds_for_units(projected))
                         > remaining / 8
                     {

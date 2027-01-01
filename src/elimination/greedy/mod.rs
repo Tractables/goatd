@@ -46,7 +46,7 @@ pub(super) use min_degree::eliminate_min_degree;
 pub(super) use min_fill::{FillOptions, eliminate_min_fill, eliminate_min_fill_with};
 pub(super) use sampling::{
     SampleDraw, SampleSeed, eliminate_sampled_fill_degree, eliminate_sampled_min_degree,
-    eliminate_sampled_min_fill,
+    eliminate_sampled_min_fill, eliminate_sampled_relative_fill,
 };
 
 /// Above this many active vertices, a single cheap-mode eliminate on a dense

@@ -16,7 +16,7 @@ mod pmc;
 pub mod polishing;
 mod refine;
 
-pub(crate) use minimal::{minimalize_at, minimalize_fits};
+pub(crate) use minimal::{completion_fits, minimalize_at, minimalize_fits};
 pub use minimal::{minimalize_triangulation, vertex_rebuild};
 pub use model::{TdBag, TreeDecomposition};
 pub(crate) use ops::SubsumedBagCompaction;

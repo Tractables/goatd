@@ -10,7 +10,7 @@ use super::graph::EliminationGraph;
 use super::greedy::{
     self, FillOptions, SampleDraw, SampleSeed, eliminate_min_degree, eliminate_min_fill,
     eliminate_min_fill_with, eliminate_sampled_fill_degree, eliminate_sampled_min_degree,
-    eliminate_sampled_min_fill,
+    eliminate_sampled_min_fill, eliminate_sampled_relative_fill,
 };
 use super::minimal_triangulation::{Reach, eliminate_cardinality_search};
 use super::nested_dissection::eliminate_nested_dissection;
@@ -51,6 +51,12 @@ pub(crate) struct Prebuilt {
     /// Initial fill count of each residual vertex. Computed on the first
     /// sampled min-fill run, then reused by later seeds.
     initial_fill: Option<Vec<u64>>,
+    /// Bitset-promoted copy of `reduced.graph`, populated on the first
+    /// whole-residual candidate whose core promotes at entry. Keeping
+    /// `reduced.graph` sparse preserves exact behaviour for orders that do not
+    /// promote, while later bitset-promoting candidates copy the flat bitset
+    /// directly instead of cloning sparse rows and re-promoting every restart.
+    promoted: Option<EliminationGraph>,
     /// A copy of the residual for the candidate currently running, kept from
     /// one candidate to the next so its buffers are refilled rather than
     /// allocated again. Only the whole-residual path uses it.
@@ -139,6 +145,7 @@ fn prebuilt_over(mut reduced: Reduced) -> Prebuilt {
         components,
         active,
         initial_fill: None,
+        promoted: None,
         work: None,
         scratch: RunScratch::new(),
     }
@@ -153,6 +160,170 @@ impl Prebuilt {
     pub(crate) fn num_active(&self) -> usize {
         self.reduced.graph.num_active
     }
+
+    /// Number of edges in the preprocessed residual graph.
+    pub(crate) fn num_residual_edges(&self) -> usize {
+        self.reduced.graph.num_edges
+    }
+
+    /// Active vertices of the preprocessed residual in ascending global id order.
+    pub(crate) fn active_vertices(&self) -> &[u32] {
+        &self.active
+    }
+
+    /// The preprocessed residual as a standalone graph over `0..self.num_active()`,
+    /// with local vertex `i` corresponding to `self.active_vertices()[i]`.
+    ///
+    /// Reads neighbours through `collect_live_nbrs_into` because preprocessing
+    /// may have switched to bitset mode and left `adj` stale.
+    pub(crate) fn residual_graph(&self) -> crate::Graph {
+        let active = &self.active;
+        let mut local_of = vec![u32::MAX; self.reduced.graph.len()];
+        for (local, &global) in active.iter().enumerate() {
+            local_of[global as usize] = local as u32;
+        }
+        let mut edges = Vec::with_capacity(self.reduced.graph.num_edges);
+        let mut nbrs = Vec::new();
+        for (local_u, &u) in active.iter().enumerate() {
+            let local_u = local_u as u32;
+            nbrs.clear();
+            self.reduced.graph.collect_live_nbrs_into(u, &mut nbrs);
+            for &v in &nbrs {
+                if v > u {
+                    let local_v = local_of[v as usize];
+                    debug_assert_ne!(local_v, u32::MAX);
+                    edges.push((local_u, local_v));
+                }
+            }
+        }
+        crate::Graph::new(active.len() as u32, edges)
+    }
+
+    /// Eliminations performed by preprocessing in forward order: `(vertex, bag)`,
+    /// where `bag` is already sorted ascending and holds `vertex` together with
+    /// its live neighbours at the moment it was eliminated.
+    pub(crate) fn prefix_steps(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (u32, &[u32])> + ExactSizeIterator + '_ {
+        debug_assert_eq!(
+            self.reduced.prefix.bags.len(),
+            self.reduced.prefix.rank_pairs.len()
+        );
+        self.reduced
+            .prefix
+            .rank_pairs
+            .iter()
+            .zip(&self.reduced.prefix.bags)
+            .map(|(&(vertex, _step), bag)| (vertex, bag.as_slice()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn residual(&self) -> &EliminationGraph {
+        &self.reduced.graph
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefix(&self) -> &ElimSteps {
+        &self.reduced.prefix
+    }
+
+    #[cfg(test)]
+    pub(super) fn components(&self) -> &[Vec<u32>] {
+        &self.components
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> &[u32] {
+        &self.active
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_fill(&self) -> Option<&[u64]> {
+        self.initial_fill.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_promoted(&self) -> bool {
+        self.promoted.is_some()
+    }
+}
+
+/// An elimination order executed by the internal engine: any public [`Order`]
+/// plus crate-internal sampling variants kept off the public enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineOrder<'a> {
+    Public(Order<'a>),
+    RelativeFillSampled { weights: &'a [u32] },
+}
+
+impl<'a> From<Order<'a>> for EngineOrder<'a> {
+    fn from(order: Order<'a>) -> Self {
+        Self::Public(order)
+    }
+}
+
+impl<'a> EngineOrder<'a> {
+    fn tie_weights(self) -> Option<&'a [u32]> {
+        match self {
+            Self::Public(order) => order.tie_weights(),
+            Self::RelativeFillSampled { weights } => Some(weights),
+        }
+    }
+
+    fn with_tie_weights<'b>(self, weights: &'b [u32]) -> EngineOrder<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Public(order) => EngineOrder::Public(order.with_tie_weights(weights)),
+            Self::RelativeFillSampled { .. } => EngineOrder::RelativeFillSampled { weights },
+        }
+    }
+
+    fn uses_salt(self) -> bool {
+        match self {
+            Self::Public(order) => order.uses_salt(),
+            Self::RelativeFillSampled { .. } => false,
+        }
+    }
+
+    fn tie_ranks(self) -> Option<&'a [u32]> {
+        match self {
+            Self::Public(order) => order.tie_ranks(),
+            Self::RelativeFillSampled { .. } => None,
+        }
+    }
+
+    fn vertex_weights(self) -> Option<&'a [u64]> {
+        match self {
+            Self::Public(order) => order.vertex_weights(),
+            Self::RelativeFillSampled { .. } => None,
+        }
+    }
+
+    fn with_vertex_weights<'b>(self, weights: &'b [u64]) -> EngineOrder<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Public(order) => EngineOrder::Public(order.with_vertex_weights(weights)),
+            Self::RelativeFillSampled { weights } => EngineOrder::RelativeFillSampled { weights },
+        }
+    }
+
+    fn uses_initial_fill_cache(self) -> bool {
+        match self {
+            Self::Public(order) => order.uses_initial_fill_cache(),
+            Self::RelativeFillSampled { .. } => true,
+        }
+    }
+
+    fn promotes_bitset_at_start(self) -> bool {
+        match self {
+            Self::Public(order) => order.promotes_bitset_at_start(),
+            Self::RelativeFillSampled { .. } => true,
+        }
+    }
 }
 
 /// One candidate run: which core to use, its RNG stream, and its cutoffs. It
@@ -165,7 +336,7 @@ impl Prebuilt {
 pub(crate) struct RunSpec<'a> {
     /// Which algorithmic core produces the elimination order, carrying the
     /// sampling weight if it is one that reads one.
-    pub(crate) order: Order<'a>,
+    pub(crate) order: EngineOrder<'a>,
     /// Selects the RNG stream for salt and tie-set sampling.
     pub(crate) seed: u64,
     /// How far above the smallest score a sampled order's tie set reaches, in
@@ -247,20 +418,31 @@ pub(crate) fn run_order_prebuilt(prebuilt: &mut Prebuilt, spec: RunSpec<'_>) -> 
     // it between candidates means the copy refills buffers it already has
     // instead of allocating a row per vertex on every run.
     let residual = &prebuilt.reduced.graph;
+    let source = if spec.order.promotes_bitset_at_start() && residual.should_promote_bitset() {
+        prebuilt.promoted.get_or_insert_with(|| {
+            let mut promoted = residual.clone();
+            promoted.promote_bitset();
+            promoted
+        })
+    } else {
+        residual
+    };
     let work = match &mut prebuilt.work {
         Some(work) => {
             // The refill reads every row of the residual and every bitset word
             // before the candidate eliminates a vertex: about a nanosecond a
-            // vertex and an edge end, and half that a word.
+            // vertex and an edge end, and half that a word. Charge from
+            // `residual` rather than `source` so metered runs stay identical
+            // to cloning the unpromoted residual and promoting inside the core.
             crate::meter::charge(
                 (2 * residual.len() as u64)
                     .saturating_add(2 * residual.num_edges as u64)
                     .saturating_add(residual.bitset.len() as u64 / 2),
             );
-            work.clone_from(residual);
+            work.clone_from(source);
             work
         }
-        slot => slot.insert(residual.clone()),
+        slot => slot.insert(source.clone()),
     };
     run_order_on_residual(
         work,
@@ -302,7 +484,7 @@ pub(super) fn run_traced(
 ///
 /// The update-order min-degree variant does not read the salt, but keeping it
 /// here avoids another representation in component remapping.
-fn draw_salt(salt: &mut Vec<u32>, n: usize, order: Order<'_>, seed: u64) {
+fn draw_salt(salt: &mut Vec<u32>, n: usize, order: EngineOrder<'_>, seed: u64) {
     salt.clear();
     if !order.uses_salt() {
         return;
@@ -399,24 +581,68 @@ fn run_elimination_raw(
         ..seed
     };
     let exit = match spec.order {
-        Order::MinFill | Order::MinFillRanked { .. } | Order::MinFillWeighted { .. } => {
-            let options = FillOptions {
-                weights: spec.order.vertex_weights(),
-                ranked_tail: spec.order.ranks_its_tail(),
-            };
-            eliminate_min_fill_with::<false>(graph, salt, options, steps.sink(), spec.stop)
-        }
-        Order::Ranked { .. } => {
-            let mut order = execution::active_vertices(graph);
-            order.sort_unstable_by_key(|&v| (salt[v as usize], v));
-            let mut sink = steps.sink();
-            execution::eliminate_in_order(graph, order, &mut sink, spec.stop)
-        }
-        Order::RelativeFill => eliminate_min_fill::<true>(graph, salt, steps.sink(), spec.stop),
-        Order::MinDegree => {
-            eliminate_min_degree(graph, salt, spec.update_order_ties, steps.sink(), spec.stop)
-        }
-        Order::MinFillSampled { weights } => eliminate_sampled_min_fill(
+        EngineOrder::Public(order) => match order {
+            Order::MinFill | Order::MinFillRanked { .. } | Order::MinFillWeighted { .. } => {
+                let options = FillOptions {
+                    weights: order.vertex_weights(),
+                    ranked_tail: order.ranks_its_tail(),
+                };
+                eliminate_min_fill_with::<false>(graph, salt, options, steps.sink(), spec.stop)
+            }
+            Order::Ranked { .. } => {
+                let mut order = execution::active_vertices(graph);
+                order.sort_unstable_by_key(|&v| (salt[v as usize], v));
+                let mut sink = steps.sink();
+                execution::eliminate_in_order(graph, order, &mut sink, spec.stop)
+            }
+            Order::RelativeFill => eliminate_min_fill::<true>(graph, salt, steps.sink(), spec.stop),
+            Order::MinDegree => {
+                eliminate_min_degree(graph, salt, spec.update_order_ties, steps.sink(), spec.stop)
+            }
+            Order::MinFillSampled { weights } => eliminate_sampled_min_fill(
+                graph,
+                sampled_draw(weights),
+                steps.sink(),
+                sampled_stop,
+                sampled_seed,
+                scratch,
+            ),
+            Order::MinDegreeSampled { weights } => eliminate_sampled_min_degree(
+                graph,
+                sampled_draw(weights),
+                steps.sink(),
+                sampled_stop,
+                seed.active,
+                scratch,
+            ),
+            Order::FillDegreeSampled {
+                weights,
+                degree_coefficient,
+            } => eliminate_sampled_fill_degree(
+                graph,
+                sampled_draw(weights),
+                steps.sink(),
+                sampled_stop,
+                sampled_seed,
+                degree_coefficient,
+                scratch,
+            ),
+            Order::NestedDissection => eliminate_nested_dissection(
+                graph,
+                salt,
+                spec.seed,
+                steps.sink(),
+                spec.stop,
+                spec.complete_on_deadline,
+            ),
+            Order::MinimalTriangulation => {
+                eliminate_cardinality_search(graph, Reach::LowerPaths, steps.sink(), spec.stop)
+            }
+            Order::MaximumCardinality => {
+                eliminate_cardinality_search(graph, Reach::Neighbours, steps.sink(), spec.stop)
+            }
+        },
+        EngineOrder::RelativeFillSampled { weights } => eliminate_sampled_relative_fill(
             graph,
             sampled_draw(weights),
             steps.sink(),
@@ -424,40 +650,6 @@ fn run_elimination_raw(
             sampled_seed,
             scratch,
         ),
-        Order::MinDegreeSampled { weights } => eliminate_sampled_min_degree(
-            graph,
-            sampled_draw(weights),
-            steps.sink(),
-            sampled_stop,
-            seed.active,
-            scratch,
-        ),
-        Order::FillDegreeSampled {
-            weights,
-            degree_coefficient,
-        } => eliminate_sampled_fill_degree(
-            graph,
-            sampled_draw(weights),
-            steps.sink(),
-            sampled_stop,
-            sampled_seed,
-            degree_coefficient,
-            scratch,
-        ),
-        Order::NestedDissection => eliminate_nested_dissection(
-            graph,
-            salt,
-            spec.seed,
-            steps.sink(),
-            spec.stop,
-            spec.complete_on_deadline,
-        ),
-        Order::MinimalTriangulation => {
-            eliminate_cardinality_search(graph, Reach::LowerPaths, steps.sink(), spec.stop)
-        }
-        Order::MaximumCardinality => {
-            eliminate_cardinality_search(graph, Reach::Neighbours, steps.sink(), spec.stop)
-        }
     };
     let residual = if spec.complete_on_deadline && matches!(exit, ElimExit::DeadlineReached(_)) {
         execution::active_vertices(graph)

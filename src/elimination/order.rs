@@ -189,4 +189,23 @@ impl<'a> Order<'a> {
             Order::MinFillSampled { .. } | Order::FillDegreeSampled { .. }
         )
     }
+
+    /// Whether this order's elimination core promotes a dense sparse residual
+    /// to bitset mode before reading adjacency rows.
+    pub(super) fn promotes_bitset_at_start(self) -> bool {
+        match self {
+            Order::MinFill
+            | Order::MinFillRanked { .. }
+            | Order::MinFillWeighted { .. }
+            | Order::RelativeFill
+            | Order::MinDegree
+            | Order::MinFillSampled { .. }
+            | Order::FillDegreeSampled { .. } => true,
+            Order::Ranked { .. }
+            | Order::NestedDissection
+            | Order::MinimalTriangulation
+            | Order::MaximumCardinality
+            | Order::MinDegreeSampled { .. } => false,
+        }
+    }
 }

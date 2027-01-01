@@ -12,6 +12,15 @@ mod tests;
 mod session;
 pub use session::Session;
 
+/// Why [`improve_trusted_with_stop`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Every vertex failed to improve since the last accepted move.
+    Exhausted,
+    /// Stopped by the deadline, stop flag, or setup estimate before exhausting.
+    Paused,
+}
+
 /// Work performed by vertex reconstruction.
 #[derive(Default, Debug)]
 pub struct Stats {
@@ -25,7 +34,7 @@ pub struct Stats {
 
 // Integer limbs prevent bag order or tiny floating-point differences from
 // making an unchanged triangulation look like an improvement.
-fn quality(tree: &TreeDecomposition) -> (u32, usize, Vec<u64>) {
+pub(crate) fn quality(tree: &TreeDecomposition) -> (u32, usize, Vec<u64>) {
     let mut mass = Vec::<u64>::new();
     for bag in tree.bags() {
         let size = bag.vertices().len();
@@ -46,7 +55,7 @@ fn quality(tree: &TreeDecomposition) -> (u32, usize, Vec<u64>) {
     (tree.treewidth(), mass.len(), mass)
 }
 
-fn compact(mut tree: TreeDecomposition) -> TreeDecomposition {
+pub(crate) fn compact(mut tree: TreeDecomposition) -> TreeDecomposition {
     loop {
         let before = tree.bags().len();
         tree = tree.subsumed_bag_compaction().apply(tree);
@@ -290,14 +299,28 @@ pub fn improve_trusted(
     start: &TreeDecomposition,
     deadline: Instant,
 ) -> (TreeDecomposition, Stats) {
+    let (tree, stats, _) = improve_trusted_with_stop(graph, start, deadline);
+    (tree, stats)
+}
+
+pub(crate) fn improve_trusted_with_stop(
+    graph: &Graph,
+    start: &TreeDecomposition,
+    deadline: Instant,
+) -> (TreeDecomposition, Stats, Stop) {
     debug_assert!(start.validate(graph).is_ok());
     let mut session = Session::trusted(graph, compact(start.clone()));
-    while let crate::decomposition::polishing::Advance::Proposal(proposal) =
-        session.advance_legacy(deadline)
-    {
-        if proposal.recommended() {
-            proposal.accept();
+    let stop = loop {
+        match session.advance_legacy(deadline) {
+            crate::decomposition::polishing::Advance::Proposal(proposal) => {
+                if proposal.recommended() {
+                    proposal.accept();
+                }
+            }
+            crate::decomposition::polishing::Advance::Exhausted => break Stop::Exhausted,
+            crate::decomposition::polishing::Advance::Paused(_) => break Stop::Paused,
         }
-    }
-    session.finish_legacy()
+    };
+    let (tree, stats) = session.finish_legacy();
+    (tree, stats, stop)
 }

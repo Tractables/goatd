@@ -338,14 +338,35 @@ impl Clone for EliminationGraph {
             bitset_compact,
             hardware_popcount,
         } = source;
-        self.adj.clone_from(adj);
-        self.row_index.clone_from(row_index);
+        if *bitset_words > 0 {
+            // In bitset mode every adjacency row is empty and every row index
+            // is None, and nothing mutates them. Skip the O(n) pass when
+            // `self` already has that shape; otherwise clear and resize to
+            // release any retained sparse row buffers.
+            if self.bitset_words == 0 || self.adj.len() != adj.len() {
+                self.adj.clear();
+                self.adj.resize_with(adj.len(), Vec::new);
+                self.row_index.clear();
+                self.row_index.resize_with(row_index.len(), || None);
+            }
+            debug_assert!(self.adj.iter().all(Vec::is_empty));
+            debug_assert!(self.row_index.iter().all(Option::is_none));
+            debug_assert!(adj.iter().all(Vec::is_empty));
+            debug_assert!(row_index.iter().all(Option::is_none));
+        } else {
+            self.adj.clone_from(adj);
+            self.row_index.clone_from(row_index);
+            // `elim_marker` is stamp scratch whose invariant (every entry <=
+            // `elim_stamp`) holds across runs of the same vertex count.
+            if self.elim_marker.len() != elim_marker.len() {
+                self.elim_marker.clone_from(elim_marker);
+                self.elim_stamp = *elim_stamp;
+            }
+        }
         self.active.clone_from(active);
         self.num_active = *num_active;
         self.num_edges = *num_edges;
         self.bitset_degree.clone_from(bitset_degree);
-        self.elim_marker.clone_from(elim_marker);
-        self.elim_stamp = *elim_stamp;
         self.bitset.clone_from(bitset);
         self.bitset_words = *bitset_words;
         self.bitset_slot.clone_from(bitset_slot);
@@ -466,6 +487,27 @@ impl EliminationGraph {
     #[cfg(test)]
     pub(super) fn row_is_indexed(&self, vertex: u32) -> bool {
         self.row_index[vertex as usize].is_some()
+    }
+
+    /// Raw buffer pointers and capacities for the bitset arrays, used to verify
+    /// in-place reuse across mid-elimination promotions on a recycled graph.
+    #[cfg(test)]
+    pub(super) fn bitset_buffers(&self) -> [(*const u8, usize); 4] {
+        [
+            (self.bitset.as_ptr().cast(), self.bitset.capacity()),
+            (
+                self.bitset_degree.as_ptr().cast(),
+                self.bitset_degree.capacity(),
+            ),
+            (
+                self.bitset_slot.as_ptr().cast(),
+                self.bitset_slot.capacity(),
+            ),
+            (
+                self.slot_vertex.as_ptr().cast(),
+                self.slot_vertex.capacity(),
+            ),
+        ]
     }
 
     /// Whether two graphs hold the same state: the same rows in the same
@@ -599,7 +641,9 @@ impl EliminationGraph {
     /// spent on stale data.
     fn drop_row_indexes(&mut self) {
         for slot in self.row_index.iter_mut() {
-            *slot = None;
+            if slot.is_some() {
+                *slot = None;
+            }
         }
     }
 
@@ -651,39 +695,54 @@ impl EliminationGraph {
 
     /// Build the bitset from the adjacency rows and release them. `compact`
     /// indexes it over the active vertices; otherwise slots are vertex ids.
+    /// Reuses existing bitset buffer capacities when promoting a recycled
+    /// working graph mid-elimination.
     fn build_bitset(&mut self, compact: bool) {
         let n = self.adj.len();
-        let (bitset_slot, slot_vertex, slots) = if compact {
-            let mut bitset_slot = vec![NO_SLOT; n];
-            let mut slot_vertex = Vec::with_capacity(self.num_active);
+        let slots = if compact {
+            self.bitset_slot.clear();
+            self.bitset_slot.resize(n, NO_SLOT);
+            self.slot_vertex.clear();
+            self.slot_vertex.reserve(self.num_active);
             for (v, &active) in self.active.iter().enumerate() {
                 if active {
-                    bitset_slot[v] = slot_vertex.len() as u32;
-                    slot_vertex.push(v as u32);
+                    self.bitset_slot[v] = self.slot_vertex.len() as u32;
+                    self.slot_vertex.push(v as u32);
                 }
             }
-            let slots = slot_vertex.len();
-            (bitset_slot, slot_vertex, slots)
+            self.slot_vertex.len()
         } else {
-            (Vec::new(), Vec::new(), n)
+            self.bitset_slot.clear();
+            self.slot_vertex.clear();
+            n
         };
         self.bitset_compact = compact;
         let w = slots.div_ceil(64);
-        let mut bitset = vec![0u64; slots * w];
-        let mut degree = vec![0u32; slots];
+        self.bitset.clear();
+        self.bitset.resize(slots * w, 0);
+        self.bitset_degree.clear();
+        self.bitset_degree.resize(slots, 0);
+        let Self {
+            adj,
+            active,
+            bitset,
+            bitset_degree,
+            bitset_slot,
+            ..
+        } = self;
         for v in 0..n {
-            if !self.active[v] {
+            if !active[v] {
                 if !compact {
                     // An inactive vertex keeps the degree its row still reports, as
                     // the vertex-indexed build always has.
-                    degree[v] = self.adj[v].len() as u32;
+                    bitset_degree[v] = adj[v].len() as u32;
                 }
                 continue;
             }
             let vs = if compact { bitset_slot[v] as usize } else { v };
-            degree[vs] = self.adj[v].len() as u32;
+            bitset_degree[vs] = adj[v].len() as u32;
             let vb = vs * w;
-            for &u in self.adj[v].iter() {
+            for &u in &adj[v] {
                 let us = if compact {
                     bitset_slot[u as usize] as usize
                 } else {
@@ -695,13 +754,11 @@ impl EliminationGraph {
         // Every path that reads a row is guarded by `bitset_words == 0`, so
         // from here the rows are memory holding an answer nobody asks for.
         for row in self.adj.iter_mut() {
-            *row = Vec::new();
+            if row.capacity() != 0 {
+                *row = Vec::new();
+            }
         }
-        self.bitset = bitset;
-        self.bitset_degree = degree;
         self.bitset_words = w;
-        self.bitset_slot = bitset_slot;
-        self.slot_vertex = slot_vertex;
         self.drop_row_indexes();
     }
 

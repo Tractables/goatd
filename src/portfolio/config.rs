@@ -49,11 +49,13 @@ const DEFAULT_MINIMAL_TRIANGULATION_VERTICES: u32 = 1_000;
 const DEFAULT_MAXIMUM_CARDINALITY_VERTICES: u32 = 40_000;
 
 /// Graph size at or below which the standard portfolio minimalizes the
-/// triangulation behind its winner. It is the cheap filter, asked before the
-/// winner is priced: what the pass costs in time and memory follows the bags of
-/// the decomposition being rebuilt, so the clock is what keeps it inside the
-/// budget.
-const DEFAULT_TRIANGULATION_REFINEMENT_VERTICES: u32 = 2_000;
+/// triangulation behind its winner. Minimalization bounds its storage (a bit
+/// matrix up to 4 MiB, sparse adjacency rows above that), so the clock check
+/// (`minimalize_fits`) and the pass's own vertex cap bound time and memory
+/// without an extra portfolio vertex limit;
+/// [`PortfolioConfig::with_triangulation_refinement`] still lets callers impose
+/// a smaller cap.
+const DEFAULT_TRIANGULATION_REFINEMENT_VERTICES: u32 = u32::MAX;
 
 /// Graph size at or below which the standard budgeted portfolio recombines the
 /// bags of its candidates. The search costs a pass over the graph per bag in
@@ -97,6 +99,11 @@ pub(super) const RECOMBINATION_PASSES: u64 = 3;
 /// a vertex list per component it cuts out and hashes each one, which costs far
 /// more per edge than the work the meter is calibrated on.
 pub(super) const RECOMBINATION_RATE_PER_MS: u64 = 12_000;
+/// What residual projection and prefix stitching cover in a millisecond, in raw
+/// vertices, residual edges and bag entries combined. Covers building the
+/// residual graph, hash-projecting the bags, two compactions, checking residual
+/// edge coverage and stitching the preprocessing prefix back.
+pub(super) const RESIDUAL_SURGERY_RATE_PER_MS: u64 = 4_000;
 /// Where the pool slots of the extra draws start, past every stage's own.
 pub(super) const VARIETY_SLOT: u32 = 400;
 /// How large a projection the bipartite lift will build before it is allowed
@@ -955,7 +962,7 @@ impl PortfolioConfig {
     /// The candidates carrying a vertex cap of their own are not part of this
     /// choice, the way the trailing FlowCutter candidate already was not: the
     /// two cardinality searches and the fill-dropping pass each answer their own
-    /// gate, and every one of those gates sits far below the default limit here.
+    /// gate.
     ///
     /// Setting it to 10,000 or lower leaves no middle band, and every residual
     /// over the number runs min-degree plus whatever those gates admit, unless
