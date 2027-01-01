@@ -376,7 +376,7 @@ fn sigterm_while_blocked_on_pipe_after_solve_sigterm_ends_the_process() {
     });
 
     // Reading one byte proves the solve stopped and writing to the pipe began;
-    // leaving the rest unread fills the pipe so the InterruptibleWriter blocks.
+    // leaving the rest unread fills the pipe so the pipe writer blocks.
     let mut first = [0u8; 1];
     stdout
         .read_exact(&mut first)

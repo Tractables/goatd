@@ -6,10 +6,8 @@
 
 use std::io::{BufWriter, Read, Write};
 #[cfg(unix)]
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, RawFd};
 use std::process::exit;
-#[cfg(unix)]
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -1084,15 +1082,11 @@ fn print_candidate(candidate: &CandidateTrace) {
     eprintln!("{line} ms={}", candidate.elapsed.as_millis());
 }
 
-#[cfg(unix)]
-static TERMINATE_SEEN: AtomicBool = AtomicBool::new(false);
-
-/// Ask the library to stop. The handler stores two bytes and does nothing else,
+/// Ask the library to stop. The handler stores one byte and does nothing else,
 /// so it is safe to run from a signal.
 #[cfg(unix)]
 extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
     stop_flag().store(true, Ordering::Relaxed);
-    TERMINATE_SEEN.store(true, Ordering::Relaxed);
 }
 
 /// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
@@ -1100,26 +1094,22 @@ extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
 /// far. Installed once the inputs have been read, so a `SIGTERM` during
 /// argument parsing or input reading keeps the default behaviour of ending the
 /// process.
-///
-/// `restart` sets `SA_RESTART` during solving and regular-file output, and
-/// clears it when writing to a non-regular descriptor after a `SIGTERM` stopped
-/// the solve so a second signal interrupts a blocked write with `EINTR`.
 #[cfg(unix)]
-fn install_terminate_handler(restart: bool) {
+fn install_terminate_handler() {
     // SAFETY: `action` is fully initialized below, and the handler only stores
-    // into atomics. `sigaction` is given a valid pointer and a null old-action
+    // into an atomic. `sigaction` is given a valid pointer and a null old-action
     // pointer.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_terminate as *const () as usize;
         libc::sigemptyset(&raw mut action.sa_mask);
-        action.sa_flags = if restart { libc::SA_RESTART } else { 0 };
+        action.sa_flags = libc::SA_RESTART;
         libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
     }
 }
 
 #[cfg(not(unix))]
-fn install_terminate_handler(_restart: bool) {}
+fn install_terminate_handler() {}
 
 /// Restore the default `SIGTERM` action so a blocked non-regular output write
 /// ends the process on `SIGTERM`.
@@ -1148,72 +1138,14 @@ fn is_regular_file(fd: RawFd) -> bool {
 }
 
 #[cfg(unix)]
-fn terminate_by_signal() {
-    restore_terminate_handler();
-    // SAFETY: raising `SIGTERM` after restoring `SIG_DFL` ends the process with
-    // the default signal disposition.
-    unsafe {
-        libc::raise(libc::SIGTERM);
-    }
-}
-
-/// Writer over a borrowed Unix file descriptor that converts `EINTR` from a
-/// `SIGTERM` (delivered with `SA_RESTART` cleared) into default `SIGTERM`
-/// termination before `BufWriter` can retry the interrupted write.
-#[cfg(unix)]
-struct InterruptibleWriter<'a> {
-    fd: BorrowedFd<'a>,
-}
-
-#[cfg(unix)]
-impl Write for InterruptibleWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        TERMINATE_SEEN.store(false, Ordering::Relaxed);
-        // SAFETY: `self.fd` is a valid open descriptor borrowed for the life of
-        // this writer, and `buf` is valid for at least `len` bytes.
-        let n = unsafe {
-            libc::write(
-                self.fd.as_raw_fd(),
-                buf.as_ptr().cast::<libc::c_void>(),
-                buf.len().min(isize::MAX as usize),
-            )
-        };
-        if n >= 0 {
-            return Ok(n as usize);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted && TERMINATE_SEEN.load(Ordering::Relaxed) {
-            terminate_by_signal();
-        }
-        Err(err)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
 fn write_output<W: Write + AsFd>(td: &TreeDecomposition, writer: W) -> std::io::Result<()> {
-    let fd = writer.as_fd();
-    if is_regular_file(fd.as_raw_fd()) {
-        // Keep `on_terminate` installed through the write so a SIGTERM arriving
-        // during flush grace lets a regular-file .td finish without truncation.
-        return write_decomposition(td, writer);
+    if !is_regular_file(writer.as_fd().as_raw_fd()) {
+        // Restore SIG_DFL for non-regular descriptors (pipes, FIFOs, sockets,
+        // terminals) so a SIGTERM during output writing ends a blocked write.
+        // Regular files keep `on_terminate` installed through output writing so
+        // a SIGTERM arriving during flush grace cannot truncate the `.td`.
+        restore_terminate_handler();
     }
-    if stop_flag().load(Ordering::Relaxed) {
-        // The solve was interrupted by SIGTERM and the caller may be draining
-        // the non-regular output. Keep `on_terminate` without SA_RESTART so a
-        // subsequent SIGTERM on a blocked write returns EINTR and terminates.
-        install_terminate_handler(false);
-        return write_decomposition(td, InterruptibleWriter { fd });
-    }
-    // The solve finished before any SIGTERM; restore SIG_DFL before writing so
-    // a blocked pipe write ends immediately on SIGTERM with no race window.
-    restore_terminate_handler();
     write_decomposition(td, writer)
 }
 
@@ -1235,7 +1167,7 @@ fn main() {
 
     // Not before the reads: a SIGTERM while reading the graph or weights must
     // end the process, not leave it blocked on input with the stop flag set.
-    install_terminate_handler(true);
+    install_terminate_handler();
     let mut td = construct(&args, &graph, weights);
     if args.refine && !stop_flag().load(Ordering::Relaxed) {
         // The budget is a deadline per phase, as it is for every other phase
