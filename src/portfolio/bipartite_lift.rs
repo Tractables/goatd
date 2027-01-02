@@ -17,7 +17,9 @@
 
 use std::time::Duration;
 
+use crate::adjacency::Adjacency;
 use crate::deadline::expired;
+use crate::graph::CanonicalEdges;
 use crate::{Error, Graph, TreeDecomposition};
 
 use super::candidates::CandidateSet;
@@ -44,42 +46,53 @@ const BIPARTITE_LIFT_SHARE: f64 = 0.25;
 /// searches that with the whole window instead of a rung's slice of a share.
 const CUTOFF_QUANTILES: [f64; 2] = [0.99, 0.90];
 
-/// The input's adjacency lists, which both the colouring and the projection
-/// read several times.
-fn adjacency(graph: &Graph) -> Vec<Vec<u32>> {
+/// The input's compressed adjacency, which both the colouring and the
+/// projection read several times.
+fn adjacency(graph: &Graph) -> Adjacency {
     crate::meter::charge(graph.edges().len() as u64);
-    crate::adjacency::lists(graph)
+    Adjacency::of(graph)
+}
+
+/// 2-colour `adjacency` by DFS, invoking `on_visit(vertex, side)` for every
+/// vertex as it is first coloured. Returns `false` if an odd cycle is found.
+fn two_colour(adjacency: &Adjacency, mut on_visit: impl FnMut(u32, u8)) -> bool {
+    let num_vertices = adjacency.vertex_count();
+    let mut colour = vec![u8::MAX; num_vertices];
+    let mut stack = Vec::new();
+    for start in 0..num_vertices {
+        if colour[start] != u8::MAX {
+            continue;
+        }
+        colour[start] = 0;
+        on_visit(start as u32, 0);
+        if adjacency.neighbours(start).is_empty() {
+            continue;
+        }
+        stack.push(start as u32);
+        while let Some(vertex) = stack.pop() {
+            let next = 1 - colour[vertex as usize];
+            for &neighbour in adjacency.neighbours(vertex as usize) {
+                let neighbour_colour = colour[neighbour as usize];
+                if neighbour_colour == u8::MAX {
+                    colour[neighbour as usize] = next;
+                    on_visit(neighbour, next);
+                    stack.push(neighbour);
+                } else if neighbour_colour == colour[vertex as usize] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The two sides of a 2-colouring, or `None` when the graph has an odd cycle.
 /// Each component is coloured on its own, which is all the lift needs: either
 /// side is an independent set whatever the components did.
-fn sides(adjacency: &[Vec<u32>]) -> Option<[Vec<u32>; 2]> {
-    crate::meter::charge(adjacency.len() as u64);
-    let mut colour = vec![u8::MAX; adjacency.len()];
-    let mut queue = Vec::new();
+fn sides(adjacency: &Adjacency) -> Option<[Vec<u32>; 2]> {
+    crate::meter::charge(adjacency.vertex_count() as u64);
     let mut out = [Vec::new(), Vec::new()];
-    for start in 0..adjacency.len() {
-        if colour[start] != u8::MAX {
-            continue;
-        }
-        colour[start] = 0;
-        out[0].push(start as u32);
-        queue.push(start as u32);
-        while let Some(vertex) = queue.pop() {
-            let next = 1 - colour[vertex as usize];
-            for &neighbour in &adjacency[vertex as usize] {
-                if colour[neighbour as usize] == u8::MAX {
-                    colour[neighbour as usize] = next;
-                    out[next as usize].push(neighbour);
-                    queue.push(neighbour);
-                } else if colour[neighbour as usize] == colour[vertex as usize] {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
+    two_colour(adjacency, |vertex, side| out[side as usize].push(vertex)).then_some(out)
 }
 
 /// Whether `graph` is 2-colourable (has no odd cycle).
@@ -91,30 +104,8 @@ pub(super) fn is_bipartite(graph: &Graph) -> bool {
         return true;
     }
     crate::meter::charge((graph.num_vertices() as u64).saturating_add(graph.edges().len() as u64));
-    let adjacency = crate::adjacency::Adjacency::of(graph);
-    let num_vertices = adjacency.vertex_count();
-    let mut colour = vec![u8::MAX; num_vertices];
-    let mut stack = Vec::new();
-    for start in 0..num_vertices {
-        if colour[start] != u8::MAX || adjacency.neighbours(start).is_empty() {
-            continue;
-        }
-        colour[start] = 0;
-        stack.push(start as u32);
-        while let Some(vertex) = stack.pop() {
-            let next = 1 - colour[vertex as usize];
-            for &neighbour in adjacency.neighbours(vertex as usize) {
-                let neighbour_colour = colour[neighbour as usize];
-                if neighbour_colour == u8::MAX {
-                    colour[neighbour as usize] = next;
-                    stack.push(neighbour);
-                } else if neighbour_colour == colour[vertex as usize] {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    let adjacency = Adjacency::of(graph);
+    two_colour(&adjacency, |_, _| {})
 }
 
 /// The graph left when part of one side is eliminated, and what it takes to
@@ -158,7 +149,7 @@ impl Price {
 
 /// What eliminating the short vertices of `side` would cost, or `None` when
 /// the clique edges are over `limit`.
-fn price(adjacency: &[Vec<u32>], side: &[u32], cutoff: u32, limit: usize) -> Option<Price> {
+fn price(adjacency: &Adjacency, side: &[u32], cutoff: u32, limit: usize) -> Option<Price> {
     let mut priced = Price {
         cutoff,
         pairs: 0,
@@ -166,7 +157,7 @@ fn price(adjacency: &[Vec<u32>], side: &[u32], cutoff: u32, limit: usize) -> Opt
         kept: 0,
     };
     for &vertex in side {
-        let degree = adjacency[vertex as usize].len();
+        let degree = adjacency.neighbours(vertex as usize).len();
         if degree as u64 > u64::from(cutoff) {
             priced.kept += 1;
             priced.kept_edges = priced.kept_edges.saturating_add(degree);
@@ -183,11 +174,11 @@ fn price(adjacency: &[Vec<u32>], side: &[u32], cutoff: u32, limit: usize) -> Opt
 }
 
 /// The cutoffs to walk on `side`, largest first.
-fn cutoffs(adjacency: &[Vec<u32>], side: &[u32]) -> Vec<u32> {
+fn cutoffs(adjacency: &Adjacency, side: &[u32]) -> Vec<u32> {
     crate::meter::charge(side.len() as u64);
     let mut degrees: Vec<u32> = side
         .iter()
-        .map(|&vertex| adjacency[vertex as usize].len() as u32)
+        .map(|&vertex| adjacency.neighbours(vertex as usize).len() as u32)
         .collect();
     degrees.sort_unstable();
     // Only the one rung for an empty side: the callers filter those out, but
@@ -214,7 +205,7 @@ fn cutoffs(adjacency: &[Vec<u32>], side: &[u32]) -> Vec<u32> {
 /// keeps, or `None` when the projection holds more edges than the input.
 fn project(
     graph: &Graph,
-    adjacency: &[Vec<u32>],
+    adjacency: &Adjacency,
     keep: &[u32],
     drop: &[u32],
     priced: Price,
@@ -223,47 +214,55 @@ fn project(
 
     let mut local = vec![u32::MAX; graph.num_vertices() as usize];
     let mut vertices = Vec::with_capacity(keep.len() + priced.kept);
-    for &vertex in keep.iter().chain(
-        drop.iter()
-            .filter(|&&vertex| adjacency[vertex as usize].len() as u64 > u64::from(priced.cutoff)),
-    ) {
+    for &vertex in keep.iter().chain(drop.iter().filter(|&&vertex| {
+        adjacency.neighbours(vertex as usize).len() as u64 > u64::from(priced.cutoff)
+    })) {
         local[vertex as usize] = vertices.len() as u32;
         vertices.push(vertex);
     }
-    let mut edges = Vec::with_capacity(priced.work());
+    let projected_vertices = vertices.len() as u32;
+    let mut edges = CanonicalEdges::with_capacity(priced.work());
     let mut eliminated = Vec::with_capacity(drop.len().saturating_sub(priced.kept));
     let mut eliminated_width = 0u32;
     for &vertex in drop {
         if local[vertex as usize] != u32::MAX {
             // A vertex the cutoff kept: its own edges stay as they are.
             let here = local[vertex as usize];
-            edges.extend(
-                adjacency[vertex as usize]
-                    .iter()
-                    .map(|&neighbour| (here, local[neighbour as usize])),
-            );
+            for &neighbour in adjacency.neighbours(vertex as usize) {
+                let target = local[neighbour as usize];
+                debug_assert!(target < projected_vertices);
+                if target >= projected_vertices {
+                    return None;
+                }
+                edges.push(here, target);
+            }
             continue;
         }
-        let neighbourhood: Vec<u32> = adjacency[vertex as usize]
+        let neighbourhood: Vec<u32> = adjacency
+            .neighbours(vertex as usize)
             .iter()
             .map(|&neighbour| local[neighbour as usize])
             .collect();
-        debug_assert!(neighbourhood.iter().all(|&n| n != u32::MAX));
+        debug_assert!(neighbourhood.iter().all(|&n| n < projected_vertices));
+        if neighbourhood.iter().any(|&n| n >= projected_vertices) {
+            return None;
+        }
         eliminated_width = eliminated_width.max(neighbourhood.len() as u32);
         for (offset, &left) in neighbourhood.iter().enumerate() {
             for &right in &neighbourhood[offset + 1..] {
-                edges.push((left, right));
+                edges.push(left, right);
             }
         }
         eliminated.push((vertex, neighbourhood));
     }
-    // A colouring that put an endpoint outside the projection would be the
-    // bug the assertion above names; the rung is skipped rather than taking
-    // the process down with it.
-    let projected = Graph::try_new(vertices.len() as u32, edges).ok()?;
-    if projected.edges().len() > graph.edges().len() {
+    let projected_edges = edges.finish();
+    if projected_edges.len() > graph.edges().len() {
         return None;
     }
+    let projected = Graph {
+        num_vertices: projected_vertices,
+        edges: projected_edges,
+    };
     Some(Projection {
         graph: projected,
         vertices,
@@ -367,7 +366,7 @@ struct LiftContext<'a> {
 }
 
 impl LiftContext<'_> {
-    fn build_ladder(&self, adjacency: &[Vec<u32>], drop: &[u32], whole: Price) -> Vec<Price> {
+    fn build_ladder(&self, adjacency: &Adjacency, drop: &[u32], whole: Price) -> Vec<Price> {
         let mut ladder = Vec::new();
         let mut work = self.graph.edges().len();
         for cutoff in cutoffs(adjacency, drop) {
@@ -410,7 +409,7 @@ impl LiftContext<'_> {
     /// input edge count.
     fn run_side(
         &self,
-        adjacency: &[Vec<u32>],
+        adjacency: &Adjacency,
         keep: &[u32],
         drop: &[u32],
         whole: Price,

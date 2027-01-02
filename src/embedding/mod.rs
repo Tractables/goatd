@@ -306,6 +306,44 @@ fn run_rounds(
     }
 }
 
+/// Which vertices participate in whitening and settling.
+///
+/// Isolate-free graphs use `All(vertex_count)` to avoid allocating a
+/// `4 * V`-byte index list that is never indexed on the contiguous fast path.
+enum Moving {
+    All(usize),
+    Subset(Vec<u32>),
+}
+
+impl Moving {
+    fn from_starts(starts: &[usize]) -> Self {
+        let vertex_count = starts.len() - 1;
+        let Some(first_isolated) = (0..vertex_count).position(|v| starts[v + 1] == starts[v])
+        else {
+            return Moving::All(vertex_count);
+        };
+        let mut subset = Vec::with_capacity(first_isolated);
+        subset.extend(0..first_isolated as u32);
+        subset.extend(
+            ((first_isolated + 1)..vertex_count)
+                .filter(|&v| starts[v + 1] > starts[v])
+                .map(|v| v as u32),
+        );
+        Moving::Subset(subset)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Moving::All(count) => *count,
+            Moving::Subset(vertices) => vertices.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// [`run_rounds`] at a known dimension.
 fn run_rounds_dim<const D: usize>(
     coords: &mut Vec<f32>,
@@ -321,9 +359,7 @@ fn run_rounds_dim<const D: usize>(
     crate::meter::charge((vertex_count + targets.len()) as u64);
     // Vertices with no neighbour stay at the origin and take no part in
     // whitening or settling.
-    let moving: Vec<u32> = (0..vertex_count as u32)
-        .filter(|&vertex| starts[vertex as usize + 1] > starts[vertex as usize])
-        .collect();
+    let moving = Moving::from_starts(starts);
     if moving.is_empty() {
         return;
     }
@@ -422,23 +458,25 @@ fn row_at_mut<const D: usize>(coords: &mut [f32], base: usize) -> &mut [f32; D] 
 
 /// Run `body` on the row of every vertex the statistics are taken over.
 ///
-/// When every vertex moves, `moving` is `0..vertex_count` in order, which is
-/// the order the rows are stored in, so the rows are walked directly and the
-/// gather through `moving` is skipped. Either way `body` sees the same rows in
-/// the same order.
+/// When every vertex moves, `moving` is [`Moving::All`], so the rows are
+/// walked directly and no gather table is allocated or indexed. Either way
+/// `body` sees the same rows in the same order.
 #[inline(always)]
 fn for_moving_rows<const D: usize>(
     coords: &[f32],
-    moving: &[u32],
+    moving: &Moving,
     mut body: impl FnMut(&[f32; D]),
 ) {
-    if moving.len() * D == coords.len() {
-        for row in coords.as_chunks::<D>().0 {
-            body(row);
+    match moving {
+        Moving::All(_) => {
+            for row in coords.as_chunks::<D>().0 {
+                body(row);
+            }
         }
-    } else {
-        for &vertex in moving {
-            body(row_at::<D>(coords, vertex as usize * D));
+        Moving::Subset(vertices) => {
+            for &vertex in vertices {
+                body(row_at::<D>(coords, vertex as usize * D));
+            }
         }
     }
 }
@@ -451,16 +489,19 @@ fn for_moving_rows<const D: usize>(
 #[inline(always)]
 fn for_moving_rows_mut<const D: usize>(
     coords: &mut [f32],
-    moving: &[u32],
+    moving: &Moving,
     mut body: impl FnMut(&mut [f32; D]),
 ) {
-    if moving.len() * D == coords.len() {
-        for row in coords.as_chunks_mut::<D>().0 {
-            body(row);
+    match moving {
+        Moving::All(_) => {
+            for row in coords.as_chunks_mut::<D>().0 {
+                body(row);
+            }
         }
-    } else {
-        for &vertex in moving {
-            body(row_at_mut::<D>(coords, vertex as usize * D));
+        Moving::Subset(vertices) => {
+            for &vertex in vertices {
+                body(row_at_mut::<D>(coords, vertex as usize * D));
+            }
         }
     }
 }
@@ -481,48 +522,51 @@ fn for_moving_rows_mut<const D: usize>(
 fn is_settled_dim<const D: usize>(
     coords: &[f32],
     previous: &[f32],
-    moving: &[u32],
+    moving: &Moving,
     starts: &[usize],
     targets: &[u32],
     tolerance: f32,
 ) -> bool {
-    if moving.len() * D == coords.len() {
-        for (row, was) in coords
-            .as_chunks::<D>()
-            .0
-            .iter()
-            .zip(previous.as_chunks::<D>().0)
-        {
-            if eccentricity_changed::<D>(row, was, tolerance) {
-                return false;
+    match moving {
+        Moving::All(_) => {
+            for (row, was) in coords
+                .as_chunks::<D>()
+                .0
+                .iter()
+                .zip(previous.as_chunks::<D>().0)
+            {
+                if eccentricity_changed::<D>(row, was, tolerance) {
+                    return false;
+                }
+            }
+            for vertex in 0..starts.len().saturating_sub(1) {
+                if edges_changed::<D>(coords, previous, starts, targets, vertex, tolerance) {
+                    return false;
+                }
             }
         }
-        for vertex in 0..starts.len().saturating_sub(1) {
-            if edges_changed::<D>(coords, previous, starts, targets, vertex, tolerance) {
-                return false;
+        Moving::Subset(vertices) => {
+            for &vertex in vertices {
+                let base = vertex as usize * D;
+                if eccentricity_changed::<D>(
+                    row_at::<D>(coords, base),
+                    row_at::<D>(previous, base),
+                    tolerance,
+                ) {
+                    return false;
+                }
             }
-        }
-    } else {
-        for &vertex in moving {
-            let base = vertex as usize * D;
-            if eccentricity_changed::<D>(
-                row_at::<D>(coords, base),
-                row_at::<D>(previous, base),
-                tolerance,
-            ) {
-                return false;
-            }
-        }
-        for &vertex in moving {
-            if edges_changed::<D>(
-                coords,
-                previous,
-                starts,
-                targets,
-                vertex as usize,
-                tolerance,
-            ) {
-                return false;
+            for &vertex in vertices {
+                if edges_changed::<D>(
+                    coords,
+                    previous,
+                    starts,
+                    targets,
+                    vertex as usize,
+                    tolerance,
+                ) {
+                    return false;
+                }
             }
         }
     }
@@ -590,7 +634,7 @@ fn edges_changed<const D: usize>(
 /// measured and transformed, leaving isolated vertices at the origin. An axis
 /// with no spread left is jittered from `rng` so that the rescaling has
 /// something to divide by and repeated rounds cannot collapse the cloud.
-fn whiten_dim<const D: usize>(coords: &mut [f32], moving: &[u32], rng: &mut Xorshift64) {
+fn whiten_dim<const D: usize>(coords: &mut [f32], moving: &Moving, rng: &mut Xorshift64) {
     let mut covariance = centre_and_covariance_dim::<D>(coords, moving);
     rotate_by_principal_axes_dim::<D>(coords, moving, &mut covariance);
 
@@ -618,7 +662,7 @@ fn whiten_dim<const D: usize>(coords: &mut [f32], moving: &[u32], rng: &mut Xors
     });
 }
 
-fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &[u32]) -> [[f64; D]; D] {
+fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &Moving) -> [[f64; D]; D] {
     let count = moving.len() as f64;
 
     let mut centre = [0.0f64; D];
@@ -660,7 +704,7 @@ fn centre_and_covariance_dim<const D: usize>(coords: &mut [f32], moving: &[u32])
 
 fn rotate_by_principal_axes_dim<const D: usize>(
     coords: &mut [f32],
-    moving: &[u32],
+    moving: &Moving,
     covariance: &mut [[f64; D]; D],
 ) {
     let mut vectors = [[0.0f64; D]; D];
@@ -704,7 +748,7 @@ fn rotate_by_principal_axes_dim<const D: usize>(
 /// deviation.
 fn jitter_axis_dim<const D: usize>(
     coords: &mut [f32],
-    moving: &[u32],
+    moving: &Moving,
     axis: usize,
     rng: &mut Xorshift64,
 ) -> (f64, f64) {
@@ -748,7 +792,7 @@ fn accumulate_covariance<const D: usize>(covariance: &mut [[f64; D]; D], row: &[
 /// all of its axes. An axis's sum runs over `moving` in the order it is
 /// stored in, so the two passes give an axis the value a pass over that
 /// column alone gives it.
-fn axis_spreads_dim<const D: usize>(coords: &[f32], moving: &[u32]) -> ([f64; D], [f64; D]) {
+fn axis_spreads_dim<const D: usize>(coords: &[f32], moving: &Moving) -> ([f64; D], [f64; D]) {
     let count = moving.len() as f64;
     let mut means = [0.0f64; D];
     for_moving_rows::<D>(coords, moving, |row| {

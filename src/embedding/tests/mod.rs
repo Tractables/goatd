@@ -1,26 +1,10 @@
-use super::{DEFAULT_MAX_ROUNDS, DEFAULT_PATIENCE, DEFAULT_TOLERANCE, Embedding, MAX_DIM};
+use super::{DEFAULT_MAX_ROUNDS, DEFAULT_PATIENCE, DEFAULT_TOLERANCE, Embedding, MAX_DIM, Moving};
 use crate::Graph;
+use crate::tests::td_fixture::grid;
 
 /// The path `0 — 1 — … — (n-1)`.
 fn path(length: u32) -> Graph {
     Graph::new(length, (0..length.saturating_sub(1)).map(|v| (v, v + 1)))
-}
-
-/// The `side × side` grid, vertex `row * side + column`.
-fn grid(side: u32) -> Graph {
-    let mut edges = Vec::new();
-    for row in 0..side {
-        for column in 0..side {
-            let vertex = row * side + column;
-            if column + 1 < side {
-                edges.push((vertex, vertex + 1));
-            }
-            if row + 1 < side {
-                edges.push((vertex, vertex + side));
-            }
-        }
-    }
-    Graph::new(side * side, edges)
 }
 
 /// Settle `graph` with the usual stopping rule.
@@ -210,7 +194,7 @@ fn the_settling_test_ignores_a_rotated_frame() {
         .collect();
     let starts: [usize; 5] = [0, 1, 3, 5, 6];
     let targets: [u32; 6] = [1, 0, 2, 1, 3, 2];
-    let moving: [u32; 4] = [0, 1, 2, 3];
+    let moving = Moving::All(4);
 
     assert!(
         super::is_settled_dim::<2>(&coords, &turned, &moving, &starts, &targets, 0.0),
@@ -234,7 +218,7 @@ fn the_settling_test_ignores_isolated_vertices() {
     previous[9] = -1e6;
     let starts: [usize; 6] = [0, 1, 3, 5, 6, 6];
     let targets: [u32; 6] = [1, 0, 2, 1, 3, 2];
-    let moving: [u32; 4] = [0, 1, 2, 3];
+    let moving = Moving::Subset(vec![0, 1, 2, 3]);
 
     assert!(
         super::is_settled_dim::<2>(&coords, &previous, &moving, &starts, &targets, 0.0),

@@ -23,6 +23,7 @@ use crate::elimination::Order;
 use crate::elimination::engine::EngineOrder;
 use crate::elimination::engine::OrderRun;
 use crate::elimination::execution::Cutoff;
+use crate::tests::td_fixture::grid;
 use crate::{Graph, TreeDecomposition};
 
 /// An unhedged schedule: the caller's weights on every candidate, one diverse
@@ -1278,23 +1279,6 @@ fn an_extra_sample_stops_at_the_restart_deadline() {
     assert_eq!(stop.soft_deadline, Some(restart_deadline));
     assert_eq!(stop.hard_deadline, Some(restart_deadline));
     assert_eq!(stop.width_bound, Some(17));
-}
-
-/// The `side × side` grid, vertex `row * side + column`.
-fn grid(side: u32) -> Graph {
-    let mut edges = Vec::new();
-    for row in 0..side {
-        for column in 0..side {
-            let vertex = row * side + column;
-            if column + 1 < side {
-                edges.push((vertex, vertex + 1));
-            }
-            if row + 1 < side {
-                edges.push((vertex, vertex + side));
-            }
-        }
-    }
-    Graph::new(side * side, edges)
 }
 
 #[test]

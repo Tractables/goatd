@@ -81,6 +81,11 @@ pub(crate) fn grid_edges(rows: u32, columns: u32) -> Vec<(u32, u32)> {
     edges
 }
 
+/// The `side` by `side` grid graph in row-major vertex order.
+pub(crate) fn grid(side: u32) -> Graph {
+    Graph::new(side * side, grid_edges(side, side))
+}
+
 /// Edges of the complete graph on `n` vertices in canonical `(u, v)` order.
 pub(crate) fn clique_edges(n: u32) -> Vec<(u32, u32)> {
     (0..n)
