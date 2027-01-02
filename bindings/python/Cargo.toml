@@ -28,3 +28,9 @@ goatd = { path = "../.." }
 # than a libpython. `abi3-py310` builds against the stable ABI, so one wheel
 # per platform covers CPython 3.10 and later.
 pyo3 = { version = "0.29.2", features = ["abi3-py310", "extension-module"] }
+
+# Matches the root crate's release profile, which Cargo ignores because of
+# `[workspace]` above.
+[profile.release]
+lto = "thin"
+codegen-units = 1

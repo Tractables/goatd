@@ -27,3 +27,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # `goatd_version` reports this package's version, and
 # `.github/scripts/check-versions.sh` keeps it equal to the core's.
 goatd = { path = "../.." }
+
+# Matches the root crate's release profile, which Cargo ignores because of
+# `[workspace]` above.
+[profile.release]
+lto = "thin"
+codegen-units = 1
