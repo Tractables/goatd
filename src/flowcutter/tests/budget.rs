@@ -36,7 +36,7 @@ fn a_positive_submillisecond_budget_reaches_the_vendor_as_one_millisecond() {
 fn an_oversized_graph_is_refused_before_the_vendor_is_called() {
     let graph = Graph::new(MAX_VERTICES + 1, []);
     let error = decompose(&graph, Budget::steps(1, 1))
-        .expect_err("the dense vendor representation cannot hold this graph");
+        .expect_err("graph exceeding MAX_VERTICES must be refused before calling the backend");
 
     assert!(matches!(error, Error::TooLarge(_)));
     let message = error.to_string();

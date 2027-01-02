@@ -1,16 +1,7 @@
-//! Vertex sets as words, and the graph as one row of words per vertex.
+//! Bitset vertex sets and dense bit-row graph adjacency for [`super`].
 //!
-//! The programme of [`super`] compares and combines vertex sets far more often
-//! than it walks them: every bag it takes in splits the graph, every component
-//! that comes out is looked up in a map, and every cap is tested for lying
-//! between a separator and a block. Sorted vertex lists make each of those a
-//! pass over as many ids as the set holds; words make them a pass over a
-//! sixty-fourth of the graph.
-//!
-//! The rows cost `n²/8` bytes, which is why [`Adjacency::of`] refuses a graph
-//! whose rows would be larger than [`MAX_ADJACENCY_BYTES`]. The stage this
-//! serves runs on graphs of a couple of thousand vertices, so the refusal is
-//! the answer for a graph it was never going to search anyway.
+//! [`Adjacency::of`] refuses graphs whose bit rows exceed
+//! [`MAX_ADJACENCY_BYTES`] (`n²/8` bytes).
 
 /// The rows a graph may take before it is refused: 64 MiB, which is a graph of
 /// about 23,000 vertices.
@@ -39,22 +30,18 @@ impl VertexSet {
         set
     }
 
-    /// Add `vertex`.
     pub(crate) fn insert(&mut self, vertex: u32) {
         self.words[vertex as usize / 64] |= 1 << (vertex as usize % 64);
     }
 
-    /// Drop `vertex`.
     pub(crate) fn remove(&mut self, vertex: u32) {
         self.words[vertex as usize / 64] &= !(1 << (vertex as usize % 64));
     }
 
-    /// Whether `vertex` is in the set.
     pub(crate) fn contains(&self, vertex: u32) -> bool {
         self.words[vertex as usize / 64] & (1 << (vertex as usize % 64)) != 0
     }
 
-    /// How many vertices the set holds.
     pub(crate) fn len(&self) -> usize {
         self.words
             .iter()
@@ -62,12 +49,10 @@ impl VertexSet {
             .sum()
     }
 
-    /// Whether the set holds nothing.
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|&word| word == 0)
     }
 
-    /// The lowest vertex the set holds.
     pub(crate) fn first(&self) -> Option<u32> {
         self.first_from(0).map(|(_, vertex)| vertex)
     }
@@ -87,7 +72,6 @@ impl VertexSet {
             })
     }
 
-    /// Whether every vertex of the set is in `other`.
     pub(crate) fn is_subset(&self, other: &Self) -> bool {
         self.words
             .iter()
@@ -95,7 +79,6 @@ impl VertexSet {
             .all(|(&mine, &theirs)| mine & !theirs == 0)
     }
 
-    /// Whether the two sets share a vertex.
     pub(crate) fn intersects(&self, other: &Self) -> bool {
         self.words
             .iter()
@@ -103,45 +86,40 @@ impl VertexSet {
             .any(|(&mine, &theirs)| mine & theirs != 0)
     }
 
-    /// Add every vertex the adjacency row `row` holds.
     pub(crate) fn union_row(&mut self, row: &[u64]) {
         for (word, &mask) in self.words.iter_mut().zip(row) {
             *word |= mask;
         }
     }
 
-    /// Add every vertex of `other`.
     pub(crate) fn union_with(&mut self, other: &Self) {
         for (mine, &theirs) in self.words.iter_mut().zip(&other.words) {
             *mine |= theirs;
         }
     }
 
-    /// Keep only the vertices that are also in `other`.
     pub(crate) fn intersect_with(&mut self, other: &Self) {
         for (mine, &theirs) in self.words.iter_mut().zip(&other.words) {
             *mine &= theirs;
         }
     }
 
-    /// Drop every vertex of `other`.
     pub(crate) fn subtract(&mut self, other: &Self) {
         for (mine, &theirs) in self.words.iter_mut().zip(&other.words) {
             *mine &= !theirs;
         }
     }
 
-    /// Copy `other` over this set, which must be as wide.
+    /// `other` must have the same word length.
     pub(crate) fn copy_from(&mut self, other: &Self) {
         self.words.copy_from_slice(&other.words);
     }
 
-    /// Drop every vertex.
     pub(crate) fn clear(&mut self) {
         self.words.fill(0);
     }
 
-    /// The vertices in increasing order.
+    /// The vertices in ascending order.
     pub(crate) fn iter(&self) -> Iter<'_> {
         Iter {
             words: &self.words,
@@ -150,13 +128,11 @@ impl VertexSet {
         }
     }
 
-    /// The vertices in increasing order, as a list.
     pub(crate) fn to_vec(&self) -> Vec<u32> {
         self.iter().collect()
     }
 }
 
-/// The iterator of [`VertexSet::iter`].
 pub(crate) struct Iter<'a> {
     words: &'a [u64],
     index: usize,
@@ -218,23 +194,19 @@ impl Adjacency {
         Some(Self { words, rows, all })
     }
 
-    /// An empty set over this graph.
     pub(crate) fn empty_set(&self) -> VertexSet {
         VertexSet::empty(self.words)
     }
 
-    /// The set holding `vertices`.
     pub(crate) fn set_of(&self, vertices: &[u32]) -> VertexSet {
         VertexSet::of(self.words, vertices)
     }
 
-    /// The neighbours of `vertex`.
     pub(crate) fn row(&self, vertex: u32) -> &[u64] {
         let start = vertex as usize * self.words;
         &self.rows[start..start + self.words]
     }
 
-    /// Whether `left` and `right` are adjacent.
     pub(crate) fn adjacent(&self, left: u32, right: u32) -> bool {
         self.row(left)[right as usize / 64] & (1 << (right as usize % 64)) != 0
     }

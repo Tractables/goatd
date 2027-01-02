@@ -1,51 +1,15 @@
-//! Improve a decomposition by merging it with an independent one.
+//! Recursive improvement by merging independent minimal triangulations.
 //!
-//! This is the improvement loop of Tamaki, "Heuristic computation of exact
-//! treewidth", 2022, which is the successor of the note "A heuristic use of
-//! dynamic programming to upperbound treewidth", 2019. Both keep a *list of
-//! bags* as the current answer rather than a tree, and read the width of the
-//! list with the restricted Bouchitté–Todinca programme of [`super`]. The
-//! width of a list `Π` is written `w(Π)` below: the narrowest tree
-//! decomposition every bag of which is in `Π`.
+//! Follows Tamaki, "Heuristic computation of exact treewidth" (2022), keeping
+//! a bag list `Π` scored by [`super::search`]:
 //!
-//! The loop is the part of that construction the recombination stage does not
-//! have. The stage pools the bags of the trees a run already built and searches
-//! them. Here a *second* answer is built from scratch, improved on its own
-//! until it is no wider than the first, and only then merged in — so the bags
-//! that arrive were never near the first answer, and the recursion is a chain
-//! of independent searches rather than a walk outwards from one tree.
-//!
-//! Three procedures, following the paper:
-//!
-//! - **an initial answer.** Several fill-per-degree draws with seeded ties, each minimalised
-//!   so its bags are the cliques of a minimal triangulation; keep the narrowest.
-//!   The ranking minimizes fill divided by degree. The triangulations then use
-//!   the shared minimalization pass before their bags enter the list.
-//! - **merge `Π` with `Ω`.** Pick a bag `X ∈ Π` at random and let `C` be the
-//!   largest component of `G − X`. For every `Y ∈ Ω` inside `N[C]` and no wider
-//!   than `w(Π)`, let `D` be the component of `G − Y` that holds `X` in its
-//!   closed neighbourhood — the pair `X, Y` has one exactly when neither
-//!   crosses the other — and let `U = N[C] ∩ N[D]`. Take the smallest such `U`
-//!   first, build the local graph on it, triangulate that minimally, and where
-//!   the piece comes back no wider than `w(Π)` add its cliques. The merged list
-//!   is `Π ∪ Ω` and everything so added, which admits trees that neither list
-//!   admits on its own: a tree can now take some bags from `Π`, some from `Ω`,
-//!   and the added cliques to join the two.
-//! - **improve `Π`.** Build an initial answer `Ω`; while `w(Ω) > w(Π)`, improve
-//!   `Ω` by the same procedure; then merge. The recursion is the reason the
-//!   side answer is worth merging: it is not a variation of `Π` but a
-//!   competitor of it.
-//!
-//! The paper's loop runs until the width meets a lower bound. Here it runs to a
-//! deadline, and a level of the recursion takes half of what is left when it
-//! starts, so the levels below it cannot spend the window on their own. Where
-//! the deadline stops a side answer above `w(Π)` it is merged anyway: its bags
-//! are still bags of a triangulation the first answer does not have.
-//!
-//! Two things the paper does that this does not. It solves a piece of at most
-//! 60 vertices exactly, where this triangulates every piece greedily; and it
-//! keeps improving after the width drops, where the caller here gets one
-//! answer per stage of a portfolio.
+//! - **initial answer:** minimalized randomised fill-per-degree draws, keeping
+//!   the narrowest.
+//! - **merge `Π` with `Ω`:** for sampled focus bags `X ∈ Π` (largest component
+//!   `C` of `G − X`) and non-crossing `Y ∈ Ω` in `N[C]` (`D` holding `X`),
+//!   minimally triangulate `U = N[C] ∩ N[D]` and add cliques no wider than `w(Π)`.
+//! - **improve `Π`:** recursively improve an independent initial answer `Ω`
+//!   under half the remaining deadline (up to `MAX_DEPTH`), then merge.
 
 use std::time::Instant;
 

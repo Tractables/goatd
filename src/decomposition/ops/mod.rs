@@ -622,10 +622,8 @@ fn augment_for_separator(td: &mut TreeDecomposition, sep: &[u32]) -> Option<usiz
             .count()
     })?;
 
-    // The loop below only ever pushes the separator vertex it is currently
-    // carrying, so an earlier iteration cannot move a later one's first
-    // holder. One sweep over the bags answers every lookup; the ascending
-    // bag order makes `or_insert` keep the same bag the scan would find.
+    // Precompute each separator vertex's lowest-index holder; later insertions
+    // only push the vertex currently being processed.
     let mut first_holder: FxHashMap<u32, usize> = FxHashMap::default();
     for (index, bag) in td.bags.iter().enumerate() {
         for &vertex in &bag.vertices {

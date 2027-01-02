@@ -1,29 +1,10 @@
-//! Re-triangulate between two of the decompositions a run already built.
+//! Local re-triangulation between the incumbent and other pooled decompositions.
 //!
-//! The recombination stage of [`super`] pools the bags of every tree the run
-//! produced and searches that pool; the merge loop of [`super::merge`] builds a
-//! fresh tree, improves it on its own and merges it in. Neither adds the
-//! cliques of a *local re-triangulation* between a bag of one tree and a bag of
-//! another. That step is section 3 of Tamaki, "Heuristic computation of exact
-//! treewidth", 2022, and it is what lets a tree take some bags from one list,
-//! some from the other, and the cliques that join the two.
-//!
-//! The step, for a bag `X` of the answer and a bag `Y` of another pooled tree:
-//! `C` is the largest component of `G − X`, and `Y` has to lie inside `N[C]`
-//! and hold no more vertices than the current width — the first so the two bags
-//! do not cross, the second so a tree built through them can be narrower than
-//! the one there is. `D` is then the component of `G − Y` whose closed
-//! neighbourhood holds `X`, and `U = N[C] ∩ N[D]` is the piece the two bags
-//! leave between them. The piece is triangulated on its own, and where it comes
-//! back no wider than the current width its cliques go into the pool. Small
-//! pieces are worth several draws and a programme of their own, which is what
-//! the paper solves exactly. The programme is then run again over the longer
-//! list.
-//!
-//! What is new here against the merge loop is where the partner comes from:
-//! the trees of the run's own portfolio, which cut the graph in places a
-//! randomised elimination does not. The bags `X` are the answer's own widest,
-//! since that is where its width is.
+//! Pairs widest bags `X` of the incumbent with non-crossing bags `Y` from
+//! pooled decompositions (Tamaki 2022, section 3), triangulates the local piece
+//! `U = N[C] ∩ N[D]`, adds cliques within the current width to the bag pool,
+//! and re-runs [`super::search`]. Small pieces (at most `BASE_SIZE` vertices)
+//! use multiple draws and a local DP pass.
 
 use std::time::Instant;
 

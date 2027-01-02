@@ -134,6 +134,13 @@ enum Task {
     Visit(usize),
     Finish(usize),
 }
+
+/// Distinguishes caller-paced sessions from whole-pass deadline refinement.
+#[derive(Clone, Copy)]
+enum RunMode {
+    Session,
+    WholePass(Option<Instant>),
+}
 struct Active {
     node: usize,
     graph: Graph,
@@ -244,7 +251,7 @@ impl<'g> Session<'g> {
 
     /// Continue until a proposal, a budget pause or exhaustion.
     pub fn advance(&mut self, budget: Budget) -> Advance<'_> {
-        self.advance_inner(budget, false, None)
+        self.advance_inner(budget, RunMode::Session)
     }
 
     /// Offer the best separator found so far without advancing or restarting it.
@@ -284,16 +291,11 @@ impl<'g> Session<'g> {
         }
     }
 
-    pub(super) fn advance_legacy(&mut self, deadline: Option<Instant>) -> Advance<'_> {
-        self.advance_inner(Budget::new(u64::MAX), true, deadline)
+    pub(super) fn advance_whole_pass(&mut self, deadline: Option<Instant>) -> Advance<'_> {
+        self.advance_inner(Budget::new(u64::MAX), RunMode::WholePass(deadline))
     }
 
-    fn advance_inner(
-        &mut self,
-        budget: Budget,
-        legacy: bool,
-        deadline: Option<Instant>,
-    ) -> Advance<'_> {
+    fn advance_inner(&mut self, budget: Budget, mode: RunMode) -> Advance<'_> {
         let mut slice = budget.begin();
         let _wall = slice.wall_guard();
         loop {
@@ -301,7 +303,9 @@ impl<'g> Session<'g> {
                 slice.record(&mut self.progress);
                 return Advance::Exhausted;
             };
-            if !legacy && let Some(reason) = slice.pause() {
+            if matches!(mode, RunMode::Session)
+                && let Some(reason) = slice.pause()
+            {
                 slice.record(&mut self.progress);
                 return Advance::Paused(reason);
             }
@@ -324,7 +328,7 @@ impl<'g> Session<'g> {
                     self.collapse(node, refined);
                 }
                 Task::Visit(node) => {
-                    if (legacy && expired(deadline))
+                    if matches!(mode, RunMode::WholePass(deadline) if expired(deadline))
                         || !self
                             .config
                             .eligible(self.node(node).vertices.len(), self.node(node).depth)
@@ -355,7 +359,9 @@ impl<'g> Session<'g> {
                             .take()
                             .expect("completed search remains available");
                         let best = active.search.into_vertices();
-                        let proposal = if legacy && let Some(vertices) = best {
+                        let proposal = if matches!(mode, RunMode::WholePass(_))
+                            && let Some(vertices) = best
+                        {
                             self.make_split(node, &active.graph, vertices)
                         } else {
                             None
@@ -374,7 +380,7 @@ impl<'g> Session<'g> {
                         continue;
                     }
                     let before = active.search.attempts();
-                    let candidate = active.search.step(!legacy);
+                    let candidate = active.search.step(matches!(mode, RunMode::Session));
                     self.progress.attempted += active.search.attempts() - before;
                     slice.step();
                     if let Some(vertices) = candidate {

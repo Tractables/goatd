@@ -120,11 +120,11 @@ impl<'g> Session<'g> {
         self.best
     }
 
-    pub(super) fn advance_legacy(&mut self, deadline: Instant) -> Advance<'_> {
+    pub(super) fn advance_until_deadline(&mut self, deadline: Instant) -> Advance<'_> {
         self.advance_inner(Budget::new(u64::MAX), Some(deadline))
     }
 
-    pub(super) fn finish_legacy(self) -> (TreeDecomposition, Stats) {
+    pub(super) fn finish_with_stats(self) -> (TreeDecomposition, Stats) {
         (self.best, self.stats)
     }
 

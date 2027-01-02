@@ -458,16 +458,10 @@ fn minimalization_candidate_with<A: Adjacency>(
     )
 }
 
-/// The most vertices the passes here take on.
+/// Maximum vertex count accepted by minimalization and vertex rebuild.
 ///
-/// Rebuilding the bags scans every vertex once per step of its search, `n²`
-/// work whatever the edges, which a caller that gave no deadline to decline
-/// against would otherwise start unconditionally. The figure is where a bit
-/// per ordered pair of vertices, which the passes held when it was set,
-/// reaches a gibibyte. It is past everything the crate's own paths reach — the
-/// portfolio's closing stages gate at 2,000 vertices and the prime-separator
-/// search at about 23,000 — so the cap answers only a caller that comes to the
-/// public entry points with a graph this size.
+/// Rebuilding bags scans `O(n²)` work even without a deadline, so graphs
+/// larger than this cap are declined.
 const MAX_VERTICES: usize = 92_672;
 
 /// Whether a graph of `vertices` vertices is within [`MAX_VERTICES`].

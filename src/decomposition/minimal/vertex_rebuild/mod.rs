@@ -311,7 +311,7 @@ pub(crate) fn improve_trusted_with_stop(
     debug_assert!(start.validate(graph).is_ok());
     let mut session = Session::trusted(graph, compact(start.clone()));
     let stop = loop {
-        match session.advance_legacy(deadline) {
+        match session.advance_until_deadline(deadline) {
             crate::decomposition::polishing::Advance::Proposal(proposal) => {
                 if proposal.recommended() {
                     proposal.accept();
@@ -321,6 +321,6 @@ pub(crate) fn improve_trusted_with_stop(
             crate::decomposition::polishing::Advance::Paused(_) => break Stop::Paused,
         }
     };
-    let (tree, stats) = session.finish_legacy();
+    let (tree, stats) = session.finish_with_stats();
     (tree, stats, stop)
 }

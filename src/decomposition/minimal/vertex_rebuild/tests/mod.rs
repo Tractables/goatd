@@ -415,13 +415,13 @@ fn improve_with_shared(
     let before = crate::meter::units_spent();
     let mut session = Session::trusted_with_shared(graph, compact(start.clone()), shared);
     while let crate::decomposition::polishing::Advance::Proposal(proposal) =
-        session.advance_legacy(now + budget)
+        session.advance_until_deadline(now + budget)
     {
         if proposal.recommended() {
             proposal.accept();
         }
     }
-    let (td, stats) = session.finish_legacy();
+    let (td, stats) = session.finish_with_stats();
     let spent = crate::meter::units_spent() - before;
     drop(guard);
     (td, stats, spent)
