@@ -105,11 +105,11 @@ fn vertex_reconstruction_escapes_a_minimal_triangulation() {
         TreeDecomposition::new(&graph, [vec![0, 2, 3, 4], vec![1, 2, 3, 4]], [(0, 1)]).unwrap();
     // Completing the three-vertex side is minimal: removing any of its
     // fill edges leaves a chordless cycle through vertices 0 and 1.
-    use super::super::Adjacency;
     let mut filled = super::super::completion::<super::super::BitMatrix>(&tree, 5, None).unwrap();
     let original = super::super::BitMatrix::of(&graph);
     assert_eq!(
-        filled.minimalize(
+        super::super::minimalize_sweep(
+            &mut filled,
             graph.edges().len(),
             &original,
             None,
@@ -379,7 +379,7 @@ fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
                     for slot in start..end {
                         let pair = witnesses.pairs[slot];
                         let recorded_size = witnesses.sizes[slot];
-                        if pair == super::super::NO_PAIR {
+                        if pair == super::super::witnesses::NO_PAIR {
                             continue;
                         }
                         total_recorded_witnesses += 1;
