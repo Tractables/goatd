@@ -79,6 +79,14 @@ impl VertexSet {
             .all(|(&mine, &theirs)| mine & !theirs == 0)
     }
 
+    pub(crate) fn is_subset_of_union(&self, left: &Self, right: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(&left.words)
+            .zip(&right.words)
+            .all(|((&mine, &a), &b)| mine & !(a | b) == 0)
+    }
+
     pub(crate) fn intersects(&self, other: &Self) -> bool {
         self.words
             .iter()
@@ -250,6 +258,42 @@ impl Adjacency {
             borders,
         }
     }
+
+    /// Non-empty borders `N(C)` of the connected components of `G − removed`,
+    /// without allocating component sets.
+    pub(crate) fn split_borders(
+        &self,
+        removed: &VertexSet,
+        scratch: &mut Scratch,
+    ) -> Vec<VertexSet> {
+        let mut borders = Vec::new();
+        scratch.left.copy_from(&self.all);
+        scratch.left.subtract(removed);
+        let mut from = 0;
+        while let Some((word, start)) = scratch.left.first_from(from) {
+            from = word;
+            let mut reach = self.empty_set();
+            scratch.frontier.clear();
+            scratch.frontier.insert(start);
+            scratch.left.remove(start);
+            loop {
+                scratch.next.clear();
+                for vertex in scratch.frontier.iter() {
+                    scratch.next.union_row(self.row(vertex));
+                }
+                reach.union_with(&scratch.next);
+                if !take_left_without_component(&mut scratch.next, &mut scratch.left) {
+                    break;
+                }
+                std::mem::swap(&mut scratch.frontier, &mut scratch.next);
+            }
+            reach.intersect_with(removed);
+            if !reach.is_empty() {
+                borders.push(reach);
+            }
+        }
+        borders
+    }
 }
 
 /// Cut `reached` down to the vertices still in `left`, add those to
@@ -269,6 +313,17 @@ fn take_left(reached: &mut VertexSet, left: &mut VertexSet, component: &mut Vert
         *reached = kept;
         *left &= !kept;
         *component |= kept;
+        any |= kept;
+    }
+    any != 0
+}
+
+fn take_left_without_component(reached: &mut VertexSet, left: &mut VertexSet) -> bool {
+    let mut any = 0u64;
+    for (reached, left) in reached.words.iter_mut().zip(left.words.iter_mut()) {
+        let kept = *reached & *left;
+        *reached = kept;
+        *left &= !kept;
         any |= kept;
     }
     any != 0

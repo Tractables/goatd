@@ -179,13 +179,42 @@ pub(crate) fn project_dropping_vertex(
     td: &TreeDecomposition,
     vertex: u32,
 ) -> Option<TreeDecomposition> {
-    let mut projected = project_bags_where(td, |v| v != vertex)?;
-    // Lowering is order-preserving, so bags sorted by global id stay sorted.
-    for bag in &mut projected.bags {
-        bag.relabel_ascending(|v| v - u32::from(v > vertex));
+    if td.bags.is_empty() {
+        return None;
     }
-    projected.num_vertices = td.num_vertices.saturating_sub(1);
-    Some(projected)
+
+    let projected: Vec<Option<TdBag>> = td
+        .bags
+        .iter()
+        .map(|bag| {
+            let slice = bag.vertices();
+            if bag.is_sorted() {
+                let split = slice.partition_point(|&v| v < vertex);
+                let mut after = split;
+                while slice.get(after) == Some(&vertex) {
+                    after += 1;
+                }
+                let len = split + (slice.len() - after);
+                if len == 0 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                out.extend_from_slice(&slice[..split]);
+                out.extend(slice[after..].iter().map(|&v| v - 1));
+                Some(TdBag::already_sorted(out))
+            } else {
+                let out: Vec<u32> = slice
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != vertex)
+                    .map(|v| v - u32::from(v > vertex))
+                    .collect();
+                (!out.is_empty()).then(|| TdBag::new(out))
+            }
+        })
+        .collect();
+
+    assemble_projected(td, td.num_vertices.saturating_sub(1), projected)
 }
 
 /// The projection onto the vertices `keep` accepts, ids unchanged.
@@ -193,8 +222,7 @@ fn project_bags_where(
     td: &TreeDecomposition,
     keep: impl Fn(u32) -> bool,
 ) -> Option<TreeDecomposition> {
-    let n = td.bags.len();
-    if n == 0 {
+    if td.bags.is_empty() {
         return None;
     }
 
@@ -202,17 +230,37 @@ fn project_bags_where(
     // length it reached, so a bag is one allocation of its own size rather
     // than a series of them as the filtered vertices come in.
     let mut gathered: Vec<u32> = Vec::new();
-    let mut projected: Vec<Vec<u32>> = td
+    let projected: Vec<Option<TdBag>> = td
         .bags
         .iter()
         .map(|bag| {
             gathered.clear();
             gathered.extend(bag.vertices.iter().copied().filter(|&v| keep(v)));
-            gathered.as_slice().to_vec()
+            if gathered.is_empty() {
+                return None;
+            }
+            let vertices = gathered.as_slice().to_vec();
+            // Dropping vertices from a bag leaves the rest in the order they
+            // were in, so a bag that was in order needs neither a copy nor a
+            // sort here.
+            Some(if bag.is_sorted() {
+                TdBag::already_sorted(vertices)
+            } else {
+                TdBag::new(vertices)
+            })
         })
         .collect();
 
-    let non_empty: Vec<usize> = (0..n).filter(|&i| !projected[i].is_empty()).collect();
+    assemble_projected(td, td.num_vertices, projected)
+}
+
+fn assemble_projected(
+    td: &TreeDecomposition,
+    num_vertices: u32,
+    mut projected: Vec<Option<TdBag>>,
+) -> Option<TreeDecomposition> {
+    let n = td.bags.len();
+    let non_empty: Vec<usize> = (0..n).filter(|&i| projected[i].is_some()).collect();
     if non_empty.is_empty() {
         return None;
     }
@@ -236,22 +284,13 @@ fn project_bags_where(
         }
     }
 
-    // Dropping vertices from a bag leaves the rest in the order they were in,
-    // so a bag that was in order needs neither a copy nor a sort here.
     let new_bags: Vec<TdBag> = non_empty
-        .iter()
-        .map(|&old_id| {
-            let vertices = std::mem::take(&mut projected[old_id]);
-            if td.bags[old_id].is_sorted() {
-                TdBag::already_sorted(vertices)
-            } else {
-                TdBag::new(vertices)
-            }
-        })
+        .into_iter()
+        .map(|old_id| projected[old_id].take().expect("filtered non-empty"))
         .collect();
 
     Some(TreeDecomposition::from_parts(
-        td.num_vertices,
+        num_vertices,
         new_bags,
         new_adj,
     ))

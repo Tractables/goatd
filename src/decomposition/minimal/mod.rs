@@ -296,6 +296,7 @@ fn decompose_adjacency(
     }
     let rank: &[u32] = &rank[..];
     let mut bags: Vec<Vec<u32>> = Vec::with_capacity(vertices);
+    let mut scratch_bag: Vec<u32> = Vec::new();
     for &vertex in selected.iter().rev() {
         let row = &adjacency[vertex as usize];
         crate::meter::charge(row.len() as u64);
@@ -306,15 +307,13 @@ fn decompose_adjacency(
         let later = |&neighbour: &u32| rank[neighbour as usize] > step;
         // The bag is the vertex and its later neighbours, and a row is
         // ascending, so writing the neighbours below the vertex, then the
-        // vertex, then the rest puts the bag in order as it is built. Its
-        // length is counted first, so the bag is allocated once at the size
-        // it reaches.
+        // vertex, then the rest puts the bag in order in one pass over `row`.
         let split = row.partition_point(|&neighbour| neighbour < vertex);
-        let mut bag = Vec::with_capacity(1 + row.iter().filter(|&n| later(n)).count());
-        bag.extend(row[..split].iter().copied().filter(later));
-        bag.push(vertex);
-        bag.extend(row[split..].iter().copied().filter(later));
-        bags.push(bag);
+        scratch_bag.clear();
+        scratch_bag.extend(row[..split].iter().copied().filter(later));
+        scratch_bag.push(vertex);
+        scratch_bag.extend(row[split..].iter().copied().filter(later));
+        bags.push(scratch_bag.as_slice().to_vec());
     }
     Some(build_td_from_ranked_bags(bags, rank))
 }

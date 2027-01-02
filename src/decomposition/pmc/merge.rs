@@ -224,7 +224,8 @@ impl Loop<'_> {
         let mut bags = answer.bags.clone();
         let mut held: FxHashSet<VertexSet> = bags.iter().cloned().collect();
         for bag in &side.bags {
-            if held.insert(bag.clone()) {
+            if !held.contains(bag) {
+                held.insert(bag.clone());
                 bags.push(bag.clone());
             }
         }
@@ -242,7 +243,8 @@ impl Loop<'_> {
                 {
                     break;
                 }
-                if held.insert(clique.clone()) {
+                if !held.contains(&clique) {
+                    held.insert(clique.clone());
                     stored += clique.len();
                     bags.push(clique);
                 }
@@ -332,10 +334,10 @@ impl Loop<'_> {
             }
             let across = self.adjacency.split(partner, scratch);
             let mut focus = None;
-            for (component, border) in across.components.iter().zip(&across.borders) {
-                let mut closed = component.clone();
-                closed.union_with(border);
-                if chosen.is_subset(&closed) {
+            for (component, border) in across.components.into_iter().zip(across.borders) {
+                if chosen.is_subset_of_union(&component, &border) {
+                    let mut closed = component;
+                    closed.union_with(&border);
                     closed.intersect_with(inside);
                     focus = Some(closed);
                     break;
@@ -440,7 +442,8 @@ impl Loop<'_> {
             let drawn = crate::decomposition::minimalize_at(drawn, &local, deadline);
             for bag in drawn.bags() {
                 let set = rows.set_of(bag.vertices());
-                if seen.insert(set.clone()) {
+                if !seen.contains(&set) {
+                    seen.insert(set.clone());
                     pooled.push(set);
                 }
             }
@@ -529,7 +532,9 @@ impl Loop<'_> {
         // The local graph is built as its own rows of words and read out as
         // edges once, so that filling a component's neighbourhood into a
         // clique costs a word per row rather than a pair at a time.
-        let mut rows = vec![0u64; words * size];
+        let mut rows = std::mem::take(&mut scratch.square);
+        rows.clear();
+        rows.resize(words * size, 0);
         for (index, &vertex) in order.iter().enumerate() {
             for (other, &next) in order.iter().enumerate().skip(index + 1) {
                 if self.adjacency.adjacent(vertex, next) {
@@ -538,7 +543,7 @@ impl Loop<'_> {
                 }
             }
         }
-        for border in borders(self.adjacency, &set, scratch) {
+        for border in self.adjacency.split_borders(&set, scratch) {
             add_border_clique(
                 &border,
                 &scratch.position,
@@ -560,21 +565,10 @@ impl Loop<'_> {
                 }
             }
         }
+        scratch.square = rows;
         let graph = Graph::new(size as u32, edges);
         Some((graph, order))
     }
-}
-
-/// The border of every component of `G − removed`. A component with no border
-/// — a part of a disconnected graph that `removed` does not touch — is left
-/// out.
-fn borders(adjacency: &Adjacency, removed: &VertexSet, scratch: &mut Scratch) -> Vec<VertexSet> {
-    adjacency
-        .split(removed, scratch)
-        .borders
-        .into_iter()
-        .filter(|border| !border.is_empty())
-        .collect()
 }
 
 /// Half of what is left, so the level above keeps the other half.
@@ -605,7 +599,7 @@ pub(super) fn is_potential_maximal_clique(
     for (index, &vertex) in candidate.iter().enumerate() {
         scratch.position[vertex as usize] = index as u32;
     }
-    let components = borders(adjacency, &set, scratch);
+    let components = adjacency.split_borders(&set, scratch);
     // The pairs of `K` some component's border holds together, a row of bits
     // per vertex of `K`, in the room the caller keeps for it.
     let words = size.div_ceil(64).max(1);

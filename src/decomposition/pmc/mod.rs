@@ -160,10 +160,11 @@ impl List {
     /// Take `bag` unless it is already there or a cap is reached. Returns
     /// whether the list grew.
     fn add(&mut self, bag: VertexSet) -> bool {
-        if self.full() || !self.held.insert(bag.clone()) {
+        if self.full() || self.held.contains(&bag) {
             return false;
         }
         self.stored += bag.len();
+        self.held.insert(bag.clone());
         self.bags.push(bag);
         true
     }
@@ -312,9 +313,10 @@ impl BagPool {
                     }
                     let bag = adjacency.set_of(source.bags()[index].vertices());
                     taken += 1;
-                    if !seen.insert(bag.clone()) {
+                    if seen.contains(&bag) {
                         continue;
                     }
+                    seen.insert(bag.clone());
                     stored += bag.len();
                     taken_in_all += 1;
                     bags[rank].push(bag);
