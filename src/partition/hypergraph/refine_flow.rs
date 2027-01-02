@@ -12,7 +12,8 @@ use std::collections::VecDeque;
 use super::initial::hyperedge_cut;
 use super::model::Hypergraph;
 use super::refine_fm::{FmScratch, localized_fm_pass, refine_level};
-use crate::partition::common::{BisectionStop, balance_bounds};
+use crate::partition::common::BisectionStop;
+use crate::partition::common::balance::balance_bounds;
 
 /// A directed flow network with residual arcs stored in adjacent pairs.
 /// `add_edge` creates both arcs together, so `edge ^ 1` is always the reverse

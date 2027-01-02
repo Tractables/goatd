@@ -8,7 +8,7 @@
 //! with identical pin sets become one with their weights summed.
 
 use super::model::{Hypergraph, merge_sorted_hyperedges};
-use crate::partition::common::{
+use crate::partition::common::multilevel::{
     coarse_vertex_weights, matching_order, record_match, select_best_neighbor, shrank_enough,
 };
 use crate::rng::Xorshift64;

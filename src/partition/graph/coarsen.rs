@@ -7,7 +7,7 @@
 //! kept by the caller, since uncoarsening needs it back.
 
 use super::csr::CsrGraph;
-use crate::partition::common::{
+use crate::partition::common::multilevel::{
     coarse_vertex_weights, matching_order, record_match, select_best_neighbor, shrank_enough,
 };
 use crate::rng::Xorshift64;

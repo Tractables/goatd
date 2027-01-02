@@ -17,9 +17,10 @@
 use std::time::Instant;
 
 use crate::partition::Bisection;
-use crate::partition::common::{
-    BisectionStop, MIN_COARSEN_SIZE, index_split, lift_to_fine, max_vcycles, project_to_coarse,
-    repair_bisection, tiny_bisection, validate_max_imbalance,
+use crate::partition::common::BisectionStop;
+use crate::partition::common::balance::{index_split, tiny_bisection, validate_max_imbalance};
+use crate::partition::common::multilevel::{
+    MIN_COARSEN_SIZE, MultilevelTarget, max_vcycles, multilevel_bisect_once,
 };
 use crate::rng::{Xorshift64, bisector_stream, restart_seed};
 use crate::{Error, Graph};
@@ -32,7 +33,7 @@ mod refine_fm;
 #[cfg(test)]
 mod tests;
 
-use coarsen::{CoarseningLevel, coarsen_one_level};
+use coarsen::coarsen_one_level;
 use csr::{CsrGraph, build_csr};
 use initial::{edge_cut, initial_partition};
 use refine_fm::{FmScratch, refine_finest_level, refine_level};
@@ -72,127 +73,51 @@ impl GraphBisectionConfig {
     }
 }
 
-/// One coarsen -> partition -> uncoarsen sweep; returns 0/1 per vertex of
-/// `graph`.
-///
-/// `part` is an existing partition of `graph` to improve rather than replace:
-/// it is projected down as the levels are built, coarsening is told to keep its
-/// two sides apart, and no initial partition is taken. That is the V-cycle
-/// (Karypis & Kumar 1998, Section 5.4).
-///
-/// A sweep `stop` cut short returns whatever the phase it was in had reached,
-/// which the caller discards.
-fn multilevel_pass(
-    graph: &CsrGraph,
-    part: Option<&[u8]>,
-    rng: &mut Xorshift64,
-    max_imbalance: f64,
-    scratch: &mut FmScratch,
-    stop: &mut BisectionStop,
-) -> Vec<u8> {
-    let n = graph.num_vertices();
-    // Pre-allocated once, reused across all levels: avoids O(L²) reallocation.
-    let mut count_scratch: Vec<[u32; 2]> = Vec::with_capacity(n);
-    let mut proj_scratch: Vec<u8> = Vec::with_capacity(n);
-    // Coarsening. Each level contracts matched pairs, so `levels` ends up
-    // ordered finest-first and `current` walks down to the coarsest graph.
-    let mut levels: Vec<CoarseningLevel> = Vec::new();
-    let mut current = graph;
-    // The caller's partition carried down the levels built so far. It is still
-    // the caller's fine partition that is projected, one level at a time, and
-    // not a partition the refinement produced — projecting a refined coarse
-    // partition instead degrades quality here. `project_to_coarse` clears its
-    // scratch and reads only the partition and the mapping, so extending this
-    // by a level gives what replaying every level from the fine partition gave.
-    let mut carried: Option<Vec<u8>> = part.map(<[u8]>::to_vec);
-    loop {
-        if stop.reached() {
-            return index_split(n);
-        }
-        if let Some(level) = coarsen_one_level(current, MIN_COARSEN_SIZE, rng, carried.as_deref()) {
-            levels.push(level);
-            let pushed = levels.last().expect("a level was just pushed");
-            if let Some(carried) = carried.as_mut() {
-                let nc = pushed.graph.num_vertices();
-                project_to_coarse(
-                    carried,
-                    &pushed.mapping,
-                    nc,
-                    &mut count_scratch,
-                    &mut proj_scratch,
-                );
-                std::mem::swap(carried, &mut proj_scratch);
-            }
-            current = &pushed.graph;
-        } else {
-            break;
-        }
+impl MultilevelTarget for CsrGraph {
+    type Scratch = FmScratch;
+
+    fn num_vertices(&self) -> usize {
+        CsrGraph::num_vertices(self)
     }
 
-    // Coarsest level: either the caller's partition projected the whole way
-    // down, or a fresh one grown here. This is the only point in the sweep
-    // where a partition is created rather than improved.
-    let mut coarse_part =
-        carried.unwrap_or_else(|| initial_partition(current, rng, max_imbalance, scratch, stop));
-
-    // Coarse edges carry the summed weight of everything contracted into them,
-    // so a move here is worth many fine edges and this is the cheapest place in
-    // the sweep to buy cut.
-    refine_level(current, &mut coarse_part, max_imbalance, scratch, stop);
-
-    // Uncoarsening. Each step hands every fine vertex its coarse vertex's side,
-    // then refines with the freedom the finer graph exposes; only the finest
-    // level pays for the localized passes on top.
-    let mut result_part = coarse_part;
-    for (li, level) in levels.iter().enumerate().rev() {
-        if stop.reached() {
-            break;
-        }
-        lift_to_fine(&result_part, &level.mapping, &mut proj_scratch);
-        std::mem::swap(&mut result_part, &mut proj_scratch);
-
-        let fine_graph = if li > 0 { &levels[li - 1].graph } else { graph };
-
-        if li == 0 {
-            refine_finest_level(fine_graph, &mut result_part, max_imbalance, scratch, stop);
-        } else {
-            refine_level(fine_graph, &mut result_part, max_imbalance, scratch, stop);
-        }
+    fn coarsen_one(&self, rng: &mut Xorshift64, part: Option<&[u8]>) -> Option<(Self, Vec<u32>)> {
+        coarsen_one_level(self, MIN_COARSEN_SIZE, rng, part)
+            .map(|level| (level.graph, level.mapping))
     }
 
-    repair_bisection(result_part, max_imbalance)
-}
-
-fn multilevel_graph_bisect_once(
-    graph: &CsrGraph,
-    rng: &mut Xorshift64,
-    max_imbalance: f64,
-    scratch: &mut FmScratch,
-    stop: &mut BisectionStop,
-) -> Option<Vec<u8>> {
-    let mut part = multilevel_pass(graph, None, rng, max_imbalance, scratch, stop);
-    if stop.stopped() {
-        return None;
+    fn initial_partition(
+        &self,
+        rng: &mut Xorshift64,
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) -> Vec<u8> {
+        initial_partition(self, rng, max_imbalance, scratch, stop)
     }
 
-    let num_vcycles = max_vcycles(graph.num_vertices());
-    // The first cycle that fails to improve ends the loop, so `num_vcycles` is
-    // a ceiling rather than a count.
-    for _ in 0..num_vcycles {
-        let old_cut = edge_cut(graph, &part);
-        let new_part = multilevel_pass(graph, Some(&part), rng, max_imbalance, scratch, stop);
-        if stop.stopped() {
-            break;
-        }
-        let new_cut = edge_cut(graph, &new_part);
-        if new_cut < old_cut {
-            part = new_part;
-        } else {
-            break;
-        }
+    fn refine_level(
+        &self,
+        part: &mut [u8],
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) {
+        refine_level(self, part, max_imbalance, scratch, stop);
     }
 
-    Some(part)
+    fn refine_finest_level(
+        &self,
+        part: &mut [u8],
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) {
+        refine_finest_level(self, part, max_imbalance, scratch, stop);
+    }
+
+    fn cut(&self, part: &[u8]) -> u64 {
+        edge_cut(self, part)
+    }
 }
 
 /// Multilevel 2-way bisection of a simple graph: one pass, refined by V-cycles.
@@ -252,8 +177,10 @@ pub(crate) fn multilevel_graph_bisect_until(
     let mut stop = BisectionStop::new(deadline);
 
     let mut rng = bisector_stream(restart_seed(config.seed, 0));
-    Ok(multilevel_graph_bisect_once(
+    let num_vcycles = max_vcycles(graph.num_vertices());
+    Ok(multilevel_bisect_once(
         &graph,
+        num_vcycles,
         &mut rng,
         config.max_imbalance,
         &mut scratch,

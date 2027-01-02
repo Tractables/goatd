@@ -1,7 +1,10 @@
-use crate::partition::common::{
-    FmBalance, GainBuckets, MoveLog, balance_bounds, fm_balance, index_split, lift_to_fine,
-    matching_order, max_side_weight, max_vcycles, project_to_coarse, random_bisection,
-    repair_bisection, select_move, select_region_move, shrank_enough, tiny_bisection,
+use crate::partition::common::balance::{
+    FmBalance, balance_bounds, fm_balance, index_split, max_side_weight, repair_bisection,
+    tiny_bisection,
+};
+use crate::partition::common::fm::{GainBuckets, MoveLog, select_move, select_region_move};
+use crate::partition::common::multilevel::{
+    lift_to_fine, matching_order, max_vcycles, project_to_coarse, random_bisection, shrank_enough,
 };
 use crate::rng::Xorshift64;
 

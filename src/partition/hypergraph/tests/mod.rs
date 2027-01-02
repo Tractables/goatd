@@ -233,7 +233,9 @@ fn a_used_scratch_decides_what_a_fresh_one_does() {
 fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     use std::time::{Duration, Instant};
 
-    use super::{multilevel_bisect_once, multilevel_pass};
+    use crate::partition::common::multilevel::{
+        max_vcycles, multilevel_bisect_once, multilevel_pass,
+    };
     use crate::rng::{bisector_stream, restart_seed};
 
     // 20x20 grid as a hypergraph of 2-pin and 3-pin nets (400 vertices).
@@ -275,11 +277,12 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     let _meter2 = crate::meter::arm(epoch2);
     crate::meter::charge(pre);
     let mut stop = BisectionStop::new(Some(epoch2 + Duration::from_millis(stop_ms)));
+    let num_vcycles = max_vcycles(hg.vertex_count);
     let kept = multilevel_bisect_once(
         &hg,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
-        1.0,
         &mut FmScratch::new(),
         &mut stop,
     );
@@ -290,9 +293,9 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     let mut immediate = BisectionStop::new(Some(epoch2));
     let aborted = multilevel_bisect_once(
         &hg,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
-        1.0,
         &mut FmScratch::new(),
         &mut immediate,
     );

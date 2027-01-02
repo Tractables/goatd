@@ -16,9 +16,9 @@ use std::collections::VecDeque;
 
 use super::model::Hypergraph;
 use super::refine_flow::FinestScratch;
-use crate::partition::common::{
-    BisectionStop, GainBuckets, MoveLog, fm_balance, select_move, select_region_move,
-};
+use crate::partition::common::BisectionStop;
+use crate::partition::common::balance::fm_balance;
+use crate::partition::common::fm::{GainBuckets, MoveLog, select_move, select_region_move};
 
 pub(super) struct FmScratch {
     gain: Vec<i64>,

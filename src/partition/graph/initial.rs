@@ -8,7 +8,8 @@
 
 use super::csr::CsrGraph;
 use super::refine_fm::{FmScratch, refine_level};
-use crate::partition::common::{BisectionStop, select_initial_partition};
+use crate::partition::common::BisectionStop;
+use crate::partition::common::multilevel::select_initial_partition;
 use crate::rng::Xorshift64;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
