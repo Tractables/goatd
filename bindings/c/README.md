@@ -138,6 +138,21 @@ only writes into. Nothing else the API returns is owned by the caller:
 `goatd_last_error_message()` belongs to goatd and lives until the next call on
 that thread.
 
+`GoatdDecomposition` reports `treewidth` (largest bag size minus one),
+`max_separator` (most vertices two adjacent bags share), and `bag_mass`
+(`log2` of the sum over bags of `2^(bag size)`, scaled by the largest bag so
+large bags do not overflow). The sum of all bag sizes (`total_bag_size`) is
+`td.bag_offsets[td.num_bags]`.
+
+`goatd_validate(num_vertices, edges, num_edges, &td)` checks any
+`GoatdDecomposition` — produced by `goatd_decompose` or built by the caller —
+for valid bag contents, an acyclic bag tree, vertex and edge coverage, and
+the running intersection property. It returns `GOATD_OK`,
+`GOATD_ERROR_INVALID_DECOMPOSITION` (with the first violation in
+`goatd_last_error_message()`), or `GOATD_ERROR_INVALID_INPUT` for malformed
+arrays. It reads only the arrays and ignores `treewidth`, `max_separator`,
+and `bag_mass`; caller-allocated arrays remain the caller's to free.
+
 An option the chosen order cannot act on, such as a step budget with an
 elimination order, is an error naming both. `refine` is refused after a
 portfolio with a `budget_ms`, which ends on a FlowCutter candidate of its own.

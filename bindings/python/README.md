@@ -41,6 +41,9 @@ graph = goatd.Graph(4, [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2)])
 td = goatd.decompose(graph, budget_ms=100)
 
 td.treewidth        # 2
+td.total_bag_size   # sum of bag sizes
+td.bag_mass         # log2(sum(2**len(bag)))
+td.max_separator    # largest intersection of two adjacent bags
 td.bags             # lists of graph vertices, one per bag
 td.edges            # pairs of positions in td.bags
 td.validate(graph)  # raises goatd.Error if td does not decompose graph
@@ -62,6 +65,12 @@ line's `--budget`. For the elimination orders and the portfolio `budget_ms` is
 a soft budget and a hard cutoff at twice it ends the construction, so such a
 call can take about `2 * budget_ms`, and `refine=True` gets its own
 `budget_ms` on top of that.
+
+`goatd.refine_with_flowcutter(td, graph, *, budget_ms=None)` re-cuts an
+existing `TreeDecomposition` along FlowCutter separators without running a
+full construction first. With `budget_ms` set, the pass is bounded and skips
+subgraphs over 100 000 vertices; without one, it runs to completion. It is
+anytime and returns a decomposition no worse in `(treewidth, total_bag_size)`.
 
 `goatd.Graph.from_gr` and `TreeDecomposition.from_td` read the PACE formats;
 `to_gr` and `to_td` write them.

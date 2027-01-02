@@ -10,10 +10,14 @@ Run the same checks as CI:
 
 ```sh
 cargo test --all-targets && cargo test --doc
+RUSTFLAGS="-C debug-assertions" cargo test --release --all-targets --locked
 cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 cargo fmt --check
 ```
+
+Running the release test suite with `-C debug-assertions` keeps the crate's
+internal invariant checks active at release speed.
 
 `bindings/python/`, `bindings/c/` and `bindings/wasm/` each declare an empty
 `[workspace]` table, so none of the above touches them. A change under any of
@@ -22,16 +26,22 @@ those directories additionally needs:
 ```sh
 cargo fmt --check --manifest-path bindings/python/Cargo.toml
 cargo clippy --manifest-path bindings/python/Cargo.toml --release --locked -- -D warnings
+pytest bindings/python/tests
 
 cargo fmt --check --manifest-path bindings/c/Cargo.toml
 cargo clippy --manifest-path bindings/c/Cargo.toml --release --all-targets -- -D warnings
 cargo test --manifest-path bindings/c/Cargo.toml --release
 
 cargo fmt --check --manifest-path bindings/wasm/Cargo.toml
+node --test bindings/wasm/tests/pace.cjs bindings/wasm/tests/render.cjs \
+            bindings/wasm/tests/worker.cjs bindings/wasm/tests/settings.cjs
 ```
 
-The wasm binding's clippy run needs the emscripten target, which
-`.github/workflows/wasm.yml` installs; the format check does not.
+`pytest bindings/python/tests` runs against an extension installed with
+`maturin develop`. The wasm binding's Rust unit tests run natively with
+`cargo test --release --manifest-path bindings/wasm/Cargo.toml --target <host>`,
+while `cargo clippy` and `node bindings/wasm/tests/smoke.cjs` need the
+Emscripten build that `.github/workflows/wasm.yml` produces.
 
 A change to `bindings/c/src/lib.rs` or `bindings/c/cbindgen.toml` also needs
 the committed header checked against cbindgen at the version
