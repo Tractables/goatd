@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::elimination::execution::DeadlinePacer;
+use crate::deadline::DeadlinePacer;
 use crate::elimination::graph::{EliminationGraph, bump_stamp};
 
 /// Scratch state for min-fill's fill-count computation, reused across calls

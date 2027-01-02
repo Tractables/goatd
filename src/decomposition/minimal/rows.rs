@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use super::witnesses::FillWitnesses;
 use super::{Adjacency, EdgeAction, Scratch, decompose_adjacency};
-use crate::deadline::expired;
-use crate::elimination::execution::DeadlinePacer;
+use crate::deadline::{DeadlinePacer, expired};
 use crate::{Graph, TreeDecomposition};
 
 /// A graph as one ascending neighbour list per vertex.

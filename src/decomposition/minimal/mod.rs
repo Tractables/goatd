@@ -26,9 +26,8 @@ use rows::Rows;
 use witnesses::{FillWitnesses, Known, NoWitnesses, RebuildWitnesses, Witnesses};
 
 use super::TreeDecomposition;
-use crate::deadline::{expired, remaining};
+use crate::deadline::{DeadlinePacer, expired, remaining};
 use crate::elimination::build_td::build_td_from_ranked_bags;
-use crate::elimination::execution::DeadlinePacer;
 use crate::elimination::minimal_triangulation::{Reach, cardinality_search};
 use crate::{Error, Graph};
 

@@ -23,9 +23,9 @@ use std::time::Instant;
 use super::bucket_map::{BucketMap, BucketStorage, uniform_sampling_mass};
 use super::fill_affected::FillAffected;
 use super::fill_count::FillScratch;
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 use crate::elimination::execution::{
-    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
+    Cutoff, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
 };
 use crate::elimination::graph::EliminationGraph;
 use crate::rng::search_stream;

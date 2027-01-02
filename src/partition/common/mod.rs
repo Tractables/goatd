@@ -37,8 +37,7 @@ mod tests;
 
 use std::time::Instant;
 
-use crate::deadline::expired;
-use crate::elimination::execution::DeadlinePacer;
+use crate::deadline::{DeadlinePacer, expired};
 
 /// The cutoff a bisection runs under, and the pacing of its clock reads.
 ///

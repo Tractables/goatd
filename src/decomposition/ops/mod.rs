@@ -13,7 +13,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{TdBag, TreeDecomposition};
 use crate::Error;
-use crate::graph::index_by_vertex;
 
 /// A decomposition rooted for a downward walk: what one breadth-first sweep
 /// over the bag tree leaves behind.
@@ -627,6 +626,15 @@ impl TreeDecomposition {
             local_to_original: sorted,
         })
     }
+}
+
+/// Map each vertex in `subset` to its position `0..subset.len()`.
+fn index_by_vertex(subset: &[u32]) -> FxHashMap<u32, u32> {
+    subset
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i as u32))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

@@ -162,5 +162,58 @@ pub(crate) fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(crate::meter::now())
 }
 
+/// Ceiling on the number of loop iterations between deadline reads, for a loop
+/// whose work the meter is not charged for.
+const DEADLINE_CHECK_STRIDE: u32 = 64;
+
+/// Work that may pass between deadline reads, in the units the meter charges:
+/// one millisecond's worth at the meter's rate.
+const DEADLINE_CHECK_UNITS: u64 = crate::meter::UNITS_PER_MS;
+
+/// Decides when a loop should read the deadline, from the work charged since
+/// the last read.
+///
+/// A count of iterations is the wrong interval where one iteration can cost
+/// orders of magnitude more than another. The work every operation charges
+/// [`crate::meter`] is already the library's own measure of cost, so the pacer
+/// asks for the clock once a millisecond's worth of it has been charged. The
+/// iteration count stays as a ceiling, so a loop that charges nothing still
+/// reads the clock every 64 steps.
+///
+/// Elimination, partitioning, and minimalization loops all pace themselves
+/// through this type so every search in the library reads the clock on the
+/// same rule.
+pub(crate) struct DeadlinePacer {
+    steps: u32,
+    mark: u64,
+}
+
+impl DeadlinePacer {
+    /// The first [`due`](Self::due) reads the clock, so a loop that finishes
+    /// inside one stride still honours a deadline that had already passed
+    /// when it started.
+    pub(crate) fn new() -> Self {
+        Self {
+            steps: DEADLINE_CHECK_STRIDE,
+            mark: crate::meter::units_spent(),
+        }
+    }
+
+    /// Count one iteration and report whether the deadline should be read.
+    #[inline]
+    pub(crate) fn due(&mut self) -> bool {
+        self.steps += 1;
+        let spent = crate::meter::units_spent();
+        if self.steps >= DEADLINE_CHECK_STRIDE
+            || spent.saturating_sub(self.mark) >= DEADLINE_CHECK_UNITS
+        {
+            self.steps = 0;
+            self.mark = spent;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests;

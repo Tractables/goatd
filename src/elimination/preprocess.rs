@@ -19,9 +19,9 @@
 
 use std::time::Instant;
 
-use super::execution::{DeadlinePacer, ElimSteps};
+use super::execution::ElimSteps;
 use super::graph::EliminationGraph;
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 
 /// The clock preprocessing runs against.
 ///

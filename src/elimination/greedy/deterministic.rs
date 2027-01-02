@@ -18,9 +18,9 @@
 use std::time::Instant;
 
 use super::{CHEAP_MODE_MAX_ACTIVE, ElimEntry};
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 use crate::elimination::execution::{
-    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
+    Cutoff, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
 };
 use crate::elimination::graph::EliminationGraph;
 

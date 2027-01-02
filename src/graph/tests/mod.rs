@@ -1,5 +1,5 @@
 use crate::Graph;
-use crate::graph::{LocalIds, NOT_IN_SET, canonical_edges, index_by_vertex};
+use crate::graph::{LocalIds, NOT_IN_SET};
 use crate::tests::td_fixture;
 
 /// Reference induced-edge restriction used to check [`Graph::induced_subgraph`]
@@ -15,7 +15,7 @@ fn induced_edges(edges: &[(u32, u32)], subset: &[u32], local: &mut LocalIds) -> 
             })
             .collect()
     });
-    canonical_edges(out)
+    td_fixture::canonical_edges(out)
 }
 
 #[test]
@@ -36,9 +36,6 @@ fn a_subset_restriction_uses_subset_order_as_the_local_numbering() {
         induced_edges(&edges, &subset, &mut local),
         vec![(0, 1), (0, 2), (1, 2)]
     );
-    assert_eq!(index_by_vertex(&subset)[&5], 0);
-    assert_eq!(index_by_vertex(&subset)[&2], 1);
-    assert_eq!(index_by_vertex(&subset)[&7], 2);
 }
 
 #[test]

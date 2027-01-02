@@ -17,11 +17,9 @@
 
 use std::time::Instant;
 
-use super::execution::{
-    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, eliminate_in_order, residual_edges,
-};
+use super::execution::{Cutoff, ElimExit, ElimSink, ElimStop, eliminate_in_order, residual_edges};
 use super::graph::EliminationGraph;
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 
 /// A vertex the search has already numbered. It takes no further part.
 const NUMBERED: u8 = 1;

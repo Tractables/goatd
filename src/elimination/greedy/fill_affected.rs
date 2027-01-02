@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::elimination::execution::DeadlinePacer;
+use crate::deadline::DeadlinePacer;
 use crate::elimination::graph::{EliminationGraph, PREFETCH_DISTANCE, PreparedFill, bump_stamp};
 use crate::prefetch::{prefetch, prefetching};
 

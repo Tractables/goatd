@@ -281,26 +281,6 @@ impl CanonicalEdges {
     }
 }
 
-/// Put an edge list in the form [`Graph::edges`] describes.
-#[cfg(test)]
-pub(crate) fn canonical_edges(edges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    let mut canonical = CanonicalEdges::with_capacity(edges.len());
-    for (u, v) in edges {
-        canonical.push(u, v);
-    }
-    canonical.finish()
-}
-
-/// The map `subset[i] -> i`, for a caller that keeps the map itself rather
-/// than renumbering one list through [`LocalIds`].
-pub(crate) fn index_by_vertex(subset: &[u32]) -> FxHashMap<u32, u32> {
-    subset
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (v, i as u32))
-        .collect()
-}
-
 /// The entry for a vertex that is not in the set currently marked.
 pub(crate) const NOT_IN_SET: u32 = u32::MAX;
 

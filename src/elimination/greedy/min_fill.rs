@@ -25,8 +25,8 @@ use super::ElimEntry;
 use super::deterministic::{AfterElim, ElimPolicy, Seeded, eliminate_greedy};
 use super::fill_affected::{FillAffected, WeightedElim};
 use super::fill_count::FillScratch;
-use crate::deadline::expired;
-use crate::elimination::execution::{DeadlinePacer, ElimExit, ElimSink, ElimStop};
+use crate::deadline::{DeadlinePacer, expired};
+use crate::elimination::execution::{ElimExit, ElimSink, ElimStop};
 use crate::elimination::graph::EliminationGraph;
 
 /// Heap entry ordered by fill or fill/degree, then degree and salt.
