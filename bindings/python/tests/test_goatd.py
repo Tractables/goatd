@@ -141,12 +141,42 @@ def test_refinement():
     check(td, graph)
     again = goatd.refine_with_flowcutter(td, graph, budget_ms=500)
     check(again, graph)
-    # A portfolio without a budget runs no FlowCutter candidate of its own,
-    # so the pass still has cuts to look for after it.
+    # A portfolio without a budget, or with a hard window under 50 ms
+    # (`budget_ms < 25`), runs no FlowCutter candidate of its own, so refine
+    # is still allowed.
     small = goatd.Graph(*CHORDED_CYCLE)
     check(goatd.decompose(small, order="portfolio", refine=True), small)
+    check(goatd.decompose(small, order="portfolio", budget_ms=10, refine=True), small)
+    check(goatd.decompose(small, order="portfolio", budget_ms=24, refine=True), small)
+    with pytest.raises(ValueError, match="refine"):
+        goatd.decompose(small, order="portfolio", budget_ms=25, refine=True)
     with pytest.raises(ValueError, match="budget_ms"):
         goatd.refine_with_flowcutter(td, graph, budget_ms=0)
+
+
+def test_refine_with_flowcutter_rejects_mismatched_graph():
+    chorded = goatd.Graph(*CHORDED_CYCLE)
+    td = goatd.TreeDecomposition(chorded, [[0, 1, 2], [0, 2, 3]], [(0, 1)])
+    k4 = goatd.Graph(4, CHORDED_CYCLE[1] + [(1, 3)])
+    with pytest.raises(goatd.Error):
+        goatd.refine_with_flowcutter(td, k4, budget_ms=200)
+
+    k3 = goatd.Graph(3, [(0, 1), (1, 2), (0, 2)])
+    with pytest.raises(goatd.Error):
+        goatd.refine_with_flowcutter(td, k3, budget_ms=200)
+
+
+def test_graph_canonicalizes_self_loops_orientation_and_duplicates():
+    graph = goatd.Graph(4, [(2, 1), (1, 1), (1, 2), (3, 0), (0, 3), (0, 0)])
+    assert graph.num_vertices == 4
+    assert graph.edges == [(0, 3), (1, 2)]
+
+
+def test_repr():
+    graph = goatd.Graph(*CHORDED_CYCLE)
+    assert repr(graph) == "<goatd.Graph: 4 vertices, 5 edges>"
+    td = goatd.TreeDecomposition(graph, [[0, 1, 2], [0, 2, 3]], [(0, 1)])
+    assert repr(td) == "<goatd.TreeDecomposition: 2 bags, width 2>"
 
 
 def test_weighted_ties():

@@ -578,6 +578,127 @@ fn the_version_is_the_package_version() {
     assert_eq!(version.to_str().expect("ascii"), env!("CARGO_PKG_VERSION"));
 }
 
+#[test]
+fn flowcutter_size_guard_maps_to_too_large() {
+    let mut fc = options(GOATD_ORDER_FLOWCUTTER);
+    fc.steps = 1_000;
+    let mut td = GoatdDecomposition::empty();
+    let status =
+        unsafe { goatd_decompose(100_001, std::ptr::null(), 0, &raw const fc, &raw mut td) };
+    assert_eq!(status, GOATD_ERROR_TOO_LARGE, "{}", last_error());
+    assert!(last_error().contains("100001"), "{}", last_error());
+}
+
+#[test]
+fn overflowing_pair_counts_are_rejected() {
+    let edges = PATH_EDGES;
+    let mut td = GoatdDecomposition::empty();
+    let defaults = goatd_options_default();
+    let status = unsafe {
+        goatd_decompose(
+            4,
+            edges.as_ptr(),
+            usize::MAX,
+            &raw const defaults,
+            &raw mut td,
+        )
+    };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("endpoint pairs"), "{}", last_error());
+
+    let tree_edges = [0usize, 1];
+    let overflow_tree = GoatdDecomposition {
+        num_tree_edges: usize::MAX,
+        tree_edges: tree_edges.as_ptr(),
+        ..GoatdDecomposition::empty()
+    };
+    let status = unsafe { goatd_validate(0, std::ptr::null(), 0, &raw const overflow_tree) };
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT, "{}", last_error());
+    assert!(last_error().contains("num_tree_edges"), "{}", last_error());
+}
+
+#[test]
+fn guard_catches_panics_and_sanitizes_embedded_nuls() {
+    let status = guard(|| std::panic::panic_any("static boom"));
+    assert_eq!(status, GOATD_ERROR_PANIC);
+    assert_eq!(last_error(), "goatd panicked: static boom");
+
+    let status = guard(|| std::panic::panic_any(String::from("owned boom")));
+    assert_eq!(status, GOATD_ERROR_PANIC);
+    assert_eq!(last_error(), "goatd panicked: owned boom");
+
+    let status = guard(|| std::panic::panic_any(42u32));
+    assert_eq!(status, GOATD_ERROR_PANIC);
+    assert_eq!(last_error(), "goatd panicked");
+
+    let status = guard(|| Err(Error::InvalidInput("left\0right".to_owned())));
+    assert_eq!(status, GOATD_ERROR_INVALID_INPUT);
+    assert_eq!(last_error(), "left right");
+}
+
+#[test]
+fn nested_dissection_and_flowcutter_run_end_to_end() {
+    // 4-cycle with one chord: treewidth 2.
+    const CHORDED_EDGES: [u32; 10] = [0, 1, 1, 2, 2, 3, 3, 0, 0, 2];
+
+    let mut nd = options(GOATD_ORDER_NESTED_DISSECTION);
+    nd.seed = 7;
+    let mut td = GoatdDecomposition::empty();
+    let status =
+        unsafe { goatd_decompose(4, CHORDED_EDGES.as_ptr(), 5, &raw const nd, &raw mut td) };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.treewidth, 2);
+    assert_eq!(
+        unsafe { goatd_validate(4, CHORDED_EDGES.as_ptr(), 5, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+
+    let mut fc_steps = options(GOATD_ORDER_FLOWCUTTER);
+    fc_steps.steps = 1_000;
+    let status = unsafe {
+        goatd_decompose(
+            4,
+            CHORDED_EDGES.as_ptr(),
+            5,
+            &raw const fc_steps,
+            &raw mut td,
+        )
+    };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.treewidth, 2);
+    assert_eq!(
+        unsafe { goatd_validate(4, CHORDED_EDGES.as_ptr(), 5, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+
+    let mut fc_timed = options(GOATD_ORDER_FLOWCUTTER);
+    fc_timed.budget_ms = 200;
+    let status = unsafe {
+        goatd_decompose(
+            4,
+            CHORDED_EDGES.as_ptr(),
+            5,
+            &raw const fc_timed,
+            &raw mut td,
+        )
+    };
+    assert_eq!(status, GOATD_OK, "{}", last_error());
+    assert_eq!(td.treewidth, 2);
+    assert_eq!(
+        unsafe { goatd_validate(4, CHORDED_EDGES.as_ptr(), 5, &raw const td) },
+        GOATD_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { goatd_decomposition_free(&raw mut td) };
+}
+
 fn last_error() -> String {
     unsafe { std::ffi::CStr::from_ptr(goatd_last_error_message()) }
         .to_str()
