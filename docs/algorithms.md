@@ -5,7 +5,8 @@ chosen order, by nested dissection over a multilevel bisector, and by
 FlowCutter's flow-based separators. The portfolio runs them under one budget,
 keeps the narrowest result, and spends what is left of the budget improving
 it. This page says what each construction does and where it departs from the
-published method. The API is on [docs.rs](https://docs.rs/goatd).
+published method. Benchmark results are in [Evaluation](evaluation.md), and the
+API is on [docs.rs](https://docs.rs/goatd).
 
 ## Preprocessing
 
