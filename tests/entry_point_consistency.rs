@@ -14,24 +14,11 @@ use goatd::portfolio::{
     self, CandidateOutcome, PortfolioConfig, candidates, candidates_traced, decompose_traced,
 };
 
-#[path = "sweep/common.rs"]
 mod common;
+#[path = "sweep/common.rs"]
+mod sweep_common;
 
-fn grid(rows: u32, cols: u32) -> Graph {
-    let mut edges = Vec::new();
-    for r in 0..rows {
-        for c in 0..cols {
-            let v = r * cols + c;
-            if c + 1 < cols {
-                edges.push((v, v + 1));
-            }
-            if r + 1 < rows {
-                edges.push((v, v + cols));
-            }
-        }
-    }
-    Graph::new(rows * cols, edges)
-}
+use common::rect_grid as grid;
 
 fn bipartite_fixture() -> Graph {
     // A small bipartite graph (6 x 8) with regular-enough degrees so the
@@ -68,9 +55,9 @@ fn irregular_bipartite_fixture() -> Graph {
 
 #[test]
 fn unbudgeted_runs_agree_across_entry_points() {
-    let mut rng = common::Rng(0x5eed_1212_000b);
+    let mut rng = sweep_common::Rng(0x5eed_1212_000b);
     for round in 0..120 {
-        let graph = common::random_graph(&mut rng, 25);
+        let graph = sweep_common::random_graph(&mut rng, 25);
         let n = graph.num_vertices() as usize;
         let seed = rng.below(1000);
         let weights: Vec<u32> = (0..n).map(|_| rng.below(5) as u32).collect();
@@ -135,13 +122,13 @@ fn unbudgeted_runs_agree_across_entry_points() {
 
 #[test]
 fn metered_budgeted_runs_agree_across_entry_points() {
-    let mut rng = common::Rng(0x5eed_b0d6_e701);
+    let mut rng = sweep_common::Rng(0x5eed_b0d6_e701);
     let cases = [
         ("grid_4x4", grid(4, 4), 10u64),
         ("grid_4x4", grid(4, 4), 50),
         ("bipartite_6x8", bipartite_fixture(), 10),
         ("irregular_bipartite", irregular_bipartite_fixture(), 500),
-        ("random_16", common::random_graph(&mut rng, 16), 10),
+        ("random_16", sweep_common::random_graph(&mut rng, 16), 10),
     ];
     let epoch = Instant::now();
 

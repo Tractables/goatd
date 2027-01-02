@@ -233,7 +233,9 @@ fn a_used_scratch_decides_what_a_fresh_one_does() {
 fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     use std::time::{Duration, Instant};
 
-    use super::{multilevel_bisect_once, multilevel_pass};
+    use crate::partition::common::multilevel::{
+        max_vcycles, multilevel_bisect_once, multilevel_pass,
+    };
     use crate::rng::{bisector_stream, restart_seed};
 
     // 20x20 grid as a hypergraph of 2-pin and 3-pin nets (400 vertices).
@@ -275,11 +277,12 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     let _meter2 = crate::meter::arm(epoch2);
     crate::meter::charge(pre);
     let mut stop = BisectionStop::new(Some(epoch2 + Duration::from_millis(stop_ms)));
+    let num_vcycles = max_vcycles(hg.vertex_count);
     let kept = multilevel_bisect_once(
         &hg,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
-        1.0,
         &mut FmScratch::new(),
         &mut stop,
     );
@@ -290,12 +293,159 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     let mut immediate = BisectionStop::new(Some(epoch2));
     let aborted = multilevel_bisect_once(
         &hg,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
-        1.0,
         &mut FmScratch::new(),
         &mut immediate,
     );
     assert!(immediate.stopped());
     assert_eq!(aborted, None);
+}
+
+#[test]
+fn flow_refine_improves_cut_by_relocating_a_corridor_vertex() {
+    // Vertex 4 sits on side 0 while all three of its heavy hyperedges connect
+    // it to side 1. Max-flow saturates source -> 4 (capacity 1), proposing
+    // 4 -> side 1 and dropping the cut from 15 to 0.
+    let hg = Hypergraph::from_hyperedges(
+        10,
+        &[
+            vec![4, 5, 6],
+            vec![4, 7, 8],
+            vec![4, 9],
+            vec![0, 1, 2],
+            vec![2, 3],
+        ],
+        Some(&[5, 5, 5, 1, 1]),
+    );
+    let mut part = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    assert_eq!(hyperedge_cut(&hg, &part), 15);
+
+    let improved = flow_refine(
+        &hg,
+        &mut part,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    );
+    assert!(improved);
+    assert_eq!(part, vec![0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(hyperedge_cut(&hg, &part), 0);
+}
+
+#[test]
+fn flow_refine_rolls_back_moves_that_do_not_reduce_cut() {
+    // The corridor network sees only the cut hyperedge [4, 5] (weight 2), so
+    // it proposes moving vertex 4 to side 1. When the uncut side-0 hyperedge
+    // [0, 1, 4] has weight 5, adopting the move raises the cut from 2 to 5,
+    // so flow_refine must roll the partition back unchanged.
+    let hg_worse = Hypergraph::from_hyperedges(10, &[vec![4, 5], vec![0, 1, 4]], Some(&[2, 5]));
+    let before = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    let mut part = before.clone();
+
+    let improved = flow_refine(
+        &hg_worse,
+        &mut part,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    );
+    assert!(!improved);
+    assert_eq!(part, before);
+    assert_eq!(hyperedge_cut(&hg_worse, &part), 2);
+
+    // Same corridor topology with weight 1 on [0, 1, 4]: the exact same
+    // proposal lowers the cut from 2 to 1 and is adopted, confirming the
+    // rollback branch ran above rather than an empty proposal.
+    let hg_better = Hypergraph::from_hyperedges(10, &[vec![4, 5], vec![0, 1, 4]], Some(&[2, 1]));
+    let mut part_better = before;
+    assert!(flow_refine(
+        &hg_better,
+        &mut part_better,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    ));
+    assert_eq!(part_better, vec![0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(hyperedge_cut(&hg_better, &part_better), 1);
+}
+
+#[test]
+fn flow_refine_filters_moves_by_balance_window() {
+    // Two disjoint cut edges [3, 5] and [4, 6] of weight 5: max-flow proposes
+    // moving both 3 and 4 to side 1.
+    let hg = Hypergraph::from_hyperedges(10, &[vec![3, 5], vec![4, 6]], Some(&[5, 5]));
+    let start = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+
+    // Exact balance (max_imbalance = 0.0 -> [5, 5]) rejects both moves.
+    let mut strict = start.clone();
+    assert!(!flow_refine(
+        &hg,
+        &mut strict,
+        0.0,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    ));
+    assert_eq!(strict, start);
+
+    // max_imbalance = 0.1 allows [4, 6]: admits vertex 3 (first in sorted
+    // corridor order), then filters out vertex 4 to stay within the window.
+    let mut tight = start;
+    assert!(flow_refine(
+        &hg,
+        &mut tight,
+        0.1,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    ));
+    assert_eq!(tight, vec![0, 0, 0, 1, 0, 1, 1, 1, 1, 1]);
+    assert_eq!(hyperedge_cut(&hg, &tight), 5);
+}
+
+#[test]
+fn flow_refine_honors_bisection_stop_without_worsening_cut() {
+    use std::time::{Duration, Instant};
+
+    use crate::partition::common::balance::balance_bounds;
+
+    // Expired stop aborts FlowNetwork::max_flow before any augmentation.
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let mut network = FlowNetwork::new(4);
+    network.add_edge(0, 1, 2);
+    network.add_edge(1, 3, 2);
+    network.add_edge(0, 2, 1);
+    network.add_edge(2, 3, 1);
+    let mut source_side = vec![false; 4];
+    let mut expired_stop = BisectionStop::new(Some(epoch));
+    let flow = network.max_flow(0, 3, &mut source_side, &mut expired_stop);
+    assert!(expired_stop.stopped());
+    assert_eq!(flow, 0);
+
+    // Inside flow_refine, pre-charge so corridor construction pushes the work
+    // meter past the deadline right before max_flow's augmentation loop.
+    let hg = Hypergraph::from_hyperedges(
+        10,
+        &[
+            vec![4, 5, 6],
+            vec![4, 7, 8],
+            vec![4, 9],
+            vec![0, 1, 2],
+            vec![2, 3],
+        ],
+        Some(&[5, 5, 5, 1, 1]),
+    );
+    let mut part = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    let old_cut = hyperedge_cut(&hg, &part);
+    crate::meter::charge(crate::meter::UNITS_PER_MS - 10);
+    let mut stop = BisectionStop::new(Some(epoch + Duration::from_millis(1)));
+    let _ = flow_refine(&hg, &mut part, 0.2, &mut FmScratch::new(), &mut stop);
+    assert!(stop.stopped());
+    assert!(hyperedge_cut(&hg, &part) <= old_cut);
+    let (min_w, max_w) = balance_bounds(&hg.vertex_weights, 0.2);
+    let side0 = part.iter().filter(|&&side| side == 0).count() as u32;
+    let side1 = part.len() as u32 - side0;
+    assert!((min_w..=max_w).contains(&side0));
+    assert!((min_w..=max_w).contains(&side1));
 }

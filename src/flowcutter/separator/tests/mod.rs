@@ -2,6 +2,7 @@
 //! inside `decompose`.
 
 mod cutter;
+mod graph;
 mod separator;
 
 use super::{MAX_EXPANDED_BASE, select_random_st_pair, validate_graph_size};

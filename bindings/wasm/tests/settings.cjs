@@ -43,61 +43,6 @@ test('readUnsignedField retains endpoints, treats cleared optional fields as zer
   }
 });
 
-test('summarise clamps empty-graph width at 0 instead of -1', () => {
-  const empty = app.parseTd('s td 1 0 0\nb 1\n');
-  assert.equal(empty.error, undefined);
-  const html = app.summarise(empty.header, 0.4);
-  assert.match(html, /<b>0<\/b>width/);
-  assert.doesNotMatch(html, /-1/);
-
-  const single = app.parseTd('s td 1 1 1\nb 1 1\n');
-  assert.match(app.summarise(single.header, 2), /<b>0<\/b>width/);
-
-  const small = app.parseTd('s td 2 3 4\nb 1 1 2 3\nb 2 2 3 4\n1 2\n');
-  assert.match(app.summarise(small.header, 12), /<b>2<\/b>width/);
-});
-
-test('layoutTree handles a 15,000-node path bag tree without stack overflow', () => {
-  const count = 15000;
-  const bags = new Map();
-  const edges = [];
-  bags.set(1, [1, 2]);
-  for (let i = 2; i <= count; i++) {
-    bags.set(i, [i]);
-    edges.push([i - 1, i]);
-  }
-  const tree = app.layoutTree(bags, edges);
-  assert.equal(tree.nodes.size, count);
-  assert.equal(tree.largest, 2);
-  assert.equal(tree.nodes.get(1).y, 0);
-  assert.equal(tree.nodes.get(count).y, (count - 1) * 48);
-  assert.equal(tree.height, (count - 1) * 48 + 24);
-  assert.ok(tree.width > 0 && Number.isFinite(tree.nodes.get(count).x));
-});
-
-test('layoutTree centres branching trees and separates disconnected components', () => {
-  const bags = new Map([
-    [1, [1, 2, 3]],
-    [2, [1, 2]],
-    [3, [2, 3]],
-    [4, [1]],
-    [5, [2]],
-    [6, [9]],
-  ]);
-  const edges = [[1, 2], [1, 3], [2, 4], [2, 5]];
-  const tree = app.layoutTree(bags, edges);
-  assert.equal(tree.nodes.get(1).y, 0);
-  assert.equal(tree.nodes.get(2).y, 48);
-  assert.equal(tree.nodes.get(3).y, 48);
-  assert.equal(tree.nodes.get(4).y, 96);
-  assert.equal(tree.nodes.get(5).y, 96);
-  assert.equal(tree.nodes.get(6).y, 0);
-  assert.ok(tree.nodes.get(4).x < tree.nodes.get(5).x);
-  assert.ok(tree.nodes.get(2).x < tree.nodes.get(3).x);
-  assert.ok(tree.nodes.get(6).x > tree.nodes.get(3).x);
-  assert.equal(tree.height, 96 + 24);
-});
-
 function makeClassList() {
   const set = new Set();
   return {
@@ -210,6 +155,8 @@ function mountPage(search = '') {
   });
 
   vm.runInContext(fs.readFileSync(path.join(root, 'runtime.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(root, 'pace.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(root, 'render.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   return { elements, workers, timers };
 }

@@ -62,7 +62,7 @@ impl Stage {
     /// produced one is represented in the bags the recombination reads however
     /// wide it came out: what the search needs from a candidate is a tree
     /// shaped differently from the others, and the stages are what differ.
-    pub(crate) fn slot(self) -> u32 {
+    pub(super) fn slot(self) -> u32 {
         match self {
             Stage::MinFill => 0,
             Stage::RelativeFill => 15,
@@ -174,11 +174,12 @@ pub enum CandidateOutcome {
     /// run. A candidate that did complete a decomposition reports
     /// [`CandidateOutcome::Produced`] whichever cutoff stopped it.
     DeadlineReached,
-    /// A candidate the portfolio did not start, and so has no result for. The
-    /// nested-dissection slot reports this on a residual in the middle band
-    /// (see [`PortfolioConfig`](crate::portfolio::PortfolioConfig)): at that
-    /// size its first bisection spends the whole window the slot has, and a
-    /// bisection the deadline stops leaves the level nothing to split.
+    /// A candidate the portfolio did not start, and so has no result for.
+    ///
+    /// Reported by [`Stage::NestedDissection`] on an admitted residual (where
+    /// one bisection level can exhaust the window), and by
+    /// [`Stage::BipartiteLift`] when its edge-factor, work-rate, or side-size
+    /// gates decline the graph before building a projection.
     NotStarted,
     /// A weighted stage the budget rule did not start: what one more stage was
     /// projected to cost did not fit in what the stages may spend, so the
@@ -190,7 +191,7 @@ pub enum CandidateOutcome {
         /// What the stages that ran have spent between them.
         spent: Duration,
         /// What the stages may spend between them: the reserve fraction of what
-        /// the soft budget had left when the plain pass finished.
+        /// the restart deadline had left when the plain pass finished.
         allowance: Duration,
     },
     /// The ordinary restarts stopped because they had stalled: the last one to

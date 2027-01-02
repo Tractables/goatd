@@ -421,13 +421,10 @@ unsafe fn tie_weights(options: &GoatdOptions) -> Result<Option<&[u32]>, Error> {
     .map(Some)
 }
 
-/// The construction's budget, which the struct leaves unset as 0.
 fn construction_budget(options: &GoatdOptions) -> Option<Duration> {
     (options.budget_ms != 0).then(|| Duration::from_millis(options.budget_ms))
 }
 
-/// Reject the option combinations that cannot mean anything for the chosen
-/// order, naming the field and the orders that accept it.
 fn check_options(options: &GoatdOptions) -> Result<(), Error> {
     let order = match options.order {
         GOATD_ORDER_MIN_FILL => "GOATD_ORDER_MIN_FILL",
@@ -484,9 +481,6 @@ fn check_options(options: &GoatdOptions) -> Result<(), Error> {
         }
     }
     if options.refine && options.order == GOATD_ORDER_PORTFOLIO {
-        // What settles it is whether the portfolio's schedule ends on its own
-        // FlowCutter candidate, so ask the configuration that will run rather
-        // than read the budget a second time here.
         let config = PortfolioConfig::standalone(construction_budget(options));
         if config.runs_flowcutter_candidate() {
             return Err(invalid(
@@ -507,7 +501,6 @@ fn construct(
     let budget = construction_budget(options);
     let td = match options.order {
         GOATD_ORDER_MIN_FILL | GOATD_ORDER_MIN_DEGREE => {
-            // Sampling without caller weights gives every vertex the same one.
             let uniform = match (options.sample_ties, weights) {
                 (true, None) => vec![1; graph.num_vertices() as usize],
                 _ => Vec::new(),
@@ -527,7 +520,6 @@ fn construct(
             eliminate(graph, Order::NestedDissection, options.seed, budget)?
         }
         GOATD_ORDER_FLOWCUTTER => {
-            // Validation above has left exactly one of the two set.
             let steps = (options.steps != 0).then_some(options.steps);
             flowcutter(graph, Budget::standalone(budget, steps))?
         }
@@ -537,10 +529,9 @@ fn construct(
     if !options.refine {
         return Ok(td);
     }
-    // The budget is a deadline per phase, as the header says it is for every
-    // phase it lists. Giving the pass what the construction left of one shared
-    // budget made it a no-op on every graph the construction did not finish
-    // early, which is the graph it is wanted on.
+    // Refinement gets its own budget rather than the remainder of
+    // construction's, so a construction that spends its whole budget still runs
+    // the pass.
     refine_with_flowcutter(td, graph, budget)
 }
 
@@ -654,7 +645,6 @@ unsafe fn unflatten(
     Ok((bags, tree_edges))
 }
 
-/// Hand an array to the caller. `goatd_decomposition_free` takes it back.
 fn release<T>(values: Vec<T>) -> *const T {
     Box::into_raw(values.into_boxed_slice()) as *const T
 }

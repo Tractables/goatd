@@ -75,15 +75,15 @@ jobs:
           set -eux
           out=target/wasm32-unknown-emscripten/release
           mkdir -p site
-          cp index.html styles.css app.js worker.js runtime.js logo.png mcc2025-track1-093.gr "$out/goatd.js" "$out/goatd.wasm" site/
+          cp index.html styles.css runtime.js pace.js render.js app.js worker.js logo.png mcc2025-track1-093.gr "$out/goatd.js" "$out/goatd.wasm" site/
           # Stamped with the commit, a new page never runs with an older
           # file a browser still holds (see app.js).
-          sed -i "s|href=\"styles.css\"|href=\"styles.css?v=${GITHUB_SHA::8}\"|; s|src=\"runtime.js\"|src=\"runtime.js?v=${GITHUB_SHA::8}\"|; s|src=\"app.js\"|src=\"app.js?v=${GITHUB_SHA::8}\"|" site/index.html
-          test "$(grep -c "?v=${GITHUB_SHA::8}" site/index.html)" = 3
+          sed -i "s|href=\"styles.css\"|href=\"styles.css?v=${GITHUB_SHA::8}\"|; s|src=\"runtime.js\"|src=\"runtime.js?v=${GITHUB_SHA::8}\"|; s|src=\"pace.js\"|src=\"pace.js?v=${GITHUB_SHA::8}\"|; s|src=\"render.js\"|src=\"render.js?v=${GITHUB_SHA::8}\"|; s|src=\"app.js\"|src=\"app.js?v=${GITHUB_SHA::8}\"|" site/index.html
+          test "$(grep -c "?v=${GITHUB_SHA::8}" site/index.html)" = 5
           ls -l site
 
       - name: Test the browser runtime
-        run: node --test bindings/wasm/tests/worker.cjs bindings/wasm/tests/settings.cjs
+        run: node --test bindings/wasm/tests/pace.cjs bindings/wasm/tests/render.cjs bindings/wasm/tests/worker.cjs bindings/wasm/tests/settings.cjs
 
       - name: Decompose graphs with the built module
         working-directory: bindings/wasm
@@ -92,6 +92,12 @@ jobs:
       - name: Check formatting
         working-directory: bindings/wasm
         run: cargo fmt --check
+
+      - name: Test the wasm binding entry points
+        working-directory: bindings/wasm
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo test --release --target "$host"
 
       - name: Lint
         working-directory: bindings/wasm

@@ -1,5 +1,22 @@
 use crate::Graph;
-use crate::graph::{LocalIds, index_by_vertex, induced_edges};
+use crate::graph::{LocalIds, NOT_IN_SET};
+use crate::tests::td_fixture;
+
+/// Reference induced-edge restriction used to check [`Graph::induced_subgraph`]
+/// output and meter parity.
+fn induced_edges(edges: &[(u32, u32)], subset: &[u32], local: &mut LocalIds) -> Vec<(u32, u32)> {
+    crate::meter::charge(edges.len() as u64);
+    let out: Vec<(u32, u32)> = local.marking(subset, |position| {
+        edges
+            .iter()
+            .filter_map(|&(u, v)| {
+                let (lu, lv) = (position[u as usize], position[v as usize]);
+                (lu != NOT_IN_SET && lv != NOT_IN_SET).then_some((lu, lv))
+            })
+            .collect()
+    });
+    td_fixture::canonical_edges(out)
+}
 
 #[test]
 fn graph_new_canonicalizes_orientation_duplicates_order_and_self_loops() {
@@ -19,9 +36,6 @@ fn a_subset_restriction_uses_subset_order_as_the_local_numbering() {
         induced_edges(&edges, &subset, &mut local),
         vec![(0, 1), (0, 2), (1, 2)]
     );
-    assert_eq!(index_by_vertex(&subset)[&5], 0);
-    assert_eq!(index_by_vertex(&subset)[&2], 1);
-    assert_eq!(index_by_vertex(&subset)[&7], 2);
 }
 
 #[test]
@@ -96,27 +110,16 @@ fn graph_try_new_handles_sorted_reversed_duplicates_self_loops_and_oob() {
 fn induced_subgraph_matches_reference_and_meter_across_dense_and_sparse_paths() {
     use crate::meter;
 
-    fn grid_edges(rows: u32, cols: u32, offset: u32) -> Vec<(u32, u32)> {
-        let mut edges = Vec::new();
-        for r in 0..rows {
-            for c in 0..cols {
-                let u = offset + r * cols + c;
-                if c + 1 < cols {
-                    edges.push((u, u + 1));
-                }
-                if r + 1 < rows {
-                    edges.push((u, u + cols));
-                }
-            }
-        }
-        edges
-    }
+    let offset_grid = |rows: u32, cols: u32, offset: u32| {
+        td_fixture::grid_edges(rows, cols)
+            .into_iter()
+            .map(move |(u, v)| (u + offset, v + offset))
+    };
 
     let big = Graph::new(
         5000,
-        grid_edges(10, 10, 0)
-            .into_iter()
-            .chain(grid_edges(20, 20, 2000))
+        offset_grid(10, 10, 0)
+            .chain(offset_grid(20, 20, 2000))
             .chain((4900..4999).map(|v| (v, v + 1)))
             .chain([(0, 4999), (50, 2050)]),
     );
@@ -159,7 +162,7 @@ fn induced_subgraph_matches_reference_and_meter_across_dense_and_sparse_paths() 
     }
 
     // Also exercise the V <= 4096 dense path directly with sorted and unsorted subsets.
-    let small = Graph::new(20, grid_edges(4, 5, 0));
+    let small = Graph::new(20, td_fixture::grid_edges(4, 5));
     let mut small_local = LocalIds::new(small.num_vertices() as usize);
     for subset in [
         vec![],

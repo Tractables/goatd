@@ -3,6 +3,9 @@ use goatd::{
     elimination::{self, Order, Prepared, RunConfig, RunOutcome},
 };
 
+mod common;
+use common::bag_sets;
+
 /// The cube: every vertex has degree three and fill three, no reduction
 /// applies, and the first step is a tie among all eight vertices.
 fn cube() -> Graph {
@@ -46,17 +49,6 @@ fn ranked_min_fill_rejects_a_rank_count_that_does_not_match_the_graph() {
     assert!(
         elimination::decompose(&graph, Order::MinFillRanked { ranks: &ranks }, 0, None).is_err()
     );
-}
-
-fn bag_sets(tree: &goatd::TreeDecomposition) -> Vec<Vec<u32>> {
-    tree.bags()
-        .iter()
-        .map(|bag| {
-            let mut vertices = bag.vertices().to_vec();
-            vertices.sort_unstable();
-            vertices
-        })
-        .collect()
 }
 
 #[test]

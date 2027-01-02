@@ -26,3 +26,9 @@ path = "src/main.rs"
 # The checkout this crate sits in, not the crates.io release, so a change to
 # the core is built through the page before it is published.
 goatd = { path = "../.." }
+
+# Matches the root crate's release profile, which Cargo ignores because of
+# `[workspace]` above.
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,5 +1,6 @@
 //! Tests of the graph partitioner's private scoring representation.
 
+mod coarsen;
 mod initial;
 mod refine_fm;
 
@@ -42,8 +43,11 @@ fn build_csr_on_a_graph_with_no_edges_gives_every_vertex_an_empty_row() {
 fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     use std::time::{Duration, Instant};
 
-    use super::{FmScratch, multilevel_graph_bisect_once, multilevel_pass};
+    use super::FmScratch;
     use crate::partition::common::BisectionStop;
+    use crate::partition::common::multilevel::{
+        max_vcycles, multilevel_bisect_once, multilevel_pass,
+    };
     use crate::rng::{bisector_stream, restart_seed};
 
     // 20x20 grid (400 vertices, max_vcycles = 4).
@@ -87,8 +91,10 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
     let _meter2 = crate::meter::arm(epoch2);
     crate::meter::charge(pre);
     let mut stop = BisectionStop::new(Some(epoch2 + Duration::from_millis(stop_ms)));
-    let kept = multilevel_graph_bisect_once(
+    let num_vcycles = max_vcycles(graph.num_vertices());
+    let kept = multilevel_bisect_once(
         &graph,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
         &mut FmScratch::new(),
@@ -99,8 +105,9 @@ fn a_stop_during_a_vcycle_preserves_the_completed_first_pass() {
 
     // A stop during Pass 0 still returns None.
     let mut immediate = BisectionStop::new(Some(epoch2));
-    let aborted = multilevel_graph_bisect_once(
+    let aborted = multilevel_bisect_once(
         &graph,
+        num_vcycles,
         &mut bisector_stream(seed),
         0.2,
         &mut FmScratch::new(),

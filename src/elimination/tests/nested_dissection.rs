@@ -4,6 +4,17 @@ use crate::elimination::nested_dissection::*;
 use crate::graph::LocalIds;
 use crate::tests::td_fixture::grid_edges;
 
+fn nested_dissection_order(
+    active: &[u32],
+    edges: &[(u32, u32)],
+    params: &NestedDissectionParams<'_>,
+    local: &mut LocalIds,
+    depth: u32,
+) -> Vec<u32> {
+    nested_dissection_order_inner(active, edges, params, local, depth, false)
+        .expect("complete fallback always produces a full order")
+}
+
 /// The parameters every test here runs under, varying only the base-case
 /// threshold: no deadline, seed 0, and the balance tolerance the production
 /// caller passes.

@@ -30,12 +30,12 @@ pub(super) fn is_intra(arc: u32, a_orig: u32) -> bool {
 }
 
 #[inline]
-pub(super) fn exp_node_to_orig(x: u32) -> u32 {
+fn exp_node_to_orig(x: u32) -> u32 {
     x >> 1
 }
 
 #[inline]
-pub(super) fn exp_node_out_flag(x: u32) -> u32 {
+fn exp_node_out_flag(x: u32) -> u32 {
     x & 1
 }
 

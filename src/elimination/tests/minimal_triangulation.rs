@@ -240,3 +240,159 @@ fn a_deadline_stops_either_reach_of_the_search() {
         assert_eq!(selected.len(), small.len());
     }
 }
+
+/// Plain MCS checks chordality in one pass: a graph is chordal iff the
+/// reverse of an MCS numbering is a perfect elimination ordering.
+fn is_chordal(adjacency: &[Vec<u32>]) -> bool {
+    let n = adjacency.len();
+    let selected =
+        cardinality_search(adjacency, Reach::Neighbours, None).expect("unbounded MCS completes");
+    let mut position = vec![0usize; n];
+    for (index, &vertex) in selected.iter().enumerate() {
+        position[vertex as usize] = n - index;
+    }
+    for (vertex, neighbours) in adjacency.iter().enumerate() {
+        let later: Vec<u32> = neighbours
+            .iter()
+            .copied()
+            .filter(|&other| position[other as usize] > position[vertex])
+            .collect();
+        for (i, &a) in later.iter().enumerate() {
+            for &b in &later[i + 1..] {
+                if !adjacency[a as usize].contains(&b) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reference flat-scan MCS breaking ties by smallest vertex index, used to
+/// verify the 64-vertex `run_max` block scanner across multiple blocks.
+fn flat_mcs(adjacency: &[Vec<u32>]) -> Vec<u32> {
+    let n = adjacency.len();
+    let mut counts = vec![0u32; n];
+    let mut numbered = vec![false; n];
+    let mut selected = Vec::with_capacity(n);
+    for _ in 0..n {
+        let chosen = (0..n)
+            .filter(|&v| !numbered[v])
+            .max_by(|&a, &b| counts[a].cmp(&counts[b]).then_with(|| b.cmp(&a)))
+            .expect("an unnumbered vertex exists");
+        numbered[chosen] = true;
+        selected.push(chosen as u32);
+        for &nb in &adjacency[chosen] {
+            if !numbered[nb as usize] {
+                counts[nb as usize] += 1;
+            }
+        }
+    }
+    selected
+}
+
+#[test]
+fn mcs_m_produces_a_minimal_triangulation() {
+    let petersen_edges: Vec<(u32, u32)> = (0..5)
+        .flat_map(|i| [(i, (i + 1) % 5), (5 + i, 5 + (i + 2) % 5), (i, 5 + i)])
+        .collect();
+    let cases = [
+        ("C6", cycle(6)),
+        ("C10", cycle(10)),
+        ("grid3x3", grid(3, 3)),
+        ("grid4x4", grid(4, 4)),
+        ("grid3x5", grid(3, 5)),
+        ("K3,4", complete_bipartite(3, 4)),
+        ("petersen", Graph::new(10, petersen_edges)),
+    ];
+
+    for (name, graph) in cases {
+        let adj = crate::adjacency::lists(&graph);
+        let selected =
+            cardinality_search(&adj, Reach::LowerPaths, None).expect("unbounded MCS-M completes");
+        assert_eq!(selected.len(), adj.len(), "{name}: full numbering");
+
+        let mut triangulated = adj.clone();
+        let mut active = vec![true; adj.len()];
+        let mut fill_edges = Vec::new();
+        for &v in selected.iter().rev() {
+            let nbrs: Vec<u32> = triangulated[v as usize]
+                .iter()
+                .copied()
+                .filter(|&u| active[u as usize])
+                .collect();
+            active[v as usize] = false;
+            for (i, &a) in nbrs.iter().enumerate() {
+                for &b in &nbrs[i + 1..] {
+                    if !triangulated[a as usize].contains(&b) {
+                        triangulated[a as usize].push(b);
+                        triangulated[b as usize].push(a);
+                        fill_edges.push((a.min(b), a.max(b)));
+                    }
+                }
+            }
+        }
+        assert!(
+            !fill_edges.is_empty(),
+            "{name} is non-chordal and must add fill edges"
+        );
+        assert!(
+            is_chordal(&triangulated),
+            "{name}: MCS-M triangulation must be chordal"
+        );
+        for &(a, b) in &fill_edges {
+            let mut reduced = triangulated.clone();
+            reduced[a as usize].retain(|&x| x != b);
+            reduced[b as usize].retain(|&x| x != a);
+            assert!(
+                !is_chordal(&reduced),
+                "{name}: dropping fill edge ({a}, {b}) left the triangulation chordal"
+            );
+        }
+    }
+}
+
+#[test]
+fn cardinality_search_matches_flat_scan_across_multiple_64_vertex_runs() {
+    // 1. Chordal 4-tree spanning three 64-vertex `run_max` blocks (n = 150).
+    let chordal = k_tree(150, 4);
+    let chordal_adj = crate::adjacency::lists(&chordal);
+    let mcs = cardinality_search(&chordal_adj, Reach::Neighbours, None).unwrap();
+    assert_eq!(mcs, flat_mcs(&chordal_adj));
+    assert!(is_chordal(&chordal_adj));
+
+    // 2. Asymmetric 160-vertex graph spanning three `run_max` blocks with
+    // highest degrees in block 2 (128..160), mid degrees in block 1 (64..128),
+    // and sparse edges in block 0 (0..64) plus cross-block bridges.
+    let mut edges = Vec::new();
+    for v in 0..63u32 {
+        edges.push((v, v + 1));
+    }
+    for v in 64..127u32 {
+        edges.push((v, v + 1));
+        if v + 2 < 128 {
+            edges.push((v, v + 2));
+        }
+    }
+    for u in 128..160u32 {
+        for step in [1u32, 2, 3, 5] {
+            let v = 128 + (u - 128 + step) % 32;
+            if u < v {
+                edges.push((u, v));
+            }
+        }
+    }
+    edges.extend([(0, 128), (32, 96), (63, 64), (100, 140), (127, 159)]);
+    let asymmetric = Graph::new(160, edges);
+    let asym_adj = crate::adjacency::lists(&asymmetric);
+
+    assert_eq!(
+        cardinality_search(&asym_adj, Reach::Neighbours, None).unwrap(),
+        flat_mcs(&asym_adj)
+    );
+    let mcs_m = cardinality_search(&asym_adj, Reach::LowerPaths, None).unwrap();
+    assert_eq!(mcs_m.len(), 160);
+    let mut sorted = mcs_m;
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..160u32).collect::<Vec<u32>>());
+}

@@ -19,12 +19,9 @@ pub(super) struct CsrGraph {
 }
 
 /// Units a bisection pass charges per vertex and per arc. A pass reads each
-/// of them more than once: an FM pass builds the gains over the whole graph,
-/// then moves vertices through a priority queue, updating the gains of their
-/// neighbours, and rolls back past its best prefix; coarsening matches and
-/// then contracts. Measured over the nested-dissection runs on 43 graphs of
-/// 187 to 6,621 vertices, a bisection took ten times what one read of each
-/// vertex and arc per pass charged.
+/// of them more than once: an FM pass builds gains over the whole graph,
+/// moves vertices through a priority queue while updating neighbour gains, and
+/// rolls back past its best prefix; coarsening matches and then contracts.
 const PASS_UNITS_PER_ELEMENT: u64 = 10;
 
 impl CsrGraph {

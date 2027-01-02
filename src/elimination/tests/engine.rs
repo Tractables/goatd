@@ -348,7 +348,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             prebuilt.prefix(),
             prebuilt.components(),
             None,
-            Some(prebuilt.active()),
+            Some(prebuilt.active_vertices()),
             first_spec,
             &mut RunScratch::new(),
         ) else {
@@ -464,7 +464,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
                 prebuilt.prefix(),
                 prebuilt.components(),
                 prebuilt.initial_fill(),
-                Some(prebuilt.active()),
+                Some(prebuilt.active_vertices()),
                 spec,
                 &mut RunScratch::new(),
             ) else {
@@ -503,7 +503,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             promoting_first.prefix(),
             promoting_first.components(),
             None,
-            Some(promoting_first.active()),
+            Some(promoting_first.active_vertices()),
             rel_spec,
             &mut RunScratch::new(),
         ) else {
@@ -539,7 +539,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             rel_sampled_first.prefix(),
             rel_sampled_first.components(),
             rel_sampled_first.initial_fill(),
-            Some(rel_sampled_first.active()),
+            Some(rel_sampled_first.active_vertices()),
             rel_sampled_spec,
             &mut RunScratch::new(),
         ) else {
@@ -571,7 +571,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             rel_sampled_first.prefix(),
             rel_sampled_first.components(),
             rel_sampled_first.initial_fill(),
-            Some(rel_sampled_first.active()),
+            Some(rel_sampled_first.active_vertices()),
             rel_sampled_second,
             &mut RunScratch::new(),
         ) else {
@@ -725,4 +725,163 @@ fn sampled_relative_fill_validates_sparse_dense_disconnected_and_reuses_fill_cac
         panic!("immediate deadline completion must return a decomposition");
     };
     td.validate(&graph).unwrap();
+}
+
+#[test]
+fn prebuilt_promoted_is_not_populated_on_multi_component_or_setup_abort() {
+    // Two disjoint K_{7,7} components plus 400 isolated vertices:
+    // n = 428, m = 98 -> 128*98 <= 428^2 (from_edges stays sparse), while after
+    // preprocessing removes the 400 islets, num_active = 28 and 128*98 > 428*28
+    // (residual.should_promote_bitset() is true, components.len() == 2).
+    let mut multi_edges = Vec::new();
+    for comp in 0..2u32 {
+        let base = comp * 14;
+        for u in 0..7u32 {
+            for v in 7..14u32 {
+                multi_edges.push((base + u, base + v));
+            }
+        }
+    }
+    let multi_graph = crate::Graph::new(428, multi_edges);
+    let mut multi = prebuild(&multi_graph, None);
+    assert_eq!(multi.components().len(), 2);
+    assert_eq!(multi.residual().bitset_words, 0);
+    assert!(multi.residual().should_promote_bitset());
+
+    let OrderRun::Completed(td) = run_order_prebuilt(
+        &mut multi,
+        RunSpec {
+            order: Order::MinFill.into(),
+            seed: 3,
+            sample_band: 0,
+            update_order_ties: false,
+            stop: ElimStop::default(),
+            complete_on_deadline: true,
+            setup_deadline: None,
+        },
+    ) else {
+        panic!("unbounded multi-component MinFill must complete");
+    };
+    td.validate(&multi_graph).unwrap();
+    assert!(
+        !multi.has_promoted(),
+        "multi-component path solves component subgraphs and must not populate whole-residual promoted cache"
+    );
+    assert_eq!(multi.residual().bitset_words, 0);
+
+    // Single dense residual (K_{10,10} + 400 islets): sparse initially,
+    // promotable after preprocessing. An expired setup_deadline aborts inside
+    // initial_fill before `promoted` or `initial_fill` is cached; a subsequent
+    // unbounded run then populates both cleanly.
+    let mut single_edges = Vec::new();
+    for u in 0..10u32 {
+        for v in 10..20u32 {
+            single_edges.push((u, v));
+        }
+    }
+    let single_graph = crate::Graph::new(420, single_edges);
+    let weights = vec![1u32; 420];
+    let mut single = prebuild(&single_graph, None);
+    assert_eq!(single.components().len(), 1);
+    assert_eq!(single.residual().bitset_words, 0);
+    assert!(single.residual().should_promote_bitset());
+
+    let epoch = std::time::Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let aborted = run_order_prebuilt(
+        &mut single,
+        RunSpec {
+            order: Order::MinFillSampled { weights: &weights }.into(),
+            seed: 5,
+            sample_band: 0,
+            update_order_ties: false,
+            stop: ElimStop {
+                soft_deadline: None,
+                hard_deadline: Some(epoch),
+                width_bound: None,
+            },
+            complete_on_deadline: false,
+            setup_deadline: Some(epoch),
+        },
+    );
+    assert!(matches!(aborted, OrderRun::DeadlineAborted(Cutoff::Hard)));
+    assert!(single.initial_fill().is_none());
+    assert!(!single.has_promoted());
+    drop(_meter);
+
+    let OrderRun::Completed(td_single) = run_order_prebuilt(
+        &mut single,
+        RunSpec {
+            order: Order::MinFillSampled { weights: &weights }.into(),
+            seed: 5,
+            sample_band: 0,
+            update_order_ties: false,
+            stop: ElimStop::default(),
+            complete_on_deadline: true,
+            setup_deadline: None,
+        },
+    ) else {
+        panic!("unbounded recovery run must complete");
+    };
+    td_single.validate(&single_graph).unwrap();
+    assert!(single.initial_fill().is_some());
+    assert!(single.has_promoted());
+}
+
+#[test]
+fn prebuilt_residual_graph_and_prefix_steps_match_in_sparse_and_bitset_modes() {
+    // Core K_{4,4} on 0..8 (irreducible), plus twig 8--0, islet 9, and series
+    // vertex 10 attached to non-adjacent 0 and 1 (adds fill edge (0, 1)).
+    let mut base_edges = Vec::new();
+    for u in 0..4u32 {
+        for v in 4..8u32 {
+            base_edges.push((u, v));
+        }
+    }
+    base_edges.push((0, 8));
+    base_edges.push((0, 10));
+    base_edges.push((1, 10));
+
+    // Sparse mode: 200 extra isolated vertices keep 128*m <= n^2.
+    let sparse_graph = crate::Graph::new(211, base_edges.clone());
+    let sparse = prebuild(&sparse_graph, None);
+    assert_eq!(sparse.residual().bitset_words, 0);
+    assert_eq!(sparse.num_active(), 8);
+    assert_eq!(sparse.num_residual_edges(), 17);
+    assert_eq!(sparse.active_vertices(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let sparse_residual = sparse.residual_graph();
+    assert_eq!(sparse_residual.num_vertices(), 8);
+    assert_eq!(sparse_residual.edges().len(), 17);
+    assert!(sparse_residual.edges().contains(&(0, 1)));
+
+    let sparse_steps: Vec<(u32, Vec<u32>)> = sparse
+        .prefix_steps()
+        .map(|(v, bag)| (v, bag.to_vec()))
+        .collect();
+    assert_eq!(sparse_steps.len(), 203);
+    assert_eq!(sparse.prefix_steps().rev().count(), 203);
+    for (v, bag) in &sparse_steps {
+        assert!(bag.windows(2).all(|w| w[0] < w[1]), "bag must be sorted");
+        assert!(bag.contains(v));
+        assert!(!sparse.active_vertices().contains(v));
+    }
+    assert!(sparse_steps.contains(&(8, vec![0, 8])));
+    assert!(sparse_steps.contains(&(9, vec![9])));
+    assert!(sparse_steps.contains(&(10, vec![0, 1, 10])));
+
+    // Bitset mode: n = 11, m = 19 -> 128*19 > 11^2 builds directly in bitset mode.
+    let dense_graph = crate::Graph::new(11, base_edges);
+    let dense = prebuild(&dense_graph, None);
+    assert!(dense.residual().bitset_words > 0);
+    assert_eq!(dense.active_vertices(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(dense.residual_graph(), sparse_residual);
+
+    let dense_steps: Vec<(u32, Vec<u32>)> = dense
+        .prefix_steps()
+        .map(|(v, bag)| (v, bag.to_vec()))
+        .collect();
+    assert_eq!(dense_steps.len(), 3);
+    assert!(dense_steps.contains(&(8, vec![0, 8])));
+    assert!(dense_steps.contains(&(9, vec![9])));
+    assert!(dense_steps.contains(&(10, vec![0, 1, 10])));
 }

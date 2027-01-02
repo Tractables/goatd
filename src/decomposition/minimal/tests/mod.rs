@@ -8,6 +8,103 @@ use crate::elimination::{Order, decompose};
 use crate::rng::search_stream;
 use crate::{Graph, TreeDecomposition};
 
+impl super::BitMatrix {
+    pub(super) fn to_lists(&self) -> Vec<Vec<u32>> {
+        use super::Adjacency;
+        (0..self.num_vertices())
+            .map(|vertex| {
+                let mut list = Vec::new();
+                Self::members(self.row(vertex), &mut list);
+                list
+            })
+            .collect()
+    }
+}
+
+impl super::Rows {
+    pub(super) fn to_lists(&self) -> Vec<Vec<u32>> {
+        self.rows.clone()
+    }
+}
+
+impl super::SharedCompletion {
+    pub(super) fn new_dense(graph: &Graph) -> Self {
+        Self(super::SharedCompletionInner::Dense(
+            super::SharedState::new(graph),
+        ))
+    }
+
+    pub(super) fn new_sparse(graph: &Graph) -> Self {
+        Self(super::SharedCompletionInner::Sparse(
+            super::SharedState::new(graph),
+        ))
+    }
+
+    pub(super) fn witnesses(&self) -> &super::FillWitnesses {
+        match &self.0 {
+            super::SharedCompletionInner::Dense(state) => &state.witnesses,
+            super::SharedCompletionInner::Sparse(state) => &state.witnesses,
+        }
+    }
+
+    pub(super) fn completion_contains(&self, left: usize, right: usize) -> bool {
+        match &self.0 {
+            super::SharedCompletionInner::Dense(state) => state.completion.contains(left, right),
+            super::SharedCompletionInner::Sparse(state) => state.completion.contains(left, right),
+        }
+    }
+
+    pub(super) fn completion_lists(&self) -> Vec<Vec<u32>> {
+        match &self.0 {
+            super::SharedCompletionInner::Dense(state) => state.completion.to_lists(),
+            super::SharedCompletionInner::Sparse(state) => state.completion.to_lists(),
+        }
+    }
+
+    pub(super) fn check_common_clique(
+        &self,
+        left: usize,
+        right: usize,
+    ) -> (u64, Option<(usize, usize)>, Vec<u32>) {
+        use super::Adjacency;
+        match &self.0 {
+            super::SharedCompletionInner::Dense(state) => {
+                let mut common_bits = Vec::new();
+                let (size, witness) = state.completion.common_neighbourhood_is_clique(
+                    left,
+                    right,
+                    &mut common_bits,
+                    None,
+                );
+                let mut members = Vec::new();
+                super::BitMatrix::members(&common_bits, &mut members);
+                (size, witness, members)
+            }
+            super::SharedCompletionInner::Sparse(state) => {
+                let mut members = Vec::new();
+                let (size, witness) = state.completion.common_neighbourhood_is_clique(
+                    left,
+                    right,
+                    &mut members,
+                    None,
+                );
+                (size, witness, members)
+            }
+        }
+    }
+}
+
+fn minimalize_at_with<A: super::Adjacency>(
+    decomposition: TreeDecomposition,
+    graph: &Graph,
+    deadline: Option<Instant>,
+) -> TreeDecomposition {
+    match super::minimalization_candidate_with::<A>(&decomposition, graph, deadline) {
+        Some(rebuilt) if rebuilt.quality_key() < decomposition.quality_key() => rebuilt,
+        _ => decomposition,
+    }
+}
+
 /// One adjacency list per vertex, built by completing every bag to a clique.
 fn completion(decomposition: &TreeDecomposition) -> Vec<Vec<u32>> {
     let vertices = decomposition.num_vertices() as usize;
@@ -281,9 +378,11 @@ fn bitmatrix_threshold_and_large_sparse_rows_path() {
 fn common_neighbourhood_symmetry_matches_full_scan_across_word_boundaries() {
     use std::cmp::Ordering;
 
+    use super::Adjacency;
+
     fn full_scan(graph: &super::Rows, left: usize, right: usize) -> (u64, Option<(usize, usize)>) {
         let mut common = Vec::new();
-        super::intersect(graph.row(left), graph.row(right), &mut common);
+        super::rows::intersect(graph.row(left), graph.row(right), &mut common);
         let size = common.len() as u64;
         for &member in &common {
             let index = member as usize;
@@ -412,7 +511,7 @@ fn assert_minimalize_parity(
         let guard = crate::meter::arm(now);
         let deadline = budget.map(|b| now + b);
         let before = crate::meter::units_spent();
-        let out = super::minimalize_at_with::<super::BitMatrix>(start.clone(), graph, deadline);
+        let out = minimalize_at_with::<super::BitMatrix>(start.clone(), graph, deadline);
         let spent = crate::meter::units_spent() - before;
         drop(guard);
         (out, spent)
@@ -422,7 +521,7 @@ fn assert_minimalize_parity(
         let guard = crate::meter::arm(now);
         let deadline = budget.map(|b| now + b);
         let before = crate::meter::units_spent();
-        let out = super::minimalize_at_with::<super::Rows>(start.clone(), graph, deadline);
+        let out = minimalize_at_with::<super::Rows>(start.clone(), graph, deadline);
         let spent = crate::meter::units_spent() - before;
         drop(guard);
         (out, spent)

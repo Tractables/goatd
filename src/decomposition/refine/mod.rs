@@ -86,7 +86,7 @@ pub fn refine_with_flowcutter(
     );
     let mut session = Session::trusted(graph, td, config)?;
     while let crate::decomposition::polishing::Advance::Proposal(proposal) =
-        session.advance_legacy(deadline)
+        session.advance_whole_pass(deadline)
     {
         if proposal.recommended() {
             proposal.accept();

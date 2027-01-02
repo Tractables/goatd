@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use super::execution::{
-    Cutoff, ElimExit, ElimSink, ElimSteps, ElimStop, eliminate_in_order, residual_edges,
+    Cutoff, ElimExit, ElimSink, ElimSteps, ElimStop, active_vertices, eliminate_in_order,
 };
 use super::graph::EliminationGraph;
 use super::greedy::eliminate_min_fill;
@@ -72,14 +72,18 @@ pub(super) fn eliminate_nested_dissection(
     if !complete_on_deadline && expired(stop.hard_deadline) {
         return ElimExit::DeadlineReached(Cutoff::Hard);
     }
-    let (active, adjacency) = residual_edges(graph);
-    // The active vertices are in index order, so a neighbour later in that list
-    // is also the larger of the two original ids and each edge is emitted once.
-    let mut edges: Vec<(u32, u32)> = Vec::new();
-    for (index, neighbours) in adjacency.iter().enumerate() {
-        for &neighbour in neighbours {
-            if neighbour as usize > index {
-                edges.push((active[index], active[neighbour as usize]));
+    let active = active_vertices(graph);
+    // `active` is in ascending index order, so `neighbour > vertex` emits each
+    // undirected edge once in the exact order `collect_live_nbrs_into` yields
+    // each vertex's live neighbours.
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(graph.num_edges);
+    let mut neighbours = Vec::new();
+    for &vertex in &active {
+        neighbours.clear();
+        graph.collect_live_nbrs_into(vertex, &mut neighbours);
+        for &neighbour in &neighbours {
+            if neighbour > vertex {
+                edges.push((vertex, neighbour));
             }
         }
     }
@@ -124,13 +128,12 @@ pub(super) fn eliminate_nested_dissection(
 
 /// What the closing elimination may spend past the recursion's cutoff.
 ///
-/// The pass reads every vertex and every edge of the residual once, and cost
-/// 14 ms over 39,985 vertices and 154,053 edges when it was measured, so the
-/// projection counts a vertex for four edges and allows a millisecond per ten
-/// thousand of them — twice what that measurement needed. A residual whose
-/// pass runs longer than its projection is stopped as before and the stage
-/// returns nothing. The sum over a graph's components is the projection for
-/// the whole graph, so a run cannot buy time by being split into more of them.
+/// The pass reads every vertex and every edge of the residual once; the
+/// projection counts a vertex for four edges and allows one microsecond per
+/// ten units. A residual whose pass runs longer than its projection is stopped
+/// as before and the stage returns nothing. The sum over a graph's components
+/// is the projection for the whole graph, so a run cannot buy time by being
+/// split into more of them.
 fn elimination_allowance(vertices: usize, edges: usize) -> Duration {
     let units = vertices.saturating_mul(4).saturating_add(edges);
     Duration::from_micros((units / 10) as u64)
@@ -144,19 +147,7 @@ fn elimination_allowance(vertices: usize, edges: usize) -> Duration {
 ///
 /// `local` is the scratch index every level renumbers through; it comes back
 /// with no vertex marked.
-#[cfg(test)]
-pub(super) fn nested_dissection_order(
-    active: &[u32],
-    edges: &[(u32, u32)],
-    params: &NestedDissectionParams<'_>,
-    local: &mut LocalIds,
-    depth: u32,
-) -> Vec<u32> {
-    nested_dissection_order_inner(active, edges, params, local, depth, false)
-        .expect("complete fallback always produces a full order")
-}
-
-fn nested_dissection_order_inner(
+pub(super) fn nested_dissection_order_inner(
     active: &[u32],
     edges: &[(u32, u32)],
     params: &NestedDissectionParams<'_>,
@@ -303,10 +294,8 @@ fn base_min_fill_order(
 /// Translate `edges` (global IDs) into dense 0..n local IDs where position `i`
 /// in `active` becomes local ID `i`. Every endpoint must be in `active`.
 ///
-/// Deliberately NOT
-/// [`induced_edges`](crate::graph::induced_edges), which renumbers through the
-/// same scratch index but hands back a sorted edge list. The order and
-/// orientation of what comes out here reach
+/// Deliberately preserves input edge order and orientation rather than sorting
+/// the renumbered list. The order and orientation of what comes out here reach
 /// [`EliminationGraph::from_unique_edges`], which fills each adjacency list in
 /// the order it is handed, and the base case's min-fill emits each bag in
 /// adjacency order — so sorting this list would change the elimination orders

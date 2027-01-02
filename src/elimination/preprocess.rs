@@ -19,9 +19,9 @@
 
 use std::time::Instant;
 
-use super::execution::{DeadlinePacer, ElimSteps};
+use super::execution::ElimSteps;
 use super::graph::EliminationGraph;
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 
 /// The clock preprocessing runs against.
 ///
@@ -31,14 +31,14 @@ use crate::deadline::expired;
 /// elimination that follows does — so it stops when the caller's soft cutoff
 /// arrives, or when the caller asks the solve to stop, and hands the rest of
 /// the graph on.
-pub(crate) struct PreprocessStop {
+struct PreprocessStop {
     deadline: Option<Instant>,
     pacer: DeadlinePacer,
     stopped: bool,
 }
 
 impl PreprocessStop {
-    pub(crate) fn new(deadline: Option<Instant>) -> Self {
+    fn new(deadline: Option<Instant>) -> Self {
         Self {
             deadline,
             pacer: DeadlinePacer::new(),
@@ -69,15 +69,15 @@ impl PreprocessStop {
 /// reused across multiple orders in the portfolio — preprocessing is
 /// deterministic (no salt/seed) so sharing is safe.
 #[derive(Clone)]
-pub(crate) struct Reduced {
+pub(super) struct Reduced {
     /// Reduced graph (still holds inactive slots for eliminated vertices).
-    pub graph: EliminationGraph,
+    pub(super) graph: EliminationGraph,
     /// The eliminations the rules already did, which a run over `graph`
     /// continues from.
-    pub prefix: ElimSteps,
+    pub(super) prefix: ElimSteps,
 }
 
-pub(crate) fn preprocess(graph: EliminationGraph, deadline: Option<Instant>) -> Reduced {
+pub(super) fn preprocess(graph: EliminationGraph, deadline: Option<Instant>) -> Reduced {
     let mut stop = PreprocessStop::new(deadline);
     preprocess_with_stop(graph, &mut stop)
 }
@@ -152,9 +152,7 @@ const ALMOST_SIMPLICIAL: usize = 3;
 /// A pass takes its rule's marked vertices in index order from a cursor, so
 /// one marked behind the cursor waits for the next pass, as it would in a
 /// scan of every vertex: the rules fire on the same vertices in the same
-/// order, and the passes cost the changes rather than the graph. On a chain
-/// with pendant leaves each round of the rules removes a link or two, and the
-/// scans made the reduction quadratic in its length.
+/// order while costing the changes rather than the whole graph.
 struct Marked {
     rules: [MarkSet; 4],
 }
@@ -352,13 +350,15 @@ fn eliminate_series_vertices(
         if stop.reached() {
             return fired;
         }
-        let neighbours = graph.live_neighbours(vertex);
-        if !graph.contains_edge(neighbours[0], neighbours[1]) {
+        buf.clear();
+        graph.collect_live_nbrs_into(vertex, &mut buf);
+        let (a, b) = (buf[0], buf[1]);
+        if !graph.contains_edge(a, b) {
             // The rule fires exactly when the two neighbours are not adjacent,
             // so this elimination is the one that adds the edge between them.
             eliminate_and_record(graph, prefix, marked, vertex, true);
-            marked.mark_around(graph, neighbours[0], &mut buf);
-            marked.mark_around(graph, neighbours[1], &mut buf);
+            marked.mark_around(graph, a, &mut buf);
+            marked.mark_around(graph, b, &mut buf);
             *treewidth_lower_bound = (*treewidth_lower_bound).max(2);
             fired = true;
         }

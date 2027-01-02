@@ -105,11 +105,11 @@ fn vertex_reconstruction_escapes_a_minimal_triangulation() {
         TreeDecomposition::new(&graph, [vec![0, 2, 3, 4], vec![1, 2, 3, 4]], [(0, 1)]).unwrap();
     // Completing the three-vertex side is minimal: removing any of its
     // fill edges leaves a chordless cycle through vertices 0 and 1.
-    use super::super::Adjacency;
     let mut filled = super::super::completion::<super::super::BitMatrix>(&tree, 5, None).unwrap();
     let original = super::super::BitMatrix::of(&graph);
     assert_eq!(
-        filled.minimalize(
+        super::super::minimalize_sweep(
+            &mut filled,
             graph.edges().len(),
             &original,
             None,
@@ -379,7 +379,7 @@ fn rebuild_witnesses_match_no_witnesses_across_reused_shared_completion() {
                     for slot in start..end {
                         let pair = witnesses.pairs[slot];
                         let recorded_size = witnesses.sizes[slot];
-                        if pair == super::super::NO_PAIR {
+                        if pair == super::super::witnesses::NO_PAIR {
                             continue;
                         }
                         total_recorded_witnesses += 1;
@@ -415,13 +415,13 @@ fn improve_with_shared(
     let before = crate::meter::units_spent();
     let mut session = Session::trusted_with_shared(graph, compact(start.clone()), shared);
     while let crate::decomposition::polishing::Advance::Proposal(proposal) =
-        session.advance_legacy(now + budget)
+        session.advance_until_deadline(now + budget)
     {
         if proposal.recommended() {
             proposal.accept();
         }
     }
-    let (td, stats) = session.finish_legacy();
+    let (td, stats) = session.finish_with_stats();
     let spent = crate::meter::units_spent() - before;
     drop(guard);
     (td, stats, spent)
@@ -835,4 +835,39 @@ fn setup_estimate_scales_with_bag_squares_not_vertex_count_squared() {
         matches!(result, Advance::Paused(Pause::Steps)),
         "sparse tree with tiny bags should pass setup estimate"
     );
+}
+
+#[test]
+fn setup_estimate_pauses_when_bag_squares_or_vertex_count_exceed_limits() {
+    use crate::decomposition::polishing::{Advance, Budget, Pause};
+
+    // 2,000-vertex single bag: bag_squares = 4,000,000 => 5 ms setup estimate.
+    // With 39 ms remaining, 5 ms > 39 ms / 8 (4.875 ms) triggers SetupEstimate.
+    let n = 2_000u32;
+    let graph = Graph::new(n, []);
+    let tree = TreeDecomposition::new(&graph, [(0..n).collect::<Vec<_>>()], []).unwrap();
+    let epoch = Instant::now();
+    let _clock = crate::meter::arm(epoch);
+    let mut session = Session::trusted(&graph, tree);
+    assert!(matches!(
+        session.advance_inner(Budget::new(1), Some(epoch + Duration::from_millis(39))),
+        Advance::Paused(Pause::SetupEstimate)
+    ));
+    assert_eq!(session.progress().steps, 0);
+
+    // Graphs above MAX_VERTICES (92,672) pause with SetupEstimate even without
+    // a deadline.
+    let huge_n = 92_673u32;
+    let huge_graph = Graph::new(huge_n, []);
+    let huge_tree = TreeDecomposition::from_parts(
+        huge_n,
+        vec![TdBag::already_sorted((0..huge_n).collect())],
+        vec![Vec::new()],
+    );
+    let mut huge_session = Session::trusted(&huge_graph, huge_tree);
+    assert!(matches!(
+        huge_session.advance(Budget::new(1)),
+        Advance::Paused(Pause::SetupEstimate)
+    ));
+    assert_eq!(huge_session.progress().steps, 0);
 }

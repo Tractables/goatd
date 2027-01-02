@@ -17,11 +17,9 @@
 
 use std::time::Instant;
 
-use super::execution::{
-    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, eliminate_in_order, residual_edges,
-};
+use super::execution::{Cutoff, ElimExit, ElimSink, ElimStop, eliminate_in_order, residual_edges};
 use super::graph::EliminationGraph;
-use crate::deadline::expired;
+use crate::deadline::{DeadlinePacer, expired};
 
 /// A vertex the search has already numbered. It takes no further part.
 const NUMBERED: u8 = 1;
@@ -107,13 +105,19 @@ pub(crate) fn cardinality_search(
         while states[lowest] != 0 {
             lowest += 1;
         }
-        let best = run_max.iter().copied().max().unwrap_or(0);
+        let mut best = 0u32;
+        let mut best_run = 0usize;
+        for (run, &max) in run_max.iter().enumerate() {
+            if max > best {
+                best = max;
+                best_run = run;
+            }
+        }
         let chosen = if best == 0 {
             lowest
         } else {
-            let run = run_max.iter().position(|&max| max == best).unwrap_or(0);
-            run * 64
-                + counts[run * 64..]
+            best_run * 64
+                + counts[best_run * 64..]
                     .iter()
                     .take(64)
                     .position(|&count| count == best)

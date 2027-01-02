@@ -62,7 +62,7 @@ enum BudgetKind {
 
 /// Step ceiling carried by a purely timed run. The elapsed-time limit normally
 /// ends the search first.
-pub(crate) const FC_TIMED_STEPS: u64 = 1_000_000;
+const FC_TIMED_STEPS: u64 = 1_000_000;
 
 // The timeout and patience of [`Budget::standalone`]. The values are quoted in
 // its doc comment; change both.

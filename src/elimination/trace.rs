@@ -115,7 +115,8 @@ impl Trace {
 /// # Errors
 ///
 /// Returns an error for an order whose weights or ranks do not fit the graph,
-/// and for budgets [`Prepared::run`](super::Prepared::run) refuses.
+/// for [`Order::MinFillWeighted`] weights that are zero or sum to at least
+/// `2^32`, and for budgets [`Prepared::run`](super::Prepared::run) refuses.
 pub fn trace(
     graph: &Graph,
     order: Order<'_>,
@@ -132,23 +133,7 @@ pub fn trace(
     let mut eliminated = EliminationGraph::from_edges(graph.num_vertices, &graph.edges);
     let (bags, exit, mut rest) = engine::run_traced(
         &mut eliminated,
-        engine::RunSpec {
-            order: order.into(),
-            seed,
-            sample_band: 0,
-            update_order_ties: false,
-            stop: execution::ElimStop {
-                soft_deadline: deadlines.soft,
-                hard_deadline: deadlines.hard,
-                width_bound: config.width_bound,
-            },
-            complete_on_deadline: config.complete_on_deadline,
-            setup_deadline: if config.complete_on_deadline {
-                None
-            } else {
-                deadlines.hard
-            },
-        },
+        engine::RunSpec::from_public(order, seed, config, deadlines),
     );
     let cutoff = match exit {
         ElimExit::WidthLimitExceeded => return Ok(TraceOutcome::WidthAborted),

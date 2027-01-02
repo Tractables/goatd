@@ -281,56 +281,6 @@ impl CanonicalEdges {
     }
 }
 
-/// Put an edge list in the form [`Graph::edges`] describes.
-#[cfg(test)]
-pub(crate) fn canonical_edges(edges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    let mut canonical = CanonicalEdges::with_capacity(edges.len());
-    for (u, v) in edges {
-        canonical.push(u, v);
-    }
-    canonical.finish()
-}
-
-/// The edges of `edges` induced on `subset`, renumbered so that vertex
-/// `subset[i]` becomes local id `i`, in the form [`Graph::edges`] describes.
-/// A caller maps back through `subset` before touching the original ids again.
-///
-/// `local` is the scratch index the renumbering runs through; it comes back
-/// with no vertex marked, and every endpoint of `edges` must be inside it.
-#[cfg(test)]
-pub(crate) fn induced_edges(
-    edges: &[(u32, u32)],
-    subset: &[u32],
-    local: &mut LocalIds,
-) -> Vec<(u32, u32)> {
-    // Charged at the length of the FULL list, because that is what the
-    // restriction reads: a caller recursing over a large graph tests every
-    // edge for containment at every level, so on a deep recursion this scan —
-    // not the partition or the elimination that follows it — is where the
-    // level's work goes.
-    crate::meter::charge(edges.len() as u64);
-    let out: Vec<(u32, u32)> = local.marking(subset, |position| {
-        edges
-            .iter()
-            .filter_map(|&(u, v)| {
-                let (lu, lv) = (position[u as usize], position[v as usize]);
-                (lu != NOT_IN_SET && lv != NOT_IN_SET).then_some((lu, lv))
-            })
-            .collect()
-    });
-    canonical_edges(out)
-}
-
-/// The map `subset[i] -> i`, for a caller that keeps the map itself rather
-/// than renumbering one list through [`LocalIds`].
-pub(crate) fn index_by_vertex(subset: &[u32]) -> FxHashMap<u32, u32> {
-    subset
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (v, i as u32))
-        .collect()
-}
-
 /// The entry for a vertex that is not in the set currently marked.
 pub(crate) const NOT_IN_SET: u32 = u32::MAX;
 

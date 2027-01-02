@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 use goatd::deadline::WallGuard;
 use goatd::flowcutter::{Budget, TimeoutBehavior, decompose};
 use goatd::meter::{UNITS_PER_MS, arm, units_spent};
-use goatd::{Error, Graph, TreeDecomposition};
+use goatd::{Error, Graph};
+
+mod common;
+use common::{bag_sets, cycle as cycle_graph, grid as grid_graph};
 
 type GraphAtWidth = (&'static str, u32, &'static [(u32, u32)], u32);
 
@@ -100,10 +103,6 @@ fn circulant_graph(n: u32) -> Graph {
     )
 }
 
-fn cycle_graph(n: u32) -> Graph {
-    Graph::new(n, (0..n).map(|vertex| (vertex, (vertex + 1) % n)))
-}
-
 #[test]
 fn metered_patience_stops_before_the_timeout_after_the_width_stalls() {
     let graph = cycle_graph(100);
@@ -155,18 +154,6 @@ fn circulant_incidence(n: u32) -> Graph {
                 .map(move |&vertex| (vertex, n + triple as u32))
         }),
     )
-}
-
-fn bag_sets(decomposition: &TreeDecomposition) -> Vec<Vec<u32>> {
-    decomposition
-        .bags()
-        .iter()
-        .map(|bag| {
-            let mut vertices = bag.vertices().to_vec();
-            vertices.sort_unstable();
-            vertices
-        })
-        .collect()
 }
 
 #[test]
@@ -222,24 +209,6 @@ fn a_standalone_budget_is_the_one_the_command_line_built() {
         Budget::standalone(None, None),
         Budget::timed(Duration::from_millis(200), patience, 100_000)
     );
-}
-
-/// A `side` by `side` grid: sparse, and big enough that one FlowCutter restart
-/// on it takes far longer than the timeout below.
-fn grid_graph(side: u32) -> Graph {
-    let vertex = |row: u32, column: u32| row * side + column;
-    let mut edges = Vec::new();
-    for row in 0..side {
-        for column in 0..side {
-            if row + 1 < side {
-                edges.push((vertex(row, column), vertex(row + 1, column)));
-            }
-            if column + 1 < side {
-                edges.push((vertex(row, column), vertex(row, column + 1)));
-            }
-        }
-    }
-    Graph::new(side * side, edges)
 }
 
 #[test]

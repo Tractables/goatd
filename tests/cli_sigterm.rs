@@ -397,3 +397,67 @@ fn sigterm_while_blocked_on_pipe_after_solve_sigterm_ends_the_process() {
         "second SIGTERM during a blocked pipe write did not end the process"
     );
 }
+
+#[test]
+fn sigterm_during_solve_skips_refine_and_writes_valid_decomposition() {
+    let dir = scratch("refine_skip");
+    let graph = grid(60);
+    let gr = dir.join("grid.gr");
+    std::fs::write(&gr, graph.to_gr()).expect("write the graph");
+    let gr_arg = gr.to_str().expect("utf-8 path");
+
+    // Unbudgeted portfolio accepts `--refine`; after SIGTERM stops the solve,
+    // main must skip `refine_with_flowcutter` rather than launching an
+    // unbudgeted FlowCutter refinement pass.
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_goatd"))
+        .args([gr_arg, "--order", "portfolio", "--trace", "--refine"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn goatd");
+    let pid = child.id();
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+
+    let stdout_reader = spawn(move || {
+        let mut output = String::new();
+        stdout
+            .read_to_string(&mut output)
+            .expect("read goatd stdout");
+        output
+    });
+
+    let mut signalled = false;
+    let mut trace = String::new();
+    for line in BufReader::new(stderr).lines() {
+        let line = line.expect("read goatd stderr");
+        trace.push_str(&line);
+        trace.push('\n');
+        if !signalled && line.starts_with("c trace ") {
+            terminate(pid);
+            signalled = true;
+        }
+    }
+
+    let status = child.wait().expect("wait for goatd");
+    let elapsed = start.elapsed();
+    let output = stdout_reader.join().expect("join stdout reader");
+
+    assert!(
+        signalled,
+        "expected at least one c trace line; stderr:\n{trace}"
+    );
+    assert!(
+        status.success(),
+        "SIGTERM during --refine solve should exit 0, got {status:?}; stderr:\n{trace}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "SIGTERM must skip --refine and exit promptly, took {elapsed:?}; stderr:\n{trace}"
+    );
+    let td = TreeDecomposition::from_td(&output).expect("goatd wrote a well-formed .td");
+    td.validate(&graph)
+        .expect("the decomposition written after SIGTERM with --refine is valid");
+}

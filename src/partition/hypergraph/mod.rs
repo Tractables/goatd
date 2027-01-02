@@ -24,16 +24,17 @@ mod refine_fm;
 #[cfg(test)]
 mod tests;
 
-use coarsen::{CoarseningLevel, coarsen_one_level};
+use coarsen::coarsen_one_level;
 use initial::{hyperedge_cut, initial_partition};
 use refine_flow::refine_finest_level;
 use refine_fm::{FmScratch, refine_level};
 
 use crate::Error;
 use crate::partition::Bisection;
-use crate::partition::common::{
-    BisectionStop, MIN_COARSEN_SIZE, index_split, lift_to_fine, max_vcycles, project_to_coarse,
-    repair_bisection, tiny_bisection, validate_max_imbalance,
+use crate::partition::common::BisectionStop;
+use crate::partition::common::balance::{index_split, tiny_bisection, validate_max_imbalance};
+use crate::partition::common::multilevel::{
+    MIN_COARSEN_SIZE, MultilevelTarget, max_vcycles, multilevel_bisect_once,
 };
 use crate::rng::{Xorshift64, bisector_stream, restart_seed};
 
@@ -78,8 +79,8 @@ impl HypergraphBisectionConfig {
 /// stream, with the best hyperedge cut kept.
 ///
 /// The effort budget enters as a square root, and the V-cycle count in
-/// `multilevel_bisect_once` takes the same square root, so raising the budget
-/// splits between more restarts and more refinement of each rather than
+/// `multilevel_hypergraph_bisect` takes the same square root, so raising the
+/// budget splits between more restarts and more refinement of each rather than
 /// multiplying into either.
 fn num_hg_restarts(n: usize, effort_scale: f64) -> usize {
     let base = if n >= 400 {
@@ -92,122 +93,50 @@ fn num_hg_restarts(n: usize, effort_scale: f64) -> usize {
     (((base as f64) * effort_scale.sqrt()).round() as usize).max(1)
 }
 
-/// If `existing_part` is provided, uses partition-aware coarsening (V-cycle).
-///
-/// Returns 0/1 per vertex of `hg`. The projection down the levels is carried
-/// incrementally, one majority vote per new level, as the graph sibling
-/// carries its own.
-///
-/// A sweep `stop` cut short returns whatever the phase it was in had reached,
-/// which the caller discards.
-fn multilevel_pass(
-    hg: &Hypergraph,
-    existing_part: Option<&[u8]>,
-    rng: &mut Xorshift64,
-    max_imbalance: f64,
-    scratch: &mut FmScratch,
-    stop: &mut BisectionStop,
-) -> Vec<u8> {
-    let n = hg.vertex_count;
+impl MultilevelTarget for Hypergraph {
+    type Scratch = FmScratch;
 
-    let mut levels: Vec<CoarseningLevel> = Vec::new();
-    let mut current = hg;
-
-    let mut projected_part: Option<Vec<u8>> = existing_part.map(|p| p.to_vec());
-    let mut projection_counts = Vec::with_capacity(n);
-    let mut projection = Vec::with_capacity(n);
-
-    // Coarsening. `levels` ends up ordered finest-first, and `projected_part`
-    // tracks the partition of `current` — a coarse vertex takes the side most
-    // of its fine vertices are on, ties to side 0.
-    loop {
-        if stop.reached() {
-            return index_split(n);
-        }
-        let coarse_part_ref = projected_part.as_deref();
-        if let Some(level) = coarsen_one_level(current, MIN_COARSEN_SIZE, rng, coarse_part_ref) {
-            if let Some(ref mut pp) = projected_part {
-                let nc = level.hg.vertex_count;
-                project_to_coarse(
-                    pp,
-                    &level.mapping,
-                    nc,
-                    &mut projection_counts,
-                    &mut projection,
-                );
-                std::mem::swap(pp, &mut projection);
-            }
-            levels.push(level);
-            current = &levels.last().unwrap().hg;
-        } else {
-            break;
-        }
+    fn num_vertices(&self) -> usize {
+        self.vertex_count
     }
 
-    // Coarsest level: either the caller's partition projected the whole way
-    // down, or a fresh one grown here. This is the only point in the sweep
-    // where a partition is created rather than improved.
-    let mut part = projected_part
-        .unwrap_or_else(|| initial_partition(current, rng, max_imbalance, scratch, stop));
-
-    // Coarse hyperedges carry the summed weight of every fine hyperedge merged
-    // into them, so a move here can be worth many fine hyperedges.
-    refine_level(current, &mut part, max_imbalance, scratch, stop);
-
-    // Uncoarsening. Each step hands every fine vertex its coarse vertex's side,
-    // then refines with the freedom the finer hypergraph exposes; only the
-    // finest level pays for the localized and flow passes on top.
-    for (li, level) in levels.iter().enumerate().rev() {
-        if stop.reached() {
-            break;
-        }
-        lift_to_fine(&part, &level.mapping, &mut projection);
-        std::mem::swap(&mut part, &mut projection);
-
-        let fine_hg = if li > 0 { &levels[li - 1].hg } else { hg };
-
-        if li == 0 {
-            refine_finest_level(fine_hg, &mut part, max_imbalance, scratch, stop);
-        } else {
-            refine_level(fine_hg, &mut part, max_imbalance, scratch, stop);
-        }
+    fn coarsen_one(&self, rng: &mut Xorshift64, part: Option<&[u8]>) -> Option<(Self, Vec<u32>)> {
+        coarsen_one_level(self, MIN_COARSEN_SIZE, rng, part).map(|level| (level.hg, level.mapping))
     }
 
-    repair_bisection(part, max_imbalance)
-}
-
-fn multilevel_bisect_once(
-    hg: &Hypergraph,
-    rng: &mut Xorshift64,
-    max_imbalance: f64,
-    effort_scale: f64,
-    scratch: &mut FmScratch,
-    stop: &mut BisectionStop,
-) -> Option<Vec<u8>> {
-    let mut part = multilevel_pass(hg, None, rng, max_imbalance, scratch, stop);
-    if stop.stopped() {
-        return None;
+    fn initial_partition(
+        &self,
+        rng: &mut Xorshift64,
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) -> Vec<u8> {
+        initial_partition(self, rng, max_imbalance, scratch, stop)
     }
 
-    let vc_base = max_vcycles(hg.vertex_count);
-    let num_vcycles = (vc_base as f64 * effort_scale.sqrt()).round() as usize;
-    // The first cycle that fails to improve ends the loop, so `num_vcycles` is
-    // a ceiling rather than a count.
-    for _ in 0..num_vcycles {
-        let old_cut = hyperedge_cut(hg, &part);
-        let new_part = multilevel_pass(hg, Some(&part), rng, max_imbalance, scratch, stop);
-        if stop.stopped() {
-            break;
-        }
-        let new_cut = hyperedge_cut(hg, &new_part);
-        if new_cut < old_cut {
-            part = new_part;
-        } else {
-            break;
-        }
+    fn refine_level(
+        &self,
+        part: &mut [u8],
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) {
+        refine_level(self, part, max_imbalance, scratch, stop);
     }
 
-    Some(part)
+    fn refine_finest_level(
+        &self,
+        part: &mut [u8],
+        max_imbalance: f64,
+        scratch: &mut FmScratch,
+        stop: &mut BisectionStop,
+    ) {
+        refine_finest_level(self, part, max_imbalance, scratch, stop);
+    }
+
+    fn cut(&self, part: &[u8]) -> u64 {
+        u64::from(hyperedge_cut(self, part))
+    }
 }
 
 /// Multilevel 2-way bisection of a hypergraph: the best hyperedge cut over
@@ -254,6 +183,7 @@ pub fn multilevel_hypergraph_bisect(
     // Best-of-N on the cut, the objective the caller asked for here; see "Where
     // the two bisectors differ" in the shared partition bookkeeping.
     let restarts = num_hg_restarts(num_vertices, config.effort);
+    let num_vcycles = (max_vcycles(num_vertices) as f64 * config.effort.sqrt()).round() as usize;
     let mut scratch = FmScratch::new();
     let mut stop = BisectionStop::new(None);
     for restart in 0..restarts {
@@ -263,9 +193,9 @@ pub fn multilevel_hypergraph_bisect(
         // keeps its last completed pass.
         let Some(part) = multilevel_bisect_once(
             hg,
+            num_vcycles,
             &mut rng,
             config.max_imbalance,
-            config.effort,
             &mut scratch,
             &mut stop,
         ) else {

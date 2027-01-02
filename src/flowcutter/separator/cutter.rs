@@ -79,9 +79,7 @@ impl NodeSet {
 }
 
 fn bfs_hop_distance(g: &OrigGraph, source: u32, dist: &mut [i32], queue: &mut Vec<u32>) {
-    for d in dist.iter_mut() {
-        *d = i32::MAX;
-    }
+    dist.fill(i32::MAX);
     dist[source as usize] = 0;
     queue.clear();
     queue.push(source);
@@ -156,9 +154,7 @@ impl BasicCutter {
             self.reach[s].clear();
             self.reach_touched[s].clear();
             self.front[s].clear();
-            for p in self.predecessor[s].iter_mut() {
-                *p = NO_PRED;
-            }
+            self.predecessor[s].fill(NO_PRED);
         }
         self.flow.clear();
 

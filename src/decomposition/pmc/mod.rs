@@ -1,36 +1,16 @@
-//! Build a decomposition out of bags taken from several others.
+//! Recombine bags from candidate decompositions via restricted Bouchitté–Todinca DP.
 //!
-//! Every construction here produces a whole tree decomposition and the caller
-//! keeps the narrowest. That throws away the good bags of every other one. This
-//! module keeps them instead: it holds the best few decompositions a run
-//! produced, pools their bags, and searches that pool for the narrowest tree
-//! decomposition whose every bag comes from it.
-//!
-//! The pool holds the best decomposition of every stage the run has, rather
-//! than the best few decompositions overall: what the search needs from a
-//! candidate is a tree shaped differently from the others, and the narrowest
-//! four are usually four near copies of one another. Where they do not all fit,
-//! the bags are shared out — the narrowest tree twice the share of the rest,
-//! and each gives up its narrowest bags first. Each is minimalised on the way
-//! in where there is time for it, so the bags pooled are the cliques of a
-//! minimal triangulation rather than whatever the elimination left.
-//!
-//! The search is the dynamic programme of Bouchitté and Todinca, "Treewidth and
-//! minimum fill-in: grouping the minimal separators", SIAM Journal on Computing
-//! 31(1), 2001, restricted to a list of candidate bags rather than run over all
-//! the potential maximal cliques of the graph. Tamaki, "Computing treewidth via
-//! exact and heuristic lists of minimal separators", 2019, is where the
-//! restricted form comes from.
-//!
-//! The two objects it works with:
+//! Pools bags from candidate decompositions and finds the narrowest tree
+//! decomposition whose bags come from that pool, following Bouchitté and
+//! Todinca (SIAM J. Comput. 31(1), 2001) restricted to a bag list as in
+//! Tamaki (2019):
 //!
 //! - a **block** is a connected component `C` of `G − Ω` for a pool bag `Ω`,
-//!   carried with its separator `N(C)`;
-//! - a **cap** of a block `(C, S)` is a pool bag `Ω` with `S ⊆ Ω ⊆ C ∪ S` and
-//!   at least one vertex inside `C`.
+//!   carried with its separator `S = N(C)`;
+//! - a **cap** of `(C, S)` is a pool bag `Ω` with `S ⊆ Ω ⊆ C ∪ S` and at least
+//!   one vertex in `C`.
 //!
-//! The width of a block is the cheapest way to decompose `C ∪ S` with `S` in
-//! its top bag:
+//! Blocks are evaluated smallest first:
 //!
 //! ```text
 //! width(C, S) = min( |C| + |S| − 1,
@@ -38,31 +18,11 @@
 //!                      max( |Ω| − 1, width of each block of G − Ω inside C ) )
 //! ```
 //!
-//! and the answer is the same expression over the whole graph, minimised over
-//! the choice of top bag. Blocks are evaluated smallest first, so a block's
-//! sub-blocks — strictly smaller — are settled before it and one pass is
-//! enough.
-//!
-//! The tree that comes out is a valid decomposition whatever the pool holds. A
-//! cap and the blocks below it cover every edge inside `C ∪ S`: an edge with
-//! both ends in the cap is in that bag, an edge from the cap into a sub-block
-//! has its cap end in that sub-block's separator, and two sub-blocks share no
-//! edge. Each vertex's bags form a subtree because a block's bags stay inside
-//! `C ∪ S`. So no bag has to be tested for being a potential maximal clique.
-//! The pool always holds the bags of the run's own best decomposition, so the
-//! search does not come back wider than that.
-//!
-//! After the first answer the widest pieces of it — a bag with the bags next to
-//! it in the tree — are decomposed on their own by MCS-M and their cliques
-//! added to the pool, and the programme runs again over the longer list. That
-//! is the growth step of Tamaki's heuristic, and it stops at the deadline or
-//! when a round adds nothing.
-//!
-//! What it costs: a traversal of the graph per pool bag, then one pass over the
-//! blocks, per round. What it holds: the pool and one vertex list per block,
-//! both capped by a constant (see [`Limits`]). It stops collecting rather than
-//! exceed either cap and searches the part of the pool it took in, and it hands
-//! back nothing at its deadline rather than a part-built answer.
+//! Any pool containing a valid decomposition yields a valid decomposition no
+//! wider than it; no bag needs to be tested for being a potential maximal
+//! clique. After the first pass, MCS-M growth adds cliques from the widest
+//! neighbourhoods and re-runs until convergence or deadline, bounded by
+//! [`Limits`].
 
 use std::time::Instant;
 
@@ -200,10 +160,11 @@ impl List {
     /// Take `bag` unless it is already there or a cap is reached. Returns
     /// whether the list grew.
     fn add(&mut self, bag: VertexSet) -> bool {
-        if self.full() || !self.held.insert(bag.clone()) {
+        if self.full() || self.held.contains(&bag) {
             return false;
         }
         self.stored += bag.len();
+        self.held.insert(bag.clone());
         self.bags.push(bag);
         true
     }
@@ -352,9 +313,10 @@ impl BagPool {
                     }
                     let bag = adjacency.set_of(source.bags()[index].vertices());
                     taken += 1;
-                    if !seen.insert(bag.clone()) {
+                    if seen.contains(&bag) {
                         continue;
                     }
+                    seen.insert(bag.clone());
                     stored += bag.len();
                     taken_in_all += 1;
                     bags[rank].push(bag);

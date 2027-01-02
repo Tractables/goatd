@@ -5,6 +5,7 @@
 //! produced it, and one implementation of that judgement is what keeps two
 //! backends from being held to different standards.
 
+use crate::graph::CanonicalEdges;
 use crate::{Graph, TdBag, TreeDecomposition};
 
 /// A named graph a decomposition test runs over: how many vertices it has, and
@@ -81,9 +82,23 @@ pub(crate) fn grid_edges(rows: u32, columns: u32) -> Vec<(u32, u32)> {
     edges
 }
 
+/// The `side` by `side` grid graph in row-major vertex order.
+pub(crate) fn grid(side: u32) -> Graph {
+    Graph::new(side * side, grid_edges(side, side))
+}
+
 /// Edges of the complete graph on `n` vertices in canonical `(u, v)` order.
 pub(crate) fn clique_edges(n: u32) -> Vec<(u32, u32)> {
     (0..n)
         .flat_map(|u| ((u + 1)..n).map(move |v| (u, v)))
         .collect()
+}
+
+/// Put an edge list in the canonical form [`Graph::edges`] describes.
+pub(crate) fn canonical_edges(edges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut canonical = CanonicalEdges::with_capacity(edges.len());
+    for (u, v) in edges {
+        canonical.push(u, v);
+    }
+    canonical.finish()
 }

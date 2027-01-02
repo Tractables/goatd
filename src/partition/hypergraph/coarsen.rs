@@ -7,8 +7,8 @@
 //! merge, a hyperedge left with one pin disappears, and hyperedges that end up
 //! with identical pin sets become one with their weights summed.
 
-use super::model::{Hypergraph, merge_sorted_hyperedges};
-use crate::partition::common::{
+use super::model::{Hypergraph, merge_flat_hyperedges};
+use crate::partition::common::multilevel::{
     coarse_vertex_weights, matching_order, record_match, select_best_neighbor, shrank_enough,
 };
 use crate::rng::Xorshift64;
@@ -94,27 +94,40 @@ pub(super) fn coarsen_one_level(
     let coarse_vertex_weights = coarse_vertex_weights(nc, &coarse_id, &hg.vertex_weights);
 
     let num_hyperedges = hg.num_hyperedges();
-    let mut weighted_hyperedges: Vec<(Vec<u32>, u32)> = Vec::with_capacity(num_hyperedges);
+    let mut raw_pins: Vec<u32> = Vec::with_capacity(hg.num_pins());
+    let mut spans: Vec<(u32, u32, u32)> = Vec::with_capacity(num_hyperedges);
     for hyperedge in 0..num_hyperedges {
         let pins = hg.charged_hyperedge_pins(hyperedge);
-        let mut coarse_pins: Vec<u32> = pins.iter().map(|&v| coarse_id[v as usize]).collect();
-        coarse_pins.sort_unstable();
-        coarse_pins.dedup();
-        if coarse_pins.len() >= 2 {
-            weighted_hyperedges.push((coarse_pins, hg.hyperedge_weights[hyperedge]));
+        let start = raw_pins.len();
+        raw_pins.extend(pins.iter().map(|&v| coarse_id[v as usize]));
+        raw_pins[start..].sort_unstable();
+        let mut write = start;
+        let mut prev = 0u32;
+        for read in start..raw_pins.len() {
+            let pin = raw_pins[read];
+            if read == start || pin != prev {
+                raw_pins[write] = pin;
+                prev = pin;
+                write += 1;
+            }
+        }
+        if write - start >= 2 {
+            raw_pins.truncate(write);
+            spans.push((start as u32, write as u32, hg.hyperedge_weights[hyperedge]));
+        } else {
+            raw_pins.truncate(start);
         }
     }
 
     // Sorting by pin set brings identical coarse hyperedges together so
-    // `merge_sorted_hyperedges` can merge them by summing weights: two
+    // `merge_flat_hyperedges` can merge them by summing weights: two
     // hyperedges that this contraction made indistinguishable are one
     // hyperedge of their combined weight from here up.
-    let (coarse_hyperedges, coarse_hyperedge_weights) =
-        merge_sorted_hyperedges(weighted_hyperedges)
+    let (hyperedge_offsets, pins, coarse_hyperedge_weights) =
+        merge_flat_hyperedges(&raw_pins, spans)
             .expect("coarsening preserves the validated total hyperedge weight");
 
-    let mut coarse_hg =
-        Hypergraph::from_hyperedges(nc, &coarse_hyperedges, Some(&coarse_hyperedge_weights));
+    let mut coarse_hg = Hypergraph::from_csr(nc, hyperedge_offsets, pins, coarse_hyperedge_weights);
     coarse_hg.vertex_weights = coarse_vertex_weights;
 
     Some(CoarseningLevel {

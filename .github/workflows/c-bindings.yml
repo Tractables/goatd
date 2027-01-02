@@ -167,26 +167,82 @@ jobs:
              $NATIVE_STATIC_LIBS -o "$stage/example-static"
           "$stage/example-static"
 
+      - name: Check the pkg-config template
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          version=$(cargo metadata --no-deps --format-version 1 \
+            --manifest-path bindings/c/Cargo.toml | jq -r '.packages[0].version')
+          prefix="$RUNNER_TEMP/pc-prefix"
+          rm -rf "$prefix"
+          mkdir -p "$prefix/include" "$prefix/lib/pkgconfig"
+          cp bindings/c/include/goatd.h "$prefix/include/"
+          cp bindings/c/target/release/libgoatd_c.so bindings/c/target/release/libgoatd_c.a "$prefix/lib/"
+          sed -e "s|@PREFIX@|$prefix|" \
+              -e "s|@VERSION@|$version|" \
+              -e "s|@LIBS_PRIVATE@|$NATIVE_STATIC_LIBS|" \
+              bindings/c/goatd-c.pc.in > "$prefix/lib/pkgconfig/goatd-c.pc"
+          ! grep -E '@[A-Z_]+@' "$prefix/lib/pkgconfig/goatd-c.pc"
+
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          pkg-config --validate goatd-c
+          test "$(pkg-config --modversion goatd-c)" = "$version"
+          pkg-config --cflags goatd-c | grep -F -- "-I$prefix/include"
+          pkg-config --libs goatd-c | grep -F -- "-L$prefix/lib"
+          pkg-config --libs goatd-c | grep -F -- "-lgoatd_c"
+          pkg-config --libs --static goatd-c | grep -F -- "-lstdc++"
+
+          unset LD_LIBRARY_PATH
+          cc -std=c99 -Wall -Wextra bindings/c/example/example.c \
+             $(pkg-config --cflags --libs goatd-c) \
+             -Wl,-rpath,"$prefix/lib" -o "$RUNNER_TEMP/example-pkgconfig"
+          "$RUNNER_TEMP/example-pkgconfig"
+
+      - name: Package the archive (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -eux
+          out=bindings/c/target/release
+          name="goatd-c-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp bindings/c/include/goatd.h LICENSE docs/THIRD-PARTY.md "$name"
+          cp "$out/goatd_c.dll" "$out/goatd_c.dll.lib" "$out/goatd_c.lib" "$name"
+          {
+            echo "System libraries needed when linking goatd_c.lib statically,"
+            echo "from 'cargo rustc --release -- --print native-static-libs':"
+            echo "$NATIVE_STATIC_LIBS"
+          } > "$name/NATIVE-STATIC-LIBS.txt"
+          7z a "$name.zip" "$name"
+          rm -rf "$name"
+          sha256sum "$name.zip" > "$name.zip.sha256"
+          echo "archive contents:"
+          7z l "$name.zip"
+
       # cl.exe is not on PATH until vcvars has run, and vswhere finds the
       # installation without hard-coding the Visual Studio edition. /MD
       # matches the dynamic CRT that Rust and the vendored C++ are built
       # against.
-      - name: Build and run the example (Windows)
+      - name: Build and run the example from the unpacked archive (Windows)
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSPATH=%%i"
           call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set OUT=bindings\c\target\release
+          set "NAME=goatd-c-%TAG%-${{ matrix.target }}"
+          set "STAGE=%RUNNER_TEMP%\unpacked"
+          if exist "%STAGE%" rmdir /s /q "%STAGE%"
+          mkdir "%STAGE%" || exit /b 1
+          7z x "%NAME%.zip" "-o%STAGE%" -y || exit /b 1
+          set "DIR=%STAGE%\%NAME%"
 
-          cl /nologo /MD /W3 /Ibindings\c\include bindings\c\example\example.c ^
-             /Fe:example-shared.exe /link %OUT%\goatd_c.dll.lib || exit /b 1
-          copy %OUT%\goatd_c.dll . || exit /b 1
-          example-shared.exe || exit /b 1
+          cl /nologo /MD /W3 /I"%DIR%" bindings\c\example\example.c ^
+             /Fo:"%STAGE%\example-shared.obj" /Fe:"%STAGE%\example-shared.exe" /link "%DIR%\goatd_c.dll.lib" || exit /b 1
+          copy "%DIR%\goatd_c.dll" "%STAGE%\goatd_c.dll" || exit /b 1
+          "%STAGE%\example-shared.exe" || exit /b 1
 
-          cl /nologo /MD /W3 /Ibindings\c\include bindings\c\example\example.c ^
-             /Fe:example-static.exe /link %OUT%\goatd_c.lib %NATIVE_STATIC_LIBS% || exit /b 1
-          example-static.exe || exit /b 1
+          cl /nologo /MD /W3 /I"%DIR%" bindings\c\example\example.c ^
+             /Fo:"%STAGE%\example-static.obj" /Fe:"%STAGE%\example-static.exe" /link "%DIR%\goatd_c.lib" %NATIVE_STATIC_LIBS% || exit /b 1
+          "%STAGE%\example-static.exe" || exit /b 1
 
       # The example exercises the happy path on all three platforms; these
       # cover the option checks and the array checks it does not reach. Once,
@@ -228,25 +284,6 @@ jobs:
           name: goatd-h
           path: ${{ runner.temp }}/goatd.h
           if-no-files-found: ignore
-
-      - name: Package the archive (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          set -eux
-          out=bindings/c/target/release
-          name="goatd-c-$TAG-${{ matrix.target }}"
-          mkdir "$name"
-          cp bindings/c/include/goatd.h LICENSE docs/THIRD-PARTY.md "$name"
-          cp "$out/goatd_c.dll" "$out/goatd_c.dll.lib" "$out/goatd_c.lib" "$name"
-          {
-            echo "System libraries needed when linking goatd_c.lib statically,"
-            echo "from 'cargo rustc --release -- --print native-static-libs':"
-            echo "$NATIVE_STATIC_LIBS"
-          } > "$name/NATIVE-STATIC-LIBS.txt"
-          7z a "$name.zip" "$name"
-          sha256sum "$name.zip" > "$name.zip.sha256"
-          echo "archive contents:"
-          7z l "$name.zip"
 
       - name: Upload the archive for release attachment
         if: env.IS_RELEASE == 'true'

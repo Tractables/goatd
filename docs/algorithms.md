@@ -161,13 +161,15 @@ single-threaded throughout.
 
 ## Improving the answer
 
-On a budgeted run, four stages take a share of the hard window off its end
-and spend it on the answer the schedule produced. Each starts only where its
-projected work fits the time it has, and its result is kept only where it is
-narrower.
+On a budgeted run, four stages share the hard window with the schedule above:
+on bipartite graphs, **the bipartite lift** takes a share off the front to
+seed an incumbent; after the schedule finishes, **recombination**, **the merge
+loop**, and **local re-triangulation** take shares off the end to narrow the
+answer it produced. Each starts only where its projected work fits the time it
+has, and its result is kept only where it is narrower.
 
-**The bipartite lift** runs first rather than last, on a bipartite graph,
-taking up to 25% off the front of the window.
+**The bipartite lift** runs on a bipartite graph before the schedule, taking
+up to 25% off the front of the window.
 One side is an independent set, so eliminating it adds no edges among the
 eliminated vertices, and what is left is a projection whose decomposition
 lifts to one of the whole graph, of width `max(projection width, largest

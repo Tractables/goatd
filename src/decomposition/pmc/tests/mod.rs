@@ -563,3 +563,52 @@ fn local_merge_exits_early_when_bag_list_is_already_full() {
     pool_v.absorb(&min_deg, 1);
     assert!(super::local_merge(&pool_v, &graph, &min_fill, 0, None).is_none());
 }
+
+#[test]
+fn is_subset_of_union_and_split_borders_match_full_set_operations() {
+    let graph = Graph::new(
+        10,
+        [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (2, 4),
+            (4, 5),
+            (6, 7),
+            (7, 8),
+        ],
+    );
+    let adjacency = Adjacency::of(&graph).unwrap();
+    let mut scratch = super::sets::Scratch::new(&adjacency);
+
+    let a = adjacency.set_of(&[0, 2, 5]);
+    let b = adjacency.set_of(&[1, 3, 5]);
+    let mut union = a.clone();
+    union.union_with(&b);
+    for subset in [
+        &[][..],
+        &[0, 1, 5][..],
+        &[0, 1, 2, 3, 5][..],
+        &[0, 4][..],
+        &[9][..],
+    ] {
+        let candidate = adjacency.set_of(subset);
+        assert_eq!(
+            candidate.is_subset_of_union(&a, &b),
+            candidate.is_subset(&union)
+        );
+    }
+
+    for removed_vertices in [&[2u32][..], &[1, 3][..], &[2, 7][..], &[0, 1, 2, 3][..]] {
+        let removed = adjacency.set_of(removed_vertices);
+        let expected: Vec<_> = adjacency
+            .split(&removed, &mut scratch)
+            .borders
+            .into_iter()
+            .filter(|border| !border.is_empty())
+            .collect();
+        let actual = adjacency.split_borders(&removed, &mut scratch);
+        assert_eq!(actual, expected);
+    }
+}

@@ -3,12 +3,15 @@ use std::time::{Duration, Instant};
 use crate::decomposition::{completion_fits, minimalize_at, vertex_rebuild};
 use crate::elimination::{Order, decompose, engine};
 use crate::portfolio::candidates::CandidateSet;
-use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
-use crate::portfolio::{
-    PortfolioConfig, SamplingPatience, TraceSink, candidates_traced, post_reinsert_merge_loop,
-    project_to_residual, reinsert_at_end, reinsertion_reserve, residual_surgery_cost,
-    residual_vertex_count, run_minimalize_stage, stitch_prefix_back,
+use crate::portfolio::closing::{
+    ReinsertResult, post_reinsert_merge_loop, reinsert_at_end, reinsertion_reserve,
+    run_minimalize_stage, select_raw_reinsert, select_residual_reinsert,
 };
+use crate::portfolio::residual::{
+    project_to_residual, residual_surgery_cost, residual_vertex_count, stitch_prefix_back,
+};
+use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
+use crate::portfolio::{PortfolioConfig, SamplingPatience, TraceSink, candidates_traced};
 use crate::{Graph, TreeDecomposition};
 
 const SEED_ORIGIN: CandidateOrigin = CandidateOrigin {
@@ -1297,5 +1300,484 @@ fn medium_incidence_residual_runs_under_10s_and_30s_budgets() {
             assert_eq!(trace[0].stage, Stage::Reinserted);
             candidates.best().unwrap().validate(&graph).unwrap();
         }
+    }
+}
+
+#[test]
+fn project_to_residual_returns_none_when_active_is_zero_or_full_graph() {
+    // active == 0: a path reduces completely.
+    let path = Graph::new(5, [(0, 1), (1, 2), (2, 3), (3, 4)]);
+    let prebuilt_empty = engine::prebuild(&path, None);
+    assert_eq!(prebuilt_empty.num_active(), 0);
+    let path_td = decompose(&path, Order::MinDegree, 0, None).unwrap();
+    let before = crate::meter::units_spent();
+    assert!(project_to_residual(&path_td, &prebuilt_empty, &path).is_none());
+    assert_eq!(crate::meter::units_spent(), before);
+
+    // active == raw_n: 4x4 torus has no safe reductions.
+    let torus = Graph::new(16, torus_edges(4, 4, 0));
+    let prebuilt_full = engine::prebuild(&torus, None);
+    assert_eq!(prebuilt_full.num_active(), 16);
+    let torus_td = decompose(&torus, Order::MinDegree, 0, None).unwrap();
+    let before = crate::meter::units_spent();
+    assert!(project_to_residual(&torus_td, &prebuilt_full, &torus).is_none());
+    assert_eq!(crate::meter::units_spent(), before);
+}
+
+#[test]
+fn run_minimalize_stage_reserves_stitch_reserve_from_minimalize_deadline() {
+    // 240 disjoint 4x4 tori => 3,840 active vertices plus 160 degree-2 clauses
+    // (raw_n = 4,000). Eight copies of all 4,000 vertices give total_bag_size =
+    // 32,000 (< 1 ms on the meter), surgery = 10 ms, stitch_reserve = 5 ms,
+    // active_sq = 19 ms, and minimalize projected cost = 57 ms.
+    let mut edges = Vec::new();
+    for t in 0..240u32 {
+        edges.extend(torus_edges(4, 4, t * 16));
+    }
+    for i in 0..160u32 {
+        let clause = 3_840 + i;
+        let base = i * 16;
+        edges.push((clause, base));
+        edges.push((clause, base + 5));
+    }
+    let graph = Graph::new(4_000, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 3_840);
+
+    let all_vertices: Vec<u32> = (0..4_000).collect();
+    let bags: Vec<Vec<u32>> = (0..8).map(|_| all_vertices.clone()).collect();
+    let tree_edges: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+    let bloated = TreeDecomposition::new(&graph, bags, tree_edges).unwrap();
+
+    let proj_before = crate::meter::units_spent();
+    let projected =
+        project_to_residual(&bloated, &prebuilt, &graph).expect("bloated covers residual");
+    let projection_units = crate::meter::units_spent() - proj_before;
+    assert!(projection_units < crate::meter::UNITS_PER_MS);
+    assert_eq!(projected.decomposition.bags().len(), 1);
+
+    let surgery = residual_surgery_cost(&bloated, &prebuilt, &graph);
+    let stitch_reserve = surgery / 2;
+    assert!(
+        stitch_reserve >= Duration::from_millis(4),
+        "expected stitch_reserve >= 4 ms, got {stitch_reserve:?}"
+    );
+    let active_sq = 3_840u64 * 3_840;
+    let active_sq_ms = Duration::from_millis(crate::meter::milliseconds_for_units(active_sq));
+    let min_ms = Duration::from_millis(crate::meter::milliseconds_for_units(active_sq * 3));
+
+    // At d_tight = min_ms + stitch_reserve:
+    //   surgery <= d_tight / 4 and surgery + active_sq_ms < d_tight (projection admitted)
+    //   min_ms < d_tight (without stitch_reserve, minimalize_fits would pass)
+    //   min_ms == d_tight - stitch_reserve (with stitch_reserve, minimalize_fits fails strict `<`)
+    let d_tight = min_ms + stitch_reserve;
+    let d_loose = d_tight + Duration::from_millis(1);
+    assert!(surgery <= d_tight / 4);
+    assert!(surgery + active_sq_ms < d_tight);
+    assert!(min_ms < d_tight);
+
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(bloated.clone(), SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch + d_tight),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(
+            crate::meter::units_spent() - before,
+            projection_units,
+            "stitch_reserve must hold back minimalize_fits right at the boundary"
+        );
+        assert!(trace.is_empty());
+    }
+
+    {
+        let epoch = Instant::now();
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(bloated, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let _wall = crate::deadline::WallGuard::new(Some(Instant::now() + Duration::from_secs(2)));
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch + d_loose),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert!(
+            crate::meter::units_spent() - before > projection_units,
+            "1 ms past boundary must clear minimalize_fits and run minimalize_at"
+        );
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].stage, Stage::Minimalized);
+    }
+}
+
+#[test]
+fn run_minimalize_stage_handles_raw_fallback_unchanged_trace_and_wall_guard_skip() {
+    // 1. Raw-graph fallback on uncovered series fill edge (0, 5).
+    let mut edges = torus_edges(4, 4, 0);
+    edges.extend([(16, 0), (16, 5)]);
+    let series_graph = Graph::new(17, edges);
+    let prebuilt = engine::prebuild(&series_graph, None);
+    assert_eq!(prebuilt.num_active(), 16);
+
+    let b1: Vec<u32> = (0..17).filter(|&v| v != 5).collect();
+    let b2: Vec<u32> = (0..17).filter(|&v| v != 0).collect();
+    let uncovered = TreeDecomposition::new(&series_graph, [b1, b2], [(0, 1)]).unwrap();
+    assert!(project_to_residual(&uncovered, &prebuilt, &series_graph).is_none());
+
+    // Gate admitting raw_n (17) falls back to the raw graph and narrows it.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(uncovered.clone(), SEED_ORIGIN);
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &series_graph,
+            &prebuilt,
+            0,
+            Some(17),
+            None,
+            &mut candidates,
+            &mut TraceSink {
+                started: Instant::now(),
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].stage, Stage::Minimalized);
+        assert!(matches!(
+            trace[0].outcome,
+            CandidateOutcome::Produced { best: true, .. }
+        ));
+        let final_td = candidates.best().unwrap();
+        final_td.validate(&series_graph).unwrap();
+        assert!(final_td.treewidth() < uncovered.treewidth());
+    }
+
+    // Gate admitting only active (16 < 17) refuses the raw-graph fallback.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(uncovered.clone(), SEED_ORIGIN);
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &series_graph,
+            &prebuilt,
+            0,
+            Some(16),
+            None,
+            &mut candidates,
+            &mut TraceSink {
+                started: Instant::now(),
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert!(trace.is_empty());
+    }
+
+    // 2. Unchanged-result trace on the residual path when already minimal.
+    let seed = decompose(&series_graph, Order::MinFill, 0, None).unwrap();
+    let projected =
+        project_to_residual(&seed, &prebuilt, &series_graph).expect("min-fill covers residual");
+    let min_res = minimalize_at(projected.decomposition, &projected.graph, None);
+    let already_minimal = stitch_prefix_back(min_res, &prebuilt, &series_graph);
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(already_minimal.clone(), SEED_ORIGIN);
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &series_graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            None,
+            &mut candidates,
+            &mut TraceSink {
+                started: Instant::now(),
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].stage, Stage::Minimalized);
+        assert!(matches!(
+            trace[0].outcome,
+            CandidateOutcome::Produced { best: false, .. }
+        ));
+    }
+
+    // 3. Expired WallGuard skips run_minimalize_stage with 0 charged units.
+    {
+        let epoch = Instant::now();
+        let past = epoch.checked_sub(Duration::from_secs(1)).unwrap_or(epoch);
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(already_minimal, SEED_ORIGIN);
+        let _clock = crate::meter::arm(epoch);
+        let _wall = crate::deadline::WallGuard::new(Some(past));
+        let before = crate::meter::units_spent();
+        let mut trace = Vec::new();
+        run_minimalize_stage(
+            &series_graph,
+            &prebuilt,
+            0,
+            Some(u32::MAX),
+            Some(epoch + Duration::from_secs(10)),
+            &mut candidates,
+            &mut TraceSink {
+                started: epoch,
+                sink: &mut |event| trace.push(event),
+            },
+        );
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert!(trace.is_empty());
+    }
+}
+
+#[test]
+fn reinsert_selection_handles_non_improving_stitched_and_saved_initial_fallbacks() {
+    // 4x4 torus + 1 degree-2 clause so prebuilt has active == 16 and 1 prefix step.
+    let mut edges = torus_edges(4, 4, 0);
+    edges.extend([(16, 0), (16, 5)]);
+    let graph = Graph::new(17, edges);
+    let prebuilt = engine::prebuild(&graph, None);
+    assert_eq!(prebuilt.num_active(), 16);
+
+    let narrow_raw = decompose(&graph, Order::MinFill, 0, None).unwrap();
+    let wide_raw = TreeDecomposition::new(&graph, [(0..17).collect::<Vec<_>>()], []).unwrap();
+    let res_graph = prebuilt.residual_graph();
+    let narrow_res = decompose(&res_graph, Order::MinFill, 0, None).unwrap();
+    let wide_res = TreeDecomposition::new(&res_graph, [(0..16).collect::<Vec<_>>()], []).unwrap();
+    let origin = CandidateOrigin {
+        stage: Stage::Reinserted,
+        seed: 0,
+        pass: Pass::Only,
+    };
+
+    // Residual path, merge_rounds == 0, non-improving stitched result -> report_unchanged.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(narrow_raw.clone(), SEED_ORIGIN);
+        let outcome = select_residual_reinsert(
+            &graph,
+            &prebuilt,
+            origin,
+            ReinsertResult {
+                found: wide_res.clone(),
+                saved_initial: None,
+                improved: 1,
+                merge_rounds: 0,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: false, .. }
+        ));
+        assert_eq!(
+            candidates.best().unwrap().treewidth(),
+            narrow_raw.treewidth()
+        );
+    }
+
+    // Residual path, merge_rounds > 0, merged fails against best while saved_initial beats best.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(wide_raw.clone(), SEED_ORIGIN);
+        let outcome = select_residual_reinsert(
+            &graph,
+            &prebuilt,
+            origin,
+            ReinsertResult {
+                found: wide_res.clone(),
+                saved_initial: Some(narrow_res.clone()),
+                improved: 1,
+                merge_rounds: 1,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: true, .. }
+        ));
+        let winner = candidates.best().unwrap();
+        winner.validate(&graph).unwrap();
+        assert!(winner.treewidth() < wide_raw.treewidth());
+    }
+
+    // Residual path, merge_rounds > 0, both merged and saved_initial beat best -> picks narrower.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(wide_raw.clone(), SEED_ORIGIN);
+        let mid_res = TreeDecomposition::new(
+            &res_graph,
+            [(0..15).collect::<Vec<_>>(), (1..16).collect::<Vec<_>>()],
+            [(0, 1)],
+        )
+        .unwrap();
+        let outcome = select_residual_reinsert(
+            &graph,
+            &prebuilt,
+            origin,
+            ReinsertResult {
+                found: mid_res,
+                saved_initial: Some(narrow_res.clone()),
+                improved: 1,
+                merge_rounds: 1,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: true, .. }
+        ));
+        let stitched_narrow = stitch_prefix_back(narrow_res, &prebuilt, &graph);
+        assert_eq!(
+            candidates.best().unwrap().treewidth(),
+            stitched_narrow.treewidth()
+        );
+    }
+
+    // Residual path, merge_rounds > 0, neither beats best -> report_unchanged.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(narrow_raw.clone(), SEED_ORIGIN);
+        let outcome = select_residual_reinsert(
+            &graph,
+            &prebuilt,
+            origin,
+            ReinsertResult {
+                found: wide_res.clone(),
+                saved_initial: Some(wide_res),
+                improved: 1,
+                merge_rounds: 1,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: false, .. }
+        ));
+    }
+
+    // Raw path, merge_rounds > 0, merged does not beat best -> falls back to saved_initial.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(wide_raw.clone(), SEED_ORIGIN);
+        let outcome = select_raw_reinsert(
+            origin,
+            ReinsertResult {
+                found: wide_raw.clone(),
+                saved_initial: Some(narrow_raw.clone()),
+                improved: 1,
+                merge_rounds: 1,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: true, .. }
+        ));
+        assert_eq!(
+            candidates.best().unwrap().treewidth(),
+            narrow_raw.treewidth()
+        );
+    }
+
+    // Raw path, merge_rounds > 0, neither beats best and saved_initial is None -> report_unchanged.
+    {
+        let mut candidates = CandidateSet::best_only();
+        candidates.push(narrow_raw.clone(), SEED_ORIGIN);
+        let outcome = select_raw_reinsert(
+            origin,
+            ReinsertResult {
+                found: wide_raw,
+                saved_initial: None,
+                improved: 0,
+                merge_rounds: 1,
+            },
+            &mut candidates,
+        );
+        assert!(matches!(
+            outcome,
+            CandidateOutcome::Produced { best: false, .. }
+        ));
+    }
+}
+
+#[test]
+fn post_reinsert_merge_loop_stops_early_on_expired_tight_or_non_improving_bursts() {
+    // K_4 has treewidth 3 and a single optimal bag {0, 1, 2, 3}.
+    let k4 = Graph::new(4, [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]);
+    let optimal = TreeDecomposition::new(&k4, [vec![0, 1, 2, 3]], []).unwrap();
+    let config = PortfolioConfig::standard_with_budget(Duration::from_millis(200));
+
+    // 1. Expired deadline skips with 0 rounds and 0 units.
+    {
+        let epoch = Instant::now();
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let (out, rounds) = post_reinsert_merge_loop(
+            &k4,
+            optimal.clone(),
+            vertex_rebuild::Stop::Exhausted,
+            0,
+            config,
+            epoch,
+        );
+        assert_eq!(rounds, 0);
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(out.treewidth(), 3);
+    }
+
+    // 2. Remaining time below search_cost (MIN_RECOMBINATION_RESERVE = 50 ms) skips with 0 units.
+    {
+        let epoch = Instant::now();
+        let _clock = crate::meter::arm(epoch);
+        let before = crate::meter::units_spent();
+        let (out, rounds) = post_reinsert_merge_loop(
+            &k4,
+            optimal.clone(),
+            vertex_rebuild::Stop::Exhausted,
+            0,
+            config,
+            epoch + Duration::from_millis(10),
+        );
+        assert_eq!(rounds, 0);
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(out.treewidth(), 3);
+    }
+
+    // 3. Generous deadline on already-optimal K_4 breaks on first non-improving burst with 0 rounds.
+    {
+        let epoch = Instant::now();
+        let _clock = crate::meter::arm(epoch);
+        let (out, rounds) = post_reinsert_merge_loop(
+            &k4,
+            optimal,
+            vertex_rebuild::Stop::Exhausted,
+            0,
+            config,
+            epoch + Duration::from_secs(1),
+        );
+        assert_eq!(rounds, 0);
+        out.validate(&k4).unwrap();
     }
 }

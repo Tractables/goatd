@@ -405,7 +405,10 @@ fn canonical_build_cases() -> [(&'static str, u32, EdgeList); 4] {
 fn the_canonical_build_agrees_with_the_deduplicating_one() {
     for (name, n, canonical) in canonical_build_cases() {
         let repeated = with_duplicates(&canonical);
-        assert_eq!(crate::graph::canonical_edges(repeated.clone()), canonical);
+        assert_eq!(
+            crate::tests::td_fixture::canonical_edges(repeated.clone()),
+            canonical
+        );
 
         let from_canonical = EliminationGraph::from_edges(n, &canonical);
         let from_repeated = EliminationGraph::from_edges(n, &repeated);
@@ -434,7 +437,7 @@ fn the_unique_build_agrees_with_the_deduplicating_one_on_an_unsorted_list() {
     for (name, n, canonical) in canonical_build_cases() {
         let shuffled = shuffled_unique(&canonical);
         assert_eq!(
-            crate::graph::canonical_edges(shuffled.clone()),
+            crate::tests::td_fixture::canonical_edges(shuffled.clone()),
             canonical,
             "{name}"
         );

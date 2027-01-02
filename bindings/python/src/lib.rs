@@ -191,7 +191,6 @@ impl TreeDecomposition {
     }
 }
 
-/// Which construction `order` named.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
     MinFill,
@@ -227,18 +226,14 @@ impl Method {
     }
 }
 
-/// The arguments after the chosen order has accepted them.
 struct Knobs {
     order: Method,
     seed: u64,
-    /// One weight per vertex when the order samples its ties, else `None`.
     weights: Option<Vec<u32>>,
     budget: Option<Duration>,
     steps: Option<u64>,
 }
 
-/// Reject an argument the chosen order cannot act on, naming both it and the
-/// orders that take it.
 fn only_with(argument: &str, accepted: bool, order: Method, orders: &str) -> PyResult<()> {
     if accepted {
         return Ok(());
@@ -249,7 +244,6 @@ fn only_with(argument: &str, accepted: bool, order: Method, orders: &str) -> PyR
     )))
 }
 
-/// Check the arguments against the chosen order and fill in the defaults.
 fn knobs(
     num_vertices: u32,
     order: &str,
@@ -301,8 +295,6 @@ fn knobs(
         ));
     }
 
-    // Equal weights make the sampling uniform, which is what the solver does
-    // for `--ties sample` without `--weights`.
     let weights = match (ties, weights) {
         (Some(_), Some(weights)) => Some(weights),
         (Some(_), None) => Some(vec![1; num_vertices as usize]),
@@ -340,15 +332,10 @@ fn construct(
     }
 }
 
-/// Reject `refine` after a portfolio that ends on its own FlowCutter
-/// candidate, which is the same cut the refinement pass looks for.
 fn check_refinement(knobs: &Knobs, refine: bool) -> PyResult<()> {
     if !refine || knobs.order != Method::Portfolio {
         return Ok(());
     }
-    // What settles it is whether the portfolio's schedule ends on that
-    // candidate, so ask the configuration that will run rather than read the
-    // budget a second time here.
     if PortfolioConfig::standalone(knobs.budget).runs_flowcutter_candidate() {
         return Err(PyValueError::new_err(
             "refine is not valid with order=\"portfolio\" and budget_ms: the portfolio ends \
@@ -424,11 +411,9 @@ fn decompose(
             if !refine {
                 return Ok(td);
             }
-            // The budget is a deadline per phase, as it is for every other
-            // phase the docstring lists. Giving the pass what the construction
-            // left of one shared budget made it a no-op on every graph the
-            // construction did not finish early, which is the graph it is
-            // wanted on.
+            // Refinement gets its own budget rather than the remainder of
+            // construction's, so a construction that spends its whole budget
+            // still runs the pass.
             goatd::decomposition::refine_with_flowcutter(td, graph, knobs.budget)
         })
         .map_err(py_error)?;

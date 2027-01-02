@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{Order, engine, execution};
+use super::{Order, engine};
 use crate::{Error, Graph, TreeDecomposition, deadline, meter};
 
 /// Measurements for the graph reduction shared by subsequent candidate runs.
@@ -19,7 +19,8 @@ pub struct Preparation {
 
 /// Per-candidate elimination limits over an already prepared graph.
 ///
-/// Budgets use the construction clock, starting at each [`Prepared::run`].
+/// Budgets use the construction clock, starting at each [`Prepared::run`] or
+/// [`trace`](super::trace()).
 /// With no hard budget specified, the hard cutoff is twice the soft budget.
 /// Limits are cooperative: graph setup and valid-tree reconstruction can finish
 /// after a cutoff. A width bound prunes candidates; it is not a hardness claim.
@@ -196,23 +197,7 @@ impl<'g> Prepared<'g> {
         }
         let result = engine::run_order_prebuilt(
             &mut self.prebuilt,
-            engine::RunSpec {
-                order: order.into(),
-                seed,
-                sample_band: 0,
-                update_order_ties: false,
-                stop: execution::ElimStop {
-                    soft_deadline: deadlines.soft,
-                    hard_deadline: deadlines.hard,
-                    width_bound: config.width_bound,
-                },
-                complete_on_deadline: config.complete_on_deadline,
-                setup_deadline: if config.complete_on_deadline {
-                    None
-                } else {
-                    deadlines.hard
-                },
-            },
+            engine::RunSpec::from_public(order, seed, config, deadlines),
         );
         Ok(match result {
             engine::OrderRun::Completed(ref tree)

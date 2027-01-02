@@ -8,7 +8,8 @@
 
 use super::model::Hypergraph;
 use super::refine_fm::{FmScratch, refine_level};
-use crate::partition::common::{BisectionStop, select_initial_partition};
+use crate::partition::common::BisectionStop;
+use crate::partition::common::multilevel::select_initial_partition;
 use crate::rng::Xorshift64;
 
 /// Grows side 0 outward from `seed` until it holds half the vertex weight;

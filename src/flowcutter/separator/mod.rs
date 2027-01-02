@@ -126,13 +126,8 @@ pub fn find(graph: &Graph, budget: Budget) -> Result<Option<Separator>, Error> {
     Ok(separator.and_then(|separator| result::with_sides(graph, separator)))
 }
 
-/// Milliseconds of construction work since `start`, on whichever clock the
-/// meter is serving.
-///
-/// Outside a metered construction that is the real wall, and every caller
-/// behaves exactly as it did before the meter existed. Inside one it is charged
-/// work, so a loop cannot outrun a budget that was measured against the same
-/// clock.
+/// Milliseconds elapsed since `start` on the active construction clock
+/// (wall time, or charged work while the meter is armed).
 #[inline]
 fn elapsed_since(start: Instant) -> u128 {
     crate::meter::now()
@@ -221,14 +216,8 @@ fn extract_original_separator(g: &OrigGraph, cutter: &Cutter) -> Vec<u32> {
     sep
 }
 
-/// The source and sink the cutter runs between, drawn from the crate's own
-/// generator like every other seeded search here. `None` for a graph with
-/// fewer than two vertices, which has no pair to draw.
-///
-/// `rand`'s documentation says its algorithms may change in any release,
-/// which would move this pass's answer between two versions of the crate that
-/// are otherwise the same. A separator is documented as a function of the
-/// graph and the seed, so the stream has to be one the crate owns.
+/// Draw a distinct source/sink pair from the deterministic search stream, or
+/// `None` for graphs with fewer than two vertices.
 fn select_random_st_pair(n: u32, seed: u64) -> Option<(u32, u32)> {
     if n < 2 {
         return None;

@@ -46,6 +46,9 @@ jobs:
       - name: Test the documentation examples
         run: cargo test --release --doc --locked
 
+      - name: Run the example
+        run: cargo run --release --example basic --locked
+
       # Every other test job is `--release`, which compiles the debug
       # assertions out, so without this one the crate's invariant checks never
       # run anywhere. Release speed with the assertions live; once, on Linux,

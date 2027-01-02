@@ -14,16 +14,17 @@ use crate::graph::{CanonicalEdges, Graph};
 impl Graph {
     /// Render as a PACE `.gr` graph (1-indexed vertices).
     pub fn to_gr(&self) -> String {
-        let mut out = Vec::new();
-        let mut line = Vec::new();
-        line.extend_from_slice(b"p tw ");
-        push_decimal(&mut line, self.num_vertices as usize);
-        line.push(b' ');
-        push_decimal(&mut line, self.edges.len());
-        write_line(&mut out, &mut line).expect("writing a graph into memory cannot fail");
+        let mut out = Vec::with_capacity(self.edges.len().saturating_mul(12).saturating_add(32));
+        out.extend_from_slice(b"p tw ");
+        push_decimal(&mut out, self.num_vertices as usize);
+        out.push(b' ');
+        push_decimal(&mut out, self.edges.len());
+        out.push(b'\n');
         for &(u, v) in &self.edges {
-            write_pair_line(&mut out, &mut line, u as usize + 1, v as usize + 1)
-                .expect("writing a graph into memory cannot fail");
+            push_decimal(&mut out, u as usize + 1);
+            out.push(b' ');
+            push_decimal(&mut out, v as usize + 1);
+            out.push(b'\n');
         }
         String::from_utf8(out).expect("PACE output contains only ASCII")
     }
@@ -206,7 +207,12 @@ impl TreeDecomposition {
     /// A decomposition forest is connected between component roots for the
     /// PACE format; an empty decomposition is written as one empty bag.
     pub fn to_td(&self) -> String {
-        let mut out = Vec::new();
+        let estimated = self
+            .total_bag_size()
+            .saturating_mul(6)
+            .saturating_add(self.bags.len().saturating_mul(12))
+            .saturating_add(32);
+        let mut out = Vec::with_capacity(estimated);
         self.write_td(&mut out)
             .expect("writing a tree decomposition into memory cannot fail");
         String::from_utf8(out).expect("PACE output contains only ASCII")
@@ -297,7 +303,9 @@ fn finish_parsed_td(
         ));
     }
 
-    bags.sort_by_key(|(bag_id, _)| *bag_id);
+    if !bags.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        bags.sort_by_key(|(bag_id, _)| *bag_id);
+    }
     check_parsed_td(&bags, &adj, num_bags, declared_max_bag_size)?;
 
     let decomposition = TreeDecomposition::from_parts(
@@ -452,16 +460,12 @@ fn check_parsed_td(
             bag_id + 1
         )));
     }
-    if let Some((position, _)) = bags
-        .iter()
-        .enumerate()
-        .find(|(position, (bag_id, _))| *bag_id != *position)
-    {
-        return Err(Error::Parse(format!(
-            "bag {} is missing; each of the {num_bags} declared bags is defined once",
-            position + 1
-        )));
-    }
+    debug_assert!(
+        bags.iter()
+            .enumerate()
+            .all(|(position, (bag_id, _))| *bag_id == position),
+        "num_bags distinct sorted ids in 0..num_bags must equal 0..num_bags"
+    );
     let actual_max_bag_size = bags
         .iter()
         .map(|(_, bag)| bag.vertices.len())

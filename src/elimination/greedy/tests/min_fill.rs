@@ -377,3 +377,158 @@ fn min_fill_enforces_hard_deadline_inside_prepare_and_reports_hard_cutoff() {
         "prepare ran {overrun:?} past the hard deadline"
     );
 }
+
+#[test]
+fn weighted_min_fill_enters_cheap_mode_on_small_soft_deadline_and_aborts_on_large_residual() {
+    use std::time::{Duration, Instant};
+
+    use crate::elimination::build_td::build_td_from_ranked_bags;
+    use crate::elimination::execution::ElimSteps;
+    use crate::elimination::greedy::FillScratch;
+
+    let complete_bipartite_edges = |side: u32| -> Vec<(u32, u32)> {
+        let mut edges = Vec::with_capacity((side * side) as usize);
+        for u in 0..side {
+            for v in side..(2 * side) {
+                edges.push((u, v));
+            }
+        }
+        edges
+    };
+
+    // 1. Small residual (n = 80 <= CHEAP_MODE_MAX_ACTIVE): an already-expired
+    // soft deadline degrades immediately in scan_fill (Seeded::CheapMode) and
+    // finishes a valid decomposition.
+    let small_n = 80u32;
+    let small_edges = complete_bipartite_edges(40);
+    let small_weights: Vec<u64> = (0..small_n).map(|v| 1 + u64::from(v % 7)).collect();
+    let small_salt: Vec<u32> = (0..small_n).collect();
+    let small_options = FillOptions {
+        weights: Some(&small_weights),
+        ranked_tail: true,
+    };
+    let small_input = crate::Graph::new(small_n, small_edges.clone());
+
+    let epoch = Instant::now();
+    let _meter = crate::meter::arm(epoch);
+    let mut g_seed_cheap = EliminationGraph::from_edges(small_n, &small_edges);
+    let mut steps = ElimSteps::default();
+    let exit = eliminate_min_fill_with::<false>(
+        &mut g_seed_cheap,
+        &small_salt,
+        small_options,
+        steps.sink(),
+        ElimStop {
+            soft_deadline: Some(epoch),
+            hard_deadline: None,
+            width_bound: None,
+        },
+    );
+    drop(_meter);
+    assert_eq!(exit, ElimExit::Complete);
+    assert_eq!(g_seed_cheap.num_active, 0);
+    assert_eq!(steps.bags.len(), small_n as usize);
+    let mut rank = vec![0u32; small_n as usize];
+    for &(v, step) in &steps.rank_pairs {
+        rank[v as usize] = step as u32;
+    }
+    build_td_from_ranked_bags(steps.bags, &rank)
+        .validate(&small_input)
+        .unwrap();
+
+    // 2. Small residual mid-run transition: measure exact seeding work so
+    // scan_fill finishes Ready and step 0 crosses the soft deadline, triggering
+    // cheap mode mid-elimination while still completing cleanly.
+    let probe_small = EliminationGraph::from_edges(small_n, &small_edges);
+    let probe_epoch = Instant::now();
+    let _probe_meter = crate::meter::arm(probe_epoch);
+    let start_units = crate::meter::units_spent();
+    let mut scratch = FillScratch::new(small_n as usize);
+    let mut nbrs = Vec::new();
+    for v in 0..small_n {
+        let _ = scratch.weighted_fill_and_nbr_weight(&probe_small, v, &small_weights, &mut nbrs);
+    }
+    let small_seed_total = (crate::meter::units_spent() - start_units) + u64::from(small_n) * 100;
+    drop(_probe_meter);
+
+    let unit_ms = crate::meter::UNITS_PER_MS;
+    let small_stop_ms = (small_seed_total + 2_000).div_ceil(unit_ms);
+    let small_pre = small_stop_ms * unit_ms - small_seed_total - 2_000;
+    let mid_epoch = Instant::now();
+    let _mid_meter = crate::meter::arm(mid_epoch);
+    crate::meter::charge(small_pre);
+    let mut g_mid_cheap = probe_small.clone();
+    let mut mid_steps = ElimSteps::default();
+    let mid_exit = eliminate_min_fill_with::<false>(
+        &mut g_mid_cheap,
+        &small_salt,
+        small_options,
+        mid_steps.sink(),
+        ElimStop {
+            soft_deadline: Some(mid_epoch + Duration::from_millis(small_stop_ms)),
+            hard_deadline: None,
+            width_bound: None,
+        },
+    );
+    drop(_mid_meter);
+    assert_eq!(mid_exit, ElimExit::Complete);
+    assert_eq!(g_mid_cheap.num_active, 0);
+    assert_eq!(mid_steps.bags.len(), small_n as usize);
+    let mut mid_rank = vec![0u32; small_n as usize];
+    for &(v, step) in &mid_steps.rank_pairs {
+        mid_rank[v as usize] = step as u32;
+    }
+    build_td_from_ranked_bags(mid_steps.bags, &mid_rank)
+        .validate(&small_input)
+        .unwrap();
+
+    // 3. Large residual (n = 600 > CHEAP_MODE_MAX_ACTIVE): soft deadline crossed
+    // inside step 0's prepare_weighted must return Cutoff::Soft instead of
+    // entering cheap mode.
+    let large_n = 600u32;
+    let large_edges = complete_bipartite_edges(300);
+    let large_weights = vec![2u64; large_n as usize];
+    let large_salt: Vec<u32> = (0..large_n).collect();
+    let probe_large = EliminationGraph::from_edges(large_n, &large_edges);
+
+    let probe_epoch = Instant::now();
+    let _probe_meter = crate::meter::arm(probe_epoch);
+    let start_units = crate::meter::units_spent();
+    let mut large_scratch = FillScratch::new(large_n as usize);
+    let mut large_nbrs = Vec::new();
+    for v in 0..large_n {
+        let _ = large_scratch.weighted_fill_and_nbr_weight(
+            &probe_large,
+            v,
+            &large_weights,
+            &mut large_nbrs,
+        );
+    }
+    let large_seed_total = (crate::meter::units_spent() - start_units) + u64::from(large_n) * 100;
+    drop(_probe_meter);
+
+    let large_stop_ms = (large_seed_total + 50_000).div_ceil(unit_ms);
+    let large_pre = large_stop_ms * unit_ms - large_seed_total - 50_000;
+    let large_epoch = Instant::now();
+    let _large_meter = crate::meter::arm(large_epoch);
+    crate::meter::charge(large_pre);
+    let mut g_large = probe_large;
+    let mut large_steps = ElimSteps::default();
+    let large_exit = eliminate_min_fill_with::<false>(
+        &mut g_large,
+        &large_salt,
+        FillOptions {
+            weights: Some(&large_weights),
+            ranked_tail: true,
+        },
+        large_steps.sink(),
+        ElimStop {
+            soft_deadline: Some(large_epoch + Duration::from_millis(large_stop_ms)),
+            hard_deadline: None,
+            width_bound: None,
+        },
+    );
+    drop(_large_meter);
+    assert_eq!(large_exit, ElimExit::DeadlineReached(Cutoff::Soft));
+    assert!(g_large.num_active > 512);
+}
