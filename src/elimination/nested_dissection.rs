@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use super::execution::{
-    Cutoff, ElimExit, ElimSink, ElimSteps, ElimStop, eliminate_in_order, residual_edges,
+    Cutoff, ElimExit, ElimSink, ElimSteps, ElimStop, active_vertices, eliminate_in_order,
 };
 use super::graph::EliminationGraph;
 use super::greedy::eliminate_min_fill;
@@ -72,14 +72,18 @@ pub(super) fn eliminate_nested_dissection(
     if !complete_on_deadline && expired(stop.hard_deadline) {
         return ElimExit::DeadlineReached(Cutoff::Hard);
     }
-    let (active, adjacency) = residual_edges(graph);
-    // The active vertices are in index order, so a neighbour later in that list
-    // is also the larger of the two original ids and each edge is emitted once.
-    let mut edges: Vec<(u32, u32)> = Vec::new();
-    for (index, neighbours) in adjacency.iter().enumerate() {
-        for &neighbour in neighbours {
-            if neighbour as usize > index {
-                edges.push((active[index], active[neighbour as usize]));
+    let active = active_vertices(graph);
+    // `active` is in ascending index order, so `neighbour > vertex` emits each
+    // undirected edge once in the exact order `collect_live_nbrs_into` yields
+    // each vertex's live neighbours.
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(graph.num_edges);
+    let mut neighbours = Vec::new();
+    for &vertex in &active {
+        neighbours.clear();
+        graph.collect_live_nbrs_into(vertex, &mut neighbours);
+        for &neighbour in &neighbours {
+            if neighbour > vertex {
+                edges.push((vertex, neighbour));
             }
         }
     }

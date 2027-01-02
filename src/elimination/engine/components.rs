@@ -32,6 +32,11 @@ pub(super) struct ComponentScratch {
     /// counts and the components are both fixed for the graph, so every later
     /// candidate reads the same vectors rather than building its own.
     component_fill: Option<Vec<Vec<u64>>>,
+    /// Reusable component-local salt and weight slices across components and
+    /// restarts.
+    sub_salt: Vec<u32>,
+    sub_weight: Vec<u32>,
+    sub_vertex_weight: Vec<u64>,
 }
 
 impl ComponentScratch {
@@ -41,6 +46,9 @@ impl ComponentScratch {
             component_graphs: Vec::new(),
             component_work: None,
             component_fill: None,
+            sub_salt: Vec::new(),
+            sub_weight: Vec::new(),
+            sub_vertex_weight: Vec::new(),
         }
     }
 }
@@ -234,31 +242,37 @@ pub(super) fn run_order_per_component(
         };
 
         // An order that reads no salt has none to re-index.
-        let sub_salt: Vec<u32> = if salt.is_empty() {
-            Vec::new()
+        comp_scratch.sub_salt.clear();
+        if !salt.is_empty() {
+            comp_scratch
+                .sub_salt
+                .extend(comp.iter().map(|&v| salt[v as usize]));
+        }
+        // This component is re-indexed from 0, so a sampling core's weight or
+        // weighted min-fill's vertex weights are re-indexed into reusable
+        // buffers.
+        let sub_order = if let Some(weights) = spec.order.tie_weights() {
+            comp_scratch.sub_weight.clear();
+            comp_scratch
+                .sub_weight
+                .extend(comp.iter().map(|&v| weights[v as usize]));
+            spec.order.with_tie_weights(&comp_scratch.sub_weight)
+        } else if let Some(weights) = spec.order.vertex_weights() {
+            comp_scratch.sub_vertex_weight.clear();
+            comp_scratch
+                .sub_vertex_weight
+                .extend(comp.iter().map(|&v| weights[v as usize]));
+            spec.order
+                .with_vertex_weights(&comp_scratch.sub_vertex_weight)
         } else {
-            comp.iter().map(|&v| salt[v as usize]).collect()
+            spec.order
         };
-        // This component is re-indexed from 0, so a sampling core's weight is
-        // re-indexed with it; a deterministic core has none to re-index.
-        let sub_weight: Option<Vec<u32>> = spec
-            .order
-            .tie_weights()
-            .map(|w| comp.iter().map(|&v| w[v as usize]).collect());
-        let sub_vertex_weight: Option<Vec<u64>> = spec
-            .order
-            .vertex_weights()
-            .map(|w| comp.iter().map(|&v| w[v as usize]).collect());
         let sub_initial_fill = component_fill.map(|fill| fill[comp_idx].as_slice());
 
         // Vary seed per component so sampling orders get independent randomness.
         let sub_spec = RunSpec {
             seed: spec.seed.wrapping_add(comp_idx as u64 + 1),
-            order: match (sub_weight.as_deref(), sub_vertex_weight.as_deref()) {
-                (Some(weights), _) => spec.order.with_tie_weights(weights),
-                (None, Some(weights)) => spec.order.with_vertex_weights(weights),
-                (None, None) => spec.order,
-            },
+            order: sub_order,
             stop,
             ..spec
         };
@@ -267,7 +281,7 @@ pub(super) fn run_order_per_component(
         let (comp_steps, comp_exit, comp_residual) = run_elimination_raw(
             sub_graph,
             &ElimSteps::default(),
-            &sub_salt,
+            &comp_scratch.sub_salt,
             SampleSeed {
                 initial_fill: sub_initial_fill,
                 ..SampleSeed::default()

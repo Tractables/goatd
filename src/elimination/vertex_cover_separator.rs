@@ -78,6 +78,7 @@ fn max_bipartite_matching(
     let mut match_l = vec![None; la];
     let mut match_r = vec![None; lb];
     let mut visited_r: Vec<u32> = vec![0; lb];
+    let mut stack: Vec<KuhnFrame> = Vec::new();
     debug_assert!(la < u32::MAX as usize, "a left-side stamp has to fit u32");
     for u in 0..la {
         let generation = u as u32 + 1;
@@ -88,6 +89,7 @@ fn max_bipartite_matching(
             generation,
             &mut match_l,
             &mut match_r,
+            &mut stack,
         );
     }
     (match_l, match_r)
@@ -98,8 +100,12 @@ fn build_bipartite_boundary(
     edges: &[(u32, u32)],
     part: &[u8],
 ) -> (Vec<u32>, Vec<u32>, Vec<Vec<usize>>) {
-    let mut is_boundary_a = vec![false; n];
-    let mut is_boundary_b = vec![false; n];
+    const NOT_BOUNDARY: u32 = u32::MAX;
+    const MARKED: u32 = u32::MAX - 1;
+
+    // Side-0 and side-1 boundaries are disjoint, so one table records boundary
+    // membership and then each boundary vertex's local side index.
+    let mut idx = vec![NOT_BOUNDARY; n];
     let mut cross_edges: Vec<(u32, u32)> = Vec::new();
     for &(u, v) in edges {
         if part[u as usize] != part[v as usize] {
@@ -108,32 +114,29 @@ fn build_bipartite_boundary(
             } else {
                 (v, u)
             };
-            is_boundary_a[a as usize] = true;
-            is_boundary_b[b as usize] = true;
+            idx[a as usize] = MARKED;
+            idx[b as usize] = MARKED;
             cross_edges.push((a, b));
         }
     }
-    let boundary_a: Vec<u32> = (0..n as u32)
-        .filter(|&i| is_boundary_a[i as usize])
-        .collect();
-    let boundary_b: Vec<u32> = (0..n as u32)
-        .filter(|&i| is_boundary_b[i as usize])
-        .collect();
-
-    let la = boundary_a.len();
-    let mut idx_a = vec![None; n];
-    let mut idx_b = vec![None; n];
-    for (i, &v) in boundary_a.iter().enumerate() {
-        idx_a[v as usize] = Some(i);
-    }
-    for (i, &v) in boundary_b.iter().enumerate() {
-        idx_b[v as usize] = Some(i);
+    let mut boundary_a: Vec<u32> = Vec::new();
+    let mut boundary_b: Vec<u32> = Vec::new();
+    for v in 0..n as u32 {
+        if idx[v as usize] == MARKED {
+            if part[v as usize] == 0 {
+                idx[v as usize] = boundary_a.len() as u32;
+                boundary_a.push(v);
+            } else {
+                idx[v as usize] = boundary_b.len() as u32;
+                boundary_b.push(v);
+            }
+        }
     }
 
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); la];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); boundary_a.len()];
     for &(a, b) in &cross_edges {
-        let ai = idx_a[a as usize].expect("cross-edge endpoint is in the left boundary");
-        let bi = idx_b[b as usize].expect("cross-edge endpoint is in the right boundary");
+        let ai = idx[a as usize] as usize;
+        let bi = idx[b as usize] as usize;
         adj[ai].push(bi);
     }
     for list in &mut adj {
@@ -209,11 +212,13 @@ fn try_kuhn(
     generation: u32,
     match_l: &mut [Option<usize>],
     match_r: &mut [Option<usize>],
+    stack: &mut Vec<KuhnFrame>,
 ) -> bool {
-    let mut stack = vec![KuhnFrame {
+    stack.clear();
+    stack.push(KuhnFrame {
         u: start,
         cursor: 0,
-    }];
+    });
     // What the level below reported, waiting to be acted on by the level above:
     // `Some(true)` means the right vertex that level was tried with is now free
     // to take, `Some(false)` means keep scanning. `None` means nothing to

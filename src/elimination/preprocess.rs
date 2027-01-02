@@ -350,13 +350,15 @@ fn eliminate_series_vertices(
         if stop.reached() {
             return fired;
         }
-        let neighbours = graph.live_neighbours(vertex);
-        if !graph.contains_edge(neighbours[0], neighbours[1]) {
+        buf.clear();
+        graph.collect_live_nbrs_into(vertex, &mut buf);
+        let (a, b) = (buf[0], buf[1]);
+        if !graph.contains_edge(a, b) {
             // The rule fires exactly when the two neighbours are not adjacent,
             // so this elimination is the one that adds the edge between them.
             eliminate_and_record(graph, prefix, marked, vertex, true);
-            marked.mark_around(graph, neighbours[0], &mut buf);
-            marked.mark_around(graph, neighbours[1], &mut buf);
+            marked.mark_around(graph, a, &mut buf);
+            marked.mark_around(graph, b, &mut buf);
             *treewidth_lower_bound = (*treewidth_lower_bound).max(2);
             fired = true;
         }

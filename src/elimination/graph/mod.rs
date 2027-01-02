@@ -559,17 +559,8 @@ impl EliminationGraph {
         }
     }
 
-    /// Return a copy of `v`'s live neighbour list. In bitset mode this reads
-    /// set bits directly and is correct even though `adj` itself goes stale.
-    pub(super) fn live_neighbours(&self, v: u32) -> Vec<u32> {
-        let mut neighbours = Vec::new();
-        self.collect_live_nbrs_into(v, &mut neighbours);
-        neighbours
-    }
-
     /// Eliminate vertex `v` given its pre-collected live neighbours. Avoids
-    /// the extra `live_neighbours` allocation when the caller already has
-    /// them.
+    /// a temporary neighbour allocation when the caller already has them.
     pub(super) fn eliminate_with_nbrs(&mut self, v: u32, neighbours: &[u32]) {
         // The construction meter's single largest charge: one elimination is
         // the unit of work every goatd configuration loops over, so what this

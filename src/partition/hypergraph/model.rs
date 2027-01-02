@@ -72,14 +72,20 @@ impl Hypergraph {
                 hyperedge_weights.len()
             )));
         }
-        let mut normalized = Vec::with_capacity(hyperedges.len());
+        let mut raw_pins: Vec<u32> = Vec::with_capacity(total_pins);
+        let mut spans: Vec<(u32, u32, u32)> = Vec::with_capacity(hyperedges.len());
         for (hyperedge, pins) in hyperedges.iter().enumerate() {
             let weight = hyperedge_weights.map_or(1, |weights| weights[hyperedge]);
-            if let Some(entry) = normalize_hyperedge(hyperedge, pins, weight, num_vertices)? {
-                normalized.push(entry);
-            }
+            validate_and_push_hyperedge(
+                hyperedge,
+                pins,
+                weight,
+                num_vertices,
+                &mut raw_pins,
+                &mut spans,
+            )?;
         }
-        let (canonical_hyperedges, canonical_weights) = merge_sorted_hyperedges(normalized)
+        let (hyperedge_offsets, pins, canonical_weights) = merge_flat_hyperedges(&raw_pins, spans)
             .ok_or_else(|| {
                 Error::InvalidInput("merged hyperedge weight does not fit in u32".into())
             })?;
@@ -93,10 +99,11 @@ impl Hypergraph {
             )));
         }
 
-        Ok(Self::from_hyperedges(
+        Ok(Self::from_csr(
             num_vertices,
-            &canonical_hyperedges,
-            Some(&canonical_weights),
+            hyperedge_offsets,
+            pins,
+            canonical_weights,
         ))
     }
 
@@ -123,11 +130,60 @@ impl Hypergraph {
         })
     }
 
+    /// Total pin entries across all hyperedges.
+    pub(super) fn num_pins(&self) -> usize {
+        self.pins.len()
+    }
+
+    /// Build a hypergraph directly from pre-flattened hyperedge CSR arrays.
+    /// Each hyperedge's pins must already be deduplicated; see
+    /// `from_hyperedges`.
+    pub(super) fn from_csr(
+        num_vertices: usize,
+        hyperedge_offsets: Vec<u32>,
+        pins: Vec<u32>,
+        hyperedge_weights: Vec<u32>,
+    ) -> Self {
+        let num_hyperedges = hyperedge_offsets.len() - 1;
+        // Count vertex degrees and scatter hyperedge indices directly into flat
+        // CSR arrays rather than allocating a `Vec` per vertex.
+        let mut vertex_hyperedge_offsets = vec![0u32; num_vertices + 1];
+        for &v in &pins {
+            vertex_hyperedge_offsets[v as usize + 1] += 1;
+        }
+        for v in 0..num_vertices {
+            vertex_hyperedge_offsets[v + 1] += vertex_hyperedge_offsets[v];
+        }
+        let mut incident_hyperedges = vec![0u32; pins.len()];
+        let mut cursor = vertex_hyperedge_offsets[..num_vertices].to_vec();
+        for hei in 0..num_hyperedges {
+            let start = hyperedge_offsets[hei] as usize;
+            let end = hyperedge_offsets[hei + 1] as usize;
+            let hei = hei as u32;
+            for &v in &pins[start..end] {
+                let slot = &mut cursor[v as usize];
+                incident_hyperedges[*slot as usize] = hei;
+                *slot += 1;
+            }
+        }
+
+        Hypergraph {
+            vertex_count: num_vertices,
+            vertex_weights: vec![1; num_vertices],
+            hyperedge_weights,
+            hyperedge_offsets,
+            pins,
+            vertex_hyperedge_offsets,
+            incident_hyperedges,
+        }
+    }
+
     /// Pins are stored exactly as given: each hyperedge must already be
     /// deduplicated, since `greedy_growing` and the FM passes compare a
     /// running count of pins on one side against the hyperedge's pin count,
     /// and a repeated pin makes a fully-contained hyperedge never reach its own
     /// pin count. `weights` is parallel to `hyperedges`.
+    #[cfg(test)]
     pub(super) fn from_hyperedges(
         num_vertices: usize,
         hyperedges: &[Vec<u32>],
@@ -147,35 +203,7 @@ impl Hypergraph {
             None => vec![1; hyperedges.len()],
         };
 
-        // Count vertex degrees and scatter hyperedge indices directly into flat
-        // CSR arrays rather than allocating a `Vec` per vertex.
-        let mut vertex_hyperedge_offsets = vec![0u32; num_vertices + 1];
-        for &v in &pins {
-            vertex_hyperedge_offsets[v as usize + 1] += 1;
-        }
-        for v in 0..num_vertices {
-            vertex_hyperedge_offsets[v + 1] += vertex_hyperedge_offsets[v];
-        }
-        let mut incident_hyperedges = vec![0u32; pins.len()];
-        let mut cursor = vertex_hyperedge_offsets[..num_vertices].to_vec();
-        for (hei, he) in hyperedges.iter().enumerate() {
-            let hei = hei as u32;
-            for &v in he {
-                let slot = &mut cursor[v as usize];
-                incident_hyperedges[*slot as usize] = hei;
-                *slot += 1;
-            }
-        }
-
-        Hypergraph {
-            vertex_count: num_vertices,
-            vertex_weights: vec![1; num_vertices],
-            hyperedge_weights,
-            hyperedge_offsets,
-            pins,
-            vertex_hyperedge_offsets,
-            incident_hyperedges,
-        }
+        Self::from_csr(num_vertices, hyperedge_offsets, pins, hyperedge_weights)
     }
 
     /// One of the two ways into the pin structure, and therefore one of the two
@@ -243,37 +271,49 @@ impl Hypergraph {
     }
 }
 
-/// Sort `(pins, weight)` pairs by pin set and merge identical pin sets by
-/// summing their weights, returning `None` if a merged weight overflows `u32`.
-pub(super) fn merge_sorted_hyperedges(
-    mut weighted: Vec<(Vec<u32>, u32)>,
-) -> Option<(Vec<Vec<u32>>, Vec<u32>)> {
-    weighted.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let mut canonical_hyperedges: Vec<Vec<u32>> = Vec::with_capacity(weighted.len());
-    let mut canonical_weights: Vec<u32> = Vec::with_capacity(weighted.len());
-    for (pins, weight) in weighted {
-        if canonical_hyperedges
-            .last()
-            .is_some_and(|last| last.as_slice() == pins.as_slice())
-        {
+/// Sort `(start, end, weight)` spans into `raw_pins` by pin slice and merge
+/// identical pin sets into flat `(hyperedge_offsets, pins, weights)` CSR
+/// arrays, returning `None` if a merged weight overflows `u32`.
+pub(super) fn merge_flat_hyperedges(
+    raw_pins: &[u32],
+    mut spans: Vec<(u32, u32, u32)>,
+) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+    spans.sort_unstable_by(|left, right| {
+        raw_pins[left.0 as usize..left.1 as usize]
+            .cmp(&raw_pins[right.0 as usize..right.1 as usize])
+    });
+    let mut hyperedge_offsets = Vec::with_capacity(spans.len() + 1);
+    let mut pins = Vec::with_capacity(raw_pins.len());
+    let mut canonical_weights = Vec::with_capacity(spans.len());
+    hyperedge_offsets.push(0u32);
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    for (start, end, weight) in spans {
+        let slice = &raw_pins[start as usize..end as usize];
+        if !canonical_weights.is_empty() && &pins[prev_start..prev_end] == slice {
             let combined = canonical_weights
                 .last_mut()
                 .expect("a repeated hyperedge has a previous weight");
             *combined = combined.checked_add(weight)?;
         } else {
-            canonical_hyperedges.push(pins);
+            prev_start = pins.len();
+            pins.extend_from_slice(slice);
+            prev_end = pins.len();
+            hyperedge_offsets.push(prev_end as u32);
             canonical_weights.push(weight);
         }
     }
-    Some((canonical_hyperedges, canonical_weights))
+    Some((hyperedge_offsets, pins, canonical_weights))
 }
 
-fn normalize_hyperedge(
+fn validate_and_push_hyperedge(
     hyperedge: usize,
     pins: &[u32],
     weight: u32,
     num_vertices: usize,
-) -> Result<Option<(Vec<u32>, u32)>, Error> {
+    raw_pins: &mut Vec<u32>,
+    spans: &mut Vec<(u32, u32, u32)>,
+) -> Result<(), Error> {
     if pins.is_empty() {
         return Err(Error::InvalidInput(format!(
             "hyperedge {hyperedge} has no pins"
@@ -284,14 +324,19 @@ fn normalize_hyperedge(
             "hyperedge {hyperedge} has weight 0; weights must be positive"
         )));
     }
-    let mut pins = pins.to_vec();
-    pins.sort_unstable();
-    if let Some(&vertex) = pins.iter().find(|&&vertex| vertex as usize >= num_vertices) {
+    let start = raw_pins.len();
+    raw_pins.extend_from_slice(pins);
+    let slice = &mut raw_pins[start..];
+    slice.sort_unstable();
+    if let Some(&vertex) = slice
+        .iter()
+        .find(|&&vertex| vertex as usize >= num_vertices)
+    {
         return Err(Error::InvalidInput(format!(
             "hyperedge {hyperedge} contains vertex {vertex}, outside 0..{num_vertices}"
         )));
     }
-    if let Some(vertex) = pins
+    if let Some(vertex) = slice
         .windows(2)
         .find(|pair| pair[0] == pair[1])
         .map(|pair| pair[0])
@@ -300,8 +345,10 @@ fn normalize_hyperedge(
             "hyperedge {hyperedge} contains vertex {vertex} more than once"
         )));
     }
-    if pins.len() < 2 {
-        return Ok(None);
+    if raw_pins.len() - start < 2 {
+        raw_pins.truncate(start);
+        return Ok(());
     }
-    Ok(Some((pins, weight)))
+    spans.push((start as u32, raw_pins.len() as u32, weight));
+    Ok(())
 }
