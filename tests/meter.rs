@@ -97,3 +97,23 @@ fn an_absurd_charge_does_not_overflow_the_clock() {
     .join()
     .expect("saturation test thread panicked");
 }
+
+#[test]
+fn sub_millisecond_remainders_truncate_toward_zero() {
+    assert_eq!(milliseconds_for_units(0), 0);
+    assert_eq!(milliseconds_for_units(UNITS_PER_MS - 1), 0);
+    assert_eq!(milliseconds_for_units(UNITS_PER_MS), 1);
+    assert_eq!(milliseconds_for_units(2 * UNITS_PER_MS - 1), 1);
+    assert_eq!(milliseconds_for_units(2 * UNITS_PER_MS), 2);
+
+    let epoch = Instant::now();
+    let _guard = arm(epoch);
+    charge(UNITS_PER_MS - 1);
+    assert_eq!(now(), epoch);
+    charge(1);
+    assert_eq!(now(), epoch + Duration::from_millis(1));
+    charge(UNITS_PER_MS - 1);
+    assert_eq!(now(), epoch + Duration::from_millis(1));
+    charge(1);
+    assert_eq!(now(), epoch + Duration::from_millis(2));
+}

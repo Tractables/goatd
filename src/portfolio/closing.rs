@@ -685,11 +685,11 @@ pub(super) fn post_reinsert_merge_loop(
     (current, round)
 }
 
-struct ReinsertResult {
-    found: TreeDecomposition,
-    saved_initial: Option<TreeDecomposition>,
-    improved: usize,
-    merge_rounds: u64,
+pub(super) struct ReinsertResult {
+    pub(super) found: TreeDecomposition,
+    pub(super) saved_initial: Option<TreeDecomposition>,
+    pub(super) improved: usize,
+    pub(super) merge_rounds: u64,
 }
 
 fn run_reinsert_and_merge(
@@ -714,7 +714,7 @@ fn run_reinsert_and_merge(
     }
 }
 
-fn select_residual_reinsert(
+pub(super) fn select_residual_reinsert(
     graph: &Graph,
     prebuilt: &engine::Prebuilt,
     origin: CandidateOrigin,
@@ -766,7 +766,7 @@ fn select_residual_reinsert(
     }
 }
 
-fn select_raw_reinsert(
+pub(super) fn select_raw_reinsert(
     origin: CandidateOrigin,
     result: ReinsertResult,
     candidates: &mut CandidateSet,

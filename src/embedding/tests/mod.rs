@@ -518,3 +518,135 @@ fn empty_and_edgeless_graphs_produce_zero_coordinates() {
     assert_eq!(weights_periph, weights_central);
     assert!(weights_periph.windows(2).all(|pair| pair[0] < pair[1]));
 }
+
+#[test]
+fn compute_on_matches_compute_bits_and_meter_units_for_all_and_subset_moving() {
+    use crate::adjacency::Adjacency;
+
+    let connected = grid(4);
+    let with_isolate = Graph::new(17, connected.edges().iter().copied());
+    for graph in [connected, with_isolate] {
+        let adj = Adjacency::of(&graph);
+        let before_compute = crate::meter::units_spent();
+        let via_compute = Embedding::compute(
+            &graph,
+            3,
+            11,
+            DEFAULT_MAX_ROUNDS,
+            DEFAULT_PATIENCE,
+            DEFAULT_TOLERANCE,
+            &mut || false,
+        );
+        let compute_units = crate::meter::units_spent() - before_compute;
+
+        let before_on = crate::meter::units_spent();
+        let via_on = Embedding::compute_on(
+            &adj,
+            3,
+            11,
+            DEFAULT_MAX_ROUNDS,
+            DEFAULT_PATIENCE,
+            DEFAULT_TOLERANCE,
+            &mut || false,
+        );
+        let on_units = crate::meter::units_spent() - before_on;
+
+        assert_eq!(via_compute, via_on);
+        assert_eq!(compute_units, on_units);
+    }
+}
+
+#[test]
+fn patience_zero_matches_patience_one_and_max_rounds_zero_skips_loop() {
+    let graph = grid(4);
+
+    let mut rounds_zero = 0usize;
+    let emb_zero = Embedding::compute(
+        &graph,
+        2,
+        5,
+        DEFAULT_MAX_ROUNDS,
+        0,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            rounds_zero += 1;
+            false
+        },
+    );
+    let mut rounds_one = 0usize;
+    let emb_one = Embedding::compute(
+        &graph,
+        2,
+        5,
+        DEFAULT_MAX_ROUNDS,
+        1,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            rounds_one += 1;
+            false
+        },
+    );
+    assert_eq!(emb_zero, emb_one);
+    assert_eq!(rounds_zero, rounds_one);
+    assert!(rounds_zero > 0);
+
+    // max_rounds == 0 skips all averaging/whitening rounds and keeps isolates at exact +0.0.
+    let with_isolate = Graph::new(17, graph.edges().iter().copied());
+    let mut stop_calls = 0usize;
+    let before = crate::meter::units_spent();
+    let emb_no_rounds = Embedding::compute(
+        &with_isolate,
+        2,
+        5,
+        0,
+        DEFAULT_PATIENCE,
+        DEFAULT_TOLERANCE,
+        &mut || {
+            stop_calls += 1;
+            false
+        },
+    );
+    let spent = crate::meter::units_spent() - before;
+    assert_eq!(stop_calls, 0);
+    assert_eq!(
+        spent,
+        (with_isolate.num_vertices() as usize + with_isolate.edges().len() * 2) as u64
+    );
+    assert!(
+        emb_no_rounds
+            .coord(16)
+            .iter()
+            .all(|v| v.to_bits() == 0.0f32.to_bits())
+    );
+    for v in 0..16u32 {
+        assert!(
+            emb_no_rounds
+                .coord(v)
+                .iter()
+                .all(|&x| (0.0..1.0).contains(&x))
+        );
+    }
+}
+
+#[test]
+fn disconnected_graphs_produce_finite_deterministic_embeddings() {
+    let mut edges = grid(3).edges().to_vec();
+    edges.extend(grid(3).edges().iter().map(|&(u, v)| (u + 9, v + 9)));
+    // Two disjoint 3x3 grids (18 vertices) plus one isolated vertex 18.
+    let graph = Graph::new(19, edges);
+
+    let first = settle(&graph, 3, 7, DEFAULT_MAX_ROUNDS);
+    let second = settle(&graph, 3, 7, DEFAULT_MAX_ROUNDS);
+    assert_eq!(first, second);
+    for v in 0..18u32 {
+        assert!(first.coord(v).iter().all(|x| x.is_finite()));
+    }
+    assert!(
+        first
+            .coord(18)
+            .iter()
+            .all(|x| x.to_bits() == 0.0f32.to_bits())
+    );
+    let weights = first.rank_weights(true);
+    assert_eq!(weights.len(), 19);
+}

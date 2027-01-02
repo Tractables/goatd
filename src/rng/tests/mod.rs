@@ -1,4 +1,4 @@
-use super::{Xorshift64, fmix64, restart_seed};
+use super::{Xorshift64, bisector_stream, fmix64, restart_seed, search_stream};
 use crate::portfolio::SECOND_CANDIDATE_SEED_OFFSET;
 
 #[test]
@@ -36,6 +36,29 @@ fn zero_is_the_documented_fixed_point() {
     let mut rng = Xorshift64::from_state(0);
 
     assert!((0..8).all(|_| rng.next_u64() == 0));
+}
+
+#[test]
+fn search_stream_and_bisector_stream_avoid_zero_fixed_point_and_differ() {
+    let mut search = search_stream(0);
+    let mut bisector = bisector_stream(0);
+    let search_draws: Vec<u64> = (0..8).map(|_| search.next_u64()).collect();
+    let bisector_draws: Vec<u64> = (0..8).map(|_| bisector.next_u64()).collect();
+
+    assert!(search_draws.iter().all(|&x| x != 0));
+    assert!(bisector_draws.iter().all(|&x| x != 0));
+    assert_ne!(search_draws, bisector_draws);
+}
+
+#[test]
+fn below_one_always_returns_zero_and_advances_state() {
+    let mut by_below = search_stream(7);
+    let mut by_next = search_stream(7);
+    for _ in 0..8 {
+        assert_eq!(by_below.below(1), 0);
+        let _ = by_next.next_u64();
+    }
+    assert_eq!(by_below.next_u64(), by_next.next_u64());
 }
 
 #[test]

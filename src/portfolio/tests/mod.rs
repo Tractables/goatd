@@ -2934,3 +2934,241 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
         "bipartite-lift sub-portfolio must not emit Stage::RelativeFill before closing: {sub_stages:?}"
     );
 }
+
+#[test]
+fn extra_sample_handles_alternating_zero_band_and_min_degree_restarts_with_relative_fill() {
+    let weights = [1; 5];
+
+    // 1. band.alternate = true: non-relative-fill restarts alternate 0 and width;
+    // relative-fill restarts at restart % 8 == 7 alternate 0 and width by relative_index.
+    let alt = Schedule {
+        band: SampleBand {
+            width: 3,
+            alternate: true,
+        },
+        ..schedule(17, false, &weights)
+    };
+    for restart in 0..32u64 {
+        let sample = extra_sample(alt, 46 + restart).unwrap();
+        if restart % 8 == 7 {
+            assert_eq!(
+                sample.order,
+                EngineOrder::RelativeFillSampled { weights: &weights }
+            );
+            assert_eq!(sample.pool_slot, Stage::RelativeFill.slot());
+            let expected_band = if (restart / 8).is_multiple_of(2) {
+                0
+            } else {
+                3
+            };
+            assert_eq!(sample.band, expected_band, "alt relative restart {restart}");
+        } else {
+            assert_eq!(
+                sample.order,
+                EngineOrder::Public(Order::MinFillSampled { weights: &weights })
+            );
+            let expected_band = if restart.is_multiple_of(2) { 0 } else { 3 };
+            assert_eq!(sample.band, expected_band, "alt min-fill restart {restart}");
+        }
+    }
+
+    // 2. band.width = 0: every restart (including relative-fill) draws at band 0.
+    let exact = Schedule {
+        band: SampleBand {
+            width: 0,
+            alternate: false,
+        },
+        ..schedule(17, false, &weights)
+    };
+    for restart in 0..24u64 {
+        let sample = extra_sample(exact, 46 + restart).unwrap();
+        assert_eq!(sample.band, 0, "zero-band restart {restart}");
+    }
+
+    // 3. min_degree_restarts = true: ignores relative_fill_restarts and emits only MinDegreeSampled.
+    let min_deg = Schedule {
+        relative_fill_restarts: true,
+        ..schedule(17, true, &weights)
+    };
+    for restart in 0..24u64 {
+        let sample = extra_sample(min_deg, restart).unwrap();
+        assert_eq!(
+            sample.order,
+            EngineOrder::Public(Order::MinDegreeSampled { weights: &weights })
+        );
+        assert_eq!(sample.stage, Stage::MinDegree);
+        assert_eq!(sample.pool_slot, Stage::MinDegree.slot());
+        assert_eq!(sample.band, 0);
+    }
+}
+
+#[test]
+fn run_relative_fill_samples_respects_expired_deadline_and_pass_label() {
+    let graph = triangulated_grid(4);
+    let weights = vec![1u32; graph.num_vertices() as usize];
+    let config = PortfolioConfig::standard();
+    let epoch = Instant::now();
+
+    // Expired restart_deadline runs 0 draws and charges 0 units.
+    {
+        let _clock = crate::meter::arm(epoch);
+        let mut prepared = super::prepare_portfolio_run(
+            &graph,
+            17,
+            config,
+            super::Collection::best_only(false),
+            6,
+        )
+        .unwrap();
+        let before = crate::meter::units_spent();
+        let mut events = Vec::new();
+        let mut sink = super::TraceSink {
+            started: epoch,
+            sink: &mut |e| events.push(e),
+        };
+        let cost = super::run_relative_fill_samples(
+            &weights,
+            false,
+            Some(epoch),
+            None,
+            &mut prepared,
+            &mut sink,
+        );
+        assert_eq!(crate::meter::units_spent() - before, 0);
+        assert_eq!(cost, Duration::ZERO);
+        assert!(events.is_empty());
+    }
+
+    // Live deadline reports Pass::Plain when hedged=true and Pass::Only when hedged=false.
+    for (hedged, expected_pass) in [(true, Pass::Plain), (false, Pass::Only)] {
+        let _clock = crate::meter::arm(epoch);
+        let mut prepared = super::prepare_portfolio_run(
+            &graph,
+            17,
+            config,
+            super::Collection::best_only(false),
+            6,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let mut sink = super::TraceSink {
+            started: epoch,
+            sink: &mut |e| events.push(e),
+        };
+        let _ = super::run_relative_fill_samples(
+            &weights,
+            hedged,
+            Some(epoch + Duration::from_secs(1)),
+            None,
+            &mut prepared,
+            &mut sink,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, Stage::RelativeFill);
+        assert_eq!(events[0].pass, expected_pass);
+    }
+}
+
+#[test]
+fn unbudgeted_standard_non_bipartite_skips_pre_recombine_draw_and_keeps_interleaved_restarts() {
+    let graph = triangulated_grid(5);
+    let weights = vec![1u32; graph.num_vertices() as usize];
+    let config = PortfolioConfig::standard()
+        .with_sampling_runs(16)
+        .with_hedge(Hedge::Off);
+
+    let mut stages = Vec::new();
+    let td = super::decompose_traced(&graph, &weights, 17, config, &mut |e| {
+        stages.push(e.stage);
+    })
+    .unwrap();
+    td.validate(&graph).unwrap();
+    assert!(
+        !stages.contains(&Stage::RelativeFill),
+        "unbudgeted standard() without diverse/recombine/local_merge must skip pre-recombine draw: {stages:?}"
+    );
+    let sample_count = stages.iter().filter(|&&s| s == Stage::Sample).count();
+    assert_eq!(
+        sample_count, 16,
+        "all 16 ordinary restarts (including interleaved relative-fill) trace as Stage::Sample: {stages:?}"
+    );
+}
+
+#[test]
+fn stage_budget_state_subtracts_relative_fill_and_cardinality_costs() {
+    let epoch = Instant::now();
+    let _clock = crate::meter::arm(epoch);
+    let mut state = super::StageBudgetState {
+        started: epoch,
+        non_plain_cost: Duration::from_millis(40),
+        reserve: 0.5,
+        restart_deadline: Some(epoch + Duration::from_millis(200)),
+        budget: None,
+        stage_started: Duration::ZERO,
+    };
+    let mut events = Vec::new();
+    let mut sink = super::TraceSink {
+        started: epoch,
+        sink: &mut |e| events.push(e),
+    };
+
+    // Elapsed = 100 ms; plain = 100 - 40 = 60 ms; remaining = 100 ms => allowance = 50 ms.
+    crate::meter::charge(100 * crate::meter::UNITS_PER_MS);
+    assert!(state.enter_stage(0, 2, 0, &mut sink));
+    assert!(events.is_empty());
+
+    // Stage 0 spends 70 ms (> plain = 60 ms), so projected = min(70, 60) = 60 ms.
+    crate::meter::charge(70 * crate::meter::UNITS_PER_MS);
+    assert!(!state.enter_stage(1, 2, 0, &mut sink));
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].outcome,
+        CandidateOutcome::StageSkipped {
+            projected: Duration::from_millis(60),
+            spent: Duration::from_millis(70),
+            allowance: Duration::from_millis(50),
+        }
+    );
+}
+
+#[test]
+fn mixed_disconnected_bipartite_and_triangle_graph_is_non_bipartite_and_runs_relative_fill() {
+    // 4x4 bipartite grid (0..16) plus a disjoint triangle (16, 17, 18).
+    let mut edges = grid(4).edges().to_vec();
+    edges.extend([(16, 17), (17, 18), (16, 18)]);
+    let graph = Graph::new(19, edges);
+    assert!(!super::bipartite_lift::is_bipartite(&graph));
+
+    let weights = vec![1u32; graph.num_vertices() as usize];
+    let epoch = Instant::now();
+    let _clock = crate::meter::arm(epoch);
+    let mut config = PortfolioConfig::standard_with_budget(Duration::from_secs(2))
+        .with_hard_budget(Duration::from_secs(4))
+        .with_sampling_runs(8)
+        .with_restarts_to_deadline(false)
+        .without_merge_loop();
+    config.flowcutter_budget = None;
+
+    let mut stages = Vec::new();
+    let td = super::decompose_traced(&graph, &weights, 17, config, &mut |e| {
+        stages.push(e.stage);
+    })
+    .unwrap();
+    td.validate(&graph).unwrap();
+    assert!(
+        !stages.contains(&Stage::BipartiteLift),
+        "odd cycle in second component must suppress bipartite lift: {stages:?}"
+    );
+    let recombined = stages
+        .iter()
+        .position(|&s| s == Stage::Recombined)
+        .expect("recombine ran");
+    let pre_rel = stages[..recombined]
+        .iter()
+        .filter(|&&s| s == Stage::RelativeFill)
+        .count();
+    assert_eq!(
+        pre_rel, 1,
+        "mixed disconnected non-bipartite graph must run pre-recombine sampled relative-fill: {stages:?}"
+    );
+}

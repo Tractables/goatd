@@ -383,3 +383,83 @@ fn assert_rejection_mentions<T>(result: Result<T, goatd::Error>, what: &str, exp
         );
     }
 }
+
+#[test]
+fn a_disconnected_bag_graph_with_n_minus_one_edges_fails_connectivity() {
+    // 4 bags, 3 tree edges forming a triangle on bags 1-2-3 plus isolated bag 4:
+    // passes edge-count check (3 == 4 - 1) and reaches check_bag_tree_connectivity.
+    let td_str = "s td 4 1 4\nb 1 1\nb 2 2\nb 3 3\nb 4 4\n1 2\n2 3\n1 3\n";
+    assert_rejection_mentions(
+        TreeDecomposition::from_td(td_str),
+        "disconnected 4-bag/3-edge triangle plus isolate",
+        &["bag 4", "not connected"],
+    );
+}
+
+#[test]
+fn out_of_order_bags_in_td_parse_into_indexed_bag_order() {
+    let td_str = "s td 3 2 4\nb 3 3 4\nb 1 1 2\nb 2 2 3\n1 2\n2 3\n";
+    let td = TreeDecomposition::from_td(td_str).expect("out-of-order bags parse");
+    assert_eq!(td.bags().len(), 3);
+    assert_eq!(td.bags()[0].vertices(), [0, 1]);
+    assert_eq!(td.bags()[1].vertices(), [1, 2]);
+    assert_eq!(td.bags()[2].vertices(), [2, 3]);
+    let path = Graph::new(4, [(0, 1), (1, 2), (2, 3)]);
+    td.validate(&path).expect("valid path decomposition");
+}
+
+#[test]
+fn write_td_handles_empty_decomposition_and_disconnected_forest() {
+    // Empty graph and 0-bag decomposition serializes as one empty bag.
+    let empty_graph = Graph::new(0, []);
+    let empty_td = TreeDecomposition::new(&empty_graph, Vec::<Vec<u32>>::new(), [])
+        .expect("empty decomposition of empty graph is valid");
+    assert!(empty_td.bags().is_empty());
+    let rendered_empty = empty_td.to_td();
+    assert_eq!(rendered_empty, "s td 1 0 0\nb 1\n");
+    let parsed_empty = TreeDecomposition::from_td(&rendered_empty).expect("empty .td parses");
+    parsed_empty
+        .validate(&empty_graph)
+        .expect("parsed empty .td validates");
+
+    // Disconnected 2-component forest connects its roots in PACE .td output.
+    let forest_graph = Graph::new(4, [(0, 1), (2, 3)]);
+    let forest_td = TreeDecomposition::new(&forest_graph, [vec![0, 1], vec![2, 3]], [])
+        .expect("disconnected bag forest is valid");
+    let rendered_forest = forest_td.to_td();
+    assert_eq!(rendered_forest, "s td 2 2 4\nb 1 1 2\nb 2 3 4\n1 2\n");
+    let parsed_forest = TreeDecomposition::from_td(&rendered_forest).expect("forest .td parses");
+    parsed_forest
+        .validate(&forest_graph)
+        .expect("parsed forest .td validates");
+}
+
+#[test]
+fn from_gr_handles_empty_comment_only_wrong_format_three_token_and_zero_vertex_inputs() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("", "empty input", &["no problem line"]),
+        (
+            "c comment only\n\n",
+            "comment-only input",
+            &["no problem line"],
+        ),
+        (
+            "p cnf 2 1\n1 2\n",
+            "wrong problem format",
+            &["malformed problem line"],
+        ),
+        (
+            "p tw 3 1\n1 2 3\n",
+            "three-token edge line",
+            &["malformed edge line"],
+        ),
+    ];
+    for &(text, what, expected) in cases {
+        assert_rejection_mentions(Graph::from_gr(text), what, expected);
+    }
+
+    let empty = Graph::from_gr("p tw 0 0\n").expect("zero-vertex graph parses");
+    assert_eq!(empty.num_vertices(), 0);
+    assert!(empty.edges().is_empty());
+    assert_eq!(empty.to_gr(), "p tw 0 0\n");
+}
