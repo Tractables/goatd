@@ -404,12 +404,13 @@ fn bag_tree(decomposition: &TreeDecomposition) -> (Vec<Vec<u32>>, Vec<(usize, us
         .iter()
         .enumerate()
         .flat_map(|(left, neighbours)| {
-            neighbours.iter().filter_map(move |&right| {
-                (left < right).then(|| {
+            neighbours
+                .iter()
+                .filter(move |&&right| left < right)
+                .map(move |&right| {
                     let (a, b) = (position[left], position[right]);
                     (a.min(b), a.max(b))
                 })
-            })
         })
         .collect();
     edges.sort_unstable();

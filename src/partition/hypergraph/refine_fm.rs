@@ -20,7 +20,7 @@ use crate::partition::common::BisectionStop;
 use crate::partition::common::balance::fm_balance;
 use crate::partition::common::fm::{GainBuckets, MoveLog, select_move, select_region_move};
 
-pub(super) struct FmScratch {
+pub(in crate::partition) struct FmScratch {
     gain: Vec<i64>,
     locked: Vec<bool>,
     log: MoveLog,

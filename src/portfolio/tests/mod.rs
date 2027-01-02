@@ -3107,19 +3107,27 @@ fn stage_budget_state_subtracts_relative_fill_and_cardinality_costs() {
         stage_started: Duration::ZERO,
     };
     let mut events = Vec::new();
-    let mut sink = super::TraceSink {
-        started: epoch,
-        sink: &mut |e| events.push(e),
-    };
 
     // Elapsed = 100 ms; plain = 100 - 40 = 60 ms; remaining = 100 ms => allowance = 50 ms.
     crate::meter::charge(100 * crate::meter::UNITS_PER_MS);
-    assert!(state.enter_stage(0, 2, 0, &mut sink));
+    {
+        let mut sink = super::TraceSink {
+            started: epoch,
+            sink: &mut |e| events.push(e),
+        };
+        assert!(state.enter_stage(0, 2, 0, &mut sink));
+    }
     assert!(events.is_empty());
 
     // Stage 0 spends 70 ms (> plain = 60 ms), so projected = min(70, 60) = 60 ms.
     crate::meter::charge(70 * crate::meter::UNITS_PER_MS);
-    assert!(!state.enter_stage(1, 2, 0, &mut sink));
+    {
+        let mut sink = super::TraceSink {
+            started: epoch,
+            sink: &mut |e| events.push(e),
+        };
+        assert!(!state.enter_stage(1, 2, 0, &mut sink));
+    }
     assert_eq!(events.len(), 1);
     assert_eq!(
         events[0].outcome,

@@ -284,7 +284,7 @@ pub(super) fn merge_flat_hyperedges(
     });
     let mut hyperedge_offsets = Vec::with_capacity(spans.len() + 1);
     let mut pins = Vec::with_capacity(raw_pins.len());
-    let mut canonical_weights = Vec::with_capacity(spans.len());
+    let mut canonical_weights: Vec<u32> = Vec::with_capacity(spans.len());
     hyperedge_offsets.push(0u32);
     let mut prev_start = 0usize;
     let mut prev_end = 0usize;
