@@ -17,11 +17,12 @@
 
 use std::time::Instant;
 
-use super::{
-    CHEAP_MODE_MAX_ACTIVE, Cutoff, DeadlinePacer, ElimEntry, ElimExit, ElimSink, ElimStop,
-    EliminationGraph, exceeds_width_bound, take_bag,
-};
+use super::{CHEAP_MODE_MAX_ACTIVE, ElimEntry};
 use crate::deadline::expired;
+use crate::elimination::execution::{
+    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
+};
+use crate::elimination::graph::EliminationGraph;
 
 /// How a core's initial scoring pass ended.
 pub(super) enum Seeded {

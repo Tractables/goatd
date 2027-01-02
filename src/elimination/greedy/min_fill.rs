@@ -9,18 +9,25 @@
 //! elimination. Heap generations discard the older entries those updates
 //! replace.
 //!
-//! Past the soft deadline, residuals above [`CHEAP_MODE_MAX_ACTIVE`] active
-//! vertices stop with [`Cutoff::Soft`] so the engine completes the residual;
-//! smaller residuals continue in cheap mode — neighbours are re-pushed with
-//! fill 0, so the rest of the elimination pops in degree order. What cheap mode
-//! emits is still a complete decomposition, but no longer a min-fill one, and
-//! the returned decomposition does not record that transition.
+//! Past the soft deadline, residuals above [`super::CHEAP_MODE_MAX_ACTIVE`]
+//! active vertices stop with [`crate::elimination::Cutoff::Soft`] so the engine
+//! completes the residual; smaller residuals continue in cheap mode — neighbours
+//! are re-pushed with fill 0, so the rest of the elimination pops in degree
+//! order. What cheap mode emits is still a complete decomposition, but no
+//! longer a min-fill one, and the returned decomposition does not record that
+//! transition.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::time::Instant;
 
+use super::ElimEntry;
 use super::deterministic::{AfterElim, ElimPolicy, Seeded, eliminate_greedy};
-use super::*;
+use super::fill_affected::{FillAffected, WeightedElim};
+use super::fill_count::FillScratch;
 use crate::deadline::expired;
+use crate::elimination::execution::{DeadlinePacer, ElimExit, ElimSink, ElimStop};
+use crate::elimination::graph::EliminationGraph;
 
 /// Heap entry ordered by fill or fill/degree, then degree and salt.
 ///

@@ -1,13 +1,15 @@
 use crate::elimination::execution::{ElimExit, ElimSink, ElimStop};
 use crate::elimination::graph::EliminationGraph;
+use crate::elimination::greedy::bucket_map::{
+    BucketMap, BucketStorage, PriorityBuckets, uniform_sampling_mass,
+};
+use crate::elimination::greedy::fill_affected::FillAffected;
+use crate::elimination::greedy::fill_count::FillScratch;
 use crate::elimination::greedy::min_fill::eliminate_min_fill;
+use crate::elimination::greedy::sampling::SampleScratch;
 use crate::elimination::greedy::sampling::{
     FillPriority, RELATIVE_FILL_SCALE, SampleDraw, SampleSeed, eliminate_sampled_relative_fill,
     fill_of, seed_bucket, set_fill_and_bucket, update_neighbours,
-};
-use crate::elimination::greedy::{
-    BucketMap, BucketStorage, FillAffected, FillScratch, PriorityBuckets, SampleScratch,
-    uniform_sampling_mass,
 };
 
 fn check_order<const RELATIVE: bool>(edges: &[(u32, u32)], salt: &[u32]) -> Vec<u32> {

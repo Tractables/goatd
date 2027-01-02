@@ -9,9 +9,13 @@
 //! the bags it emits through the sink are what a tree decomposition is built
 //! from.
 
+use std::time::Instant;
+
+use super::ElimEntry;
 use super::degree_queue::DegreeQueue;
 use super::deterministic::{AfterElim, ElimPolicy, Seeded, eliminate_greedy};
-use super::*;
+use crate::elimination::execution::{ElimExit, ElimSink, ElimStop};
+use crate::elimination::graph::EliminationGraph;
 
 /// Queue entry for min-degree: the vertex and the degree it was filed under.
 /// The queue keeps one entry per active vertex and orders them itself, so an

@@ -6,12 +6,16 @@ mod relative_fill;
 
 use std::time::{Duration, Instant};
 
+use super::bucket_map::{
+    BucketMap, BucketPosition, BucketStorage, PriorityBuckets, sampling_mass, uniform_sampling_mass,
+};
+use super::fill_affected::{FillAffected, WeightedElim};
 use crate::elimination::graph::EliminationGraph;
 
 /// The tie set a draw within `band` of the minimum sees, materialised: the
 /// band's buckets concatenated ascending by key, and their combined mass.
 /// The sampler itself walks the same buckets without building this.
-fn tie_set(buckets: &mut super::BucketMap<'_>, band: u64) -> Option<(Vec<u32>, u64)> {
+fn tie_set(buckets: &mut BucketMap<'_>, band: u64) -> Option<(Vec<u32>, u64)> {
     let minimum = buckets.minimum()?;
     let mut vertices = Vec::new();
     let mut mass = 0;
@@ -23,12 +27,11 @@ fn tie_set(buckets: &mut super::BucketMap<'_>, band: u64) -> Option<(Vec<u32>, u
 }
 
 fn make_buckets<'a>(
-    storage: &'a mut super::BucketStorage,
+    storage: &'a mut BucketStorage,
     weights: &'a [u32],
     keys: &[(u32, u64)],
-) -> super::BucketMap<'a> {
-    let mut buckets =
-        super::BucketMap::with_weights(storage, weights, super::uniform_sampling_mass(weights));
+) -> BucketMap<'a> {
+    let mut buckets = BucketMap::with_weights(storage, weights, uniform_sampling_mass(weights));
     for &(vertex, key) in keys {
         buckets.insert(vertex, key);
     }
@@ -36,7 +39,7 @@ fn make_buckets<'a>(
 }
 
 fn dense_keys(len: usize) -> u64 {
-    super::PriorityBuckets::dense_keys_for(len) as u64
+    PriorityBuckets::dense_keys_for(len) as u64
 }
 
 fn paw_graph() -> EliminationGraph {
@@ -45,25 +48,24 @@ fn paw_graph() -> EliminationGraph {
 
 #[test]
 fn sampling_mass_prefers_smaller_public_weights() {
-    assert_eq!(super::sampling_mass(0), u64::from(u32::MAX) + 1);
-    assert_eq!(super::sampling_mass(u32::MAX), 1);
-    assert!(super::sampling_mass(7) > super::sampling_mass(8));
+    assert_eq!(sampling_mass(0), u64::from(u32::MAX) + 1);
+    assert_eq!(sampling_mass(u32::MAX), 1);
+    assert!(sampling_mass(7) > sampling_mass(8));
 }
 
 #[test]
 fn uniform_sampling_repeats_the_generic_weighted_choices() {
     let weights = vec![7; 64];
-    let uniform_mass = super::uniform_sampling_mass(&weights).expect("equal weights");
+    let uniform_mass = uniform_sampling_mass(&weights).expect("equal weights");
     let mut fast = crate::rng::Xorshift64::from_state(17);
     let mut generic = fast;
 
     for len in 2..=weights.len() {
-        let mut fast_storage = super::BucketStorage::new();
-        let mut generic_storage = super::BucketStorage::new();
+        let mut fast_storage = BucketStorage::new();
+        let mut generic_storage = BucketStorage::new();
         let mut fast_buckets =
-            super::BucketMap::with_weights(&mut fast_storage, &weights, Some(uniform_mass));
-        let mut generic_buckets =
-            super::BucketMap::with_weights(&mut generic_storage, &weights, None);
+            BucketMap::with_weights(&mut fast_storage, &weights, Some(uniform_mass));
+        let mut generic_buckets = BucketMap::with_weights(&mut generic_storage, &weights, None);
         for v in 0..len as u32 {
             fast_buckets.insert(v, 3);
             generic_buckets.insert(v, 3);
@@ -78,22 +80,20 @@ fn uniform_sampling_repeats_the_generic_weighted_choices() {
 
 #[test]
 fn unequal_sampling_weights_do_not_enable_the_uniform_path() {
-    assert_eq!(super::uniform_sampling_mass(&[1, 1, 2, 1]), None);
+    assert_eq!(uniform_sampling_mass(&[1, 1, 2, 1]), None);
 }
 
 #[test]
 fn priority_buckets_track_their_weighted_sampling_mass() {
     let weights = [0, u32::MAX, 17, 42];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3), (1, 3), (2, 3)]);
 
     let (vertices, total_mass) = tie_set(&mut buckets, 0).unwrap();
     assert_eq!(vertices, [0, 1, 2]);
     assert_eq!(
         total_mass,
-        super::sampling_mass(weights[0])
-            + super::sampling_mass(weights[1])
-            + super::sampling_mass(weights[2])
+        sampling_mass(weights[0]) + sampling_mass(weights[1]) + sampling_mass(weights[2])
     );
 
     buckets.update(1, 7);
@@ -101,14 +101,14 @@ fn priority_buckets_track_their_weighted_sampling_mass() {
     assert_eq!(buckets.minimum(), Some(3));
     let (vertices, total_mass) = tie_set(&mut buckets, 0).unwrap();
     assert_eq!(vertices, [2]);
-    assert_eq!(total_mass, super::sampling_mass(weights[2]));
+    assert_eq!(total_mass, sampling_mass(weights[2]));
 }
 
 #[test]
 fn uniform_priority_buckets_derive_mass_from_their_length() {
     let weights = [7, 7];
-    let mass = super::sampling_mass(7);
-    let mut storage = super::BucketStorage::new();
+    let mass = sampling_mass(7);
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3), (1, 3)]);
 
     assert_eq!(buckets.bucket(3).unwrap().sampling_mass, 0);
@@ -120,7 +120,7 @@ fn uniform_priority_buckets_derive_mass_from_their_length() {
 #[test]
 fn vacant_bucket_positions_do_not_reserve_a_priority_key() {
     let weights = [1];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[]);
 
     buckets.remove_vertex(0);
@@ -133,7 +133,7 @@ fn vacant_bucket_positions_do_not_reserve_a_priority_key() {
 #[test]
 fn priority_buckets_recompute_an_emptied_minimum() {
     let weights = [1, 1];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3), (1, 5)]);
     buckets.update(0, 7);
     assert_eq!(buckets.minimum(), Some(5));
@@ -149,7 +149,7 @@ fn priority_buckets_recompute_an_emptied_minimum() {
 fn a_band_across_the_dense_boundary_walks_its_buckets_in_key_order() {
     let weights = [1; 5];
     let dense = dense_keys(weights.len());
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(
         &mut storage,
         &weights,
@@ -164,7 +164,7 @@ fn a_band_across_the_dense_boundary_walks_its_buckets_in_key_order() {
 
     let (vertices, mass) = tie_set(&mut buckets, u64::MAX).expect("a live minimum");
     assert_eq!(vertices, [1, 3, 2, 0, 4]);
-    assert_eq!(mass, 5 * super::sampling_mass(1));
+    assert_eq!(mass, 5 * sampling_mass(1));
 
     // A band that stops inside the slots leaves the overflow where it is.
     let (vertices, _) = tie_set(&mut buckets, dense - 1).expect("a live minimum");
@@ -174,7 +174,7 @@ fn a_band_across_the_dense_boundary_walks_its_buckets_in_key_order() {
 #[test]
 fn priority_buckets_keep_their_slots_when_a_key_overflows() {
     let weights = [1, 1];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3), (1, u64::MAX)]);
     assert!(buckets.buckets.overflow.contains_key(&u64::MAX));
     assert_eq!(buckets.minimum(), Some(3));
@@ -187,7 +187,7 @@ fn priority_buckets_keep_their_slots_when_a_key_overflows() {
 
 /// The smallest key any of `vertices` is filed under, read back from the
 /// positions rather than from the minimum the map tracks.
-fn smallest_filed_key(buckets: &super::BucketMap<'_>, vertices: &[u32]) -> Option<u64> {
+fn smallest_filed_key(buckets: &BucketMap<'_>, vertices: &[u32]) -> Option<u64> {
     vertices.iter().filter_map(|&v| buckets.key_of(v)).min()
 }
 
@@ -199,7 +199,7 @@ fn the_minimum_follows_the_smallest_key_across_the_dense_boundary() {
 
     // Two keys in the slots and three above them, one of those shared by two
     // vertices, filed in no particular order.
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(
         &mut storage,
         &weights,
@@ -229,7 +229,7 @@ fn the_minimum_follows_the_smallest_key_across_the_dense_boundary() {
 fn an_insert_below_the_minimum_takes_it_on_either_side_of_the_boundary() {
     let weights = [1; 4];
     let dense = dense_keys(weights.len());
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[]);
 
     buckets.insert(0, dense + 8);
@@ -253,7 +253,7 @@ fn an_insert_below_the_minimum_takes_it_on_either_side_of_the_boundary() {
 #[test]
 fn reused_storage_drops_the_buckets_a_stopped_run_left_above_the_slots() {
     let weights = [1; 4];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let dense = dense_keys(weights.len());
     {
         // A run that stops at its deadline leaves its vertices filed.
@@ -277,7 +277,7 @@ fn reused_storage_drops_the_buckets_a_stopped_run_left_above_the_slots() {
 #[test]
 fn reset_clears_slot_length_while_retaining_capacity() {
     let weights = [1; 4];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let dense = dense_keys(weights.len());
     {
         let _buckets = make_buckets(&mut storage, &weights, &[(0, dense - 1)]);
@@ -296,8 +296,8 @@ fn reset_clears_slot_length_while_retaining_capacity() {
 #[test]
 fn a_band_collects_the_buckets_above_the_minimum() {
     let weights = [1, 1, 1, 1];
-    let mass = super::sampling_mass(1);
-    let mut storage = super::BucketStorage::new();
+    let mass = sampling_mass(1);
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3), (1, 4), (2, 4), (3, 9)]);
     assert_eq!(tie_set(&mut buckets, 0).unwrap(), (vec![0], mass));
     let (vertices, total_mass) = tie_set(&mut buckets, 1).unwrap();
@@ -315,8 +315,8 @@ fn a_band_collects_the_buckets_above_the_minimum() {
 #[test]
 fn a_band_collects_overflowing_buckets_too() {
     let weights = [1, 1];
-    let mass = super::sampling_mass(1);
-    let mut storage = super::BucketStorage::new();
+    let mass = sampling_mass(1);
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, u64::MAX - 1), (1, u64::MAX)]);
     assert_eq!(buckets.buckets.overflow.len(), 2);
     let (vertices, total_mass) = tie_set(&mut buckets, 1).unwrap();
@@ -328,15 +328,13 @@ fn a_band_collects_overflowing_buckets_too() {
 
 #[test]
 fn bucket_positions_use_less_space_than_the_optional_tuple() {
-    assert!(
-        std::mem::size_of::<super::BucketPosition>() < std::mem::size_of::<Option<(u64, usize)>>()
-    );
+    assert!(std::mem::size_of::<BucketPosition>() < std::mem::size_of::<Option<(u64, usize)>>());
 }
 
 #[test]
 fn empty_priority_buckets_reuse_their_vertex_storage() {
     let weights = [1];
-    let mut storage = super::BucketStorage::new();
+    let mut storage = BucketStorage::new();
     let mut buckets = make_buckets(&mut storage, &weights, &[(0, 3)]);
 
     // A dense key hands its emptied bucket back on the free list.
@@ -363,7 +361,7 @@ fn empty_priority_buckets_reuse_their_vertex_storage() {
 
 #[test]
 fn affected_membership_uses_one_word_per_vertex_block() {
-    let affected = super::FillAffected::new(130);
+    let affected = FillAffected::new(130);
     assert_eq!(affected.inside.len(), 3);
 }
 
@@ -384,7 +382,7 @@ fn affected_membership_excludes_the_eliminated_neighbourhood() {
         ],
     );
     graph.promote_bitset();
-    let mut affected = super::FillAffected::new(130);
+    let mut affected = FillAffected::new(130);
 
     assert!(affected.prepare(&graph, 0, &[1, 2, 65], true, None));
     graph.eliminate_with_nbrs(0, &[1, 2, 65]);
@@ -417,7 +415,7 @@ fn assert_updates_match_recounts(
     assert_eq!(graph.bitset_words > 0, bitset, "graph mode");
     let n = n as usize;
     let mut scratch = super::FillScratch::new(n);
-    let mut affected = super::FillAffected::new(n);
+    let mut affected = FillAffected::new(n);
     let mut fill: Vec<u64> = (0..n)
         .map(|v| scratch.fill_count_of(&graph, v as u32))
         .collect();
@@ -539,7 +537,7 @@ fn assert_weighted_updates_match_recounts(
         })
         .collect();
     let mut scratch = super::FillScratch::new(n);
-    let mut affected = super::FillAffected::new(n);
+    let mut affected = FillAffected::new(n);
     let mut fill = vec![0u64; n];
     let mut nbr_weight_sum = vec![0u64; n];
     let mut nbrs = Vec::new();
@@ -563,7 +561,7 @@ fn assert_weighted_updates_match_recounts(
         let v = live[rng.below(live.len())];
         nbrs.clear();
         graph.collect_live_nbrs_into(v, &mut nbrs);
-        let elim = super::WeightedElim {
+        let elim = WeightedElim {
             v_weight: weights[v as usize],
             v_nbr_weight: nbr_weight_sum[v as usize],
         };

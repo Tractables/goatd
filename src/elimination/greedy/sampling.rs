@@ -18,9 +18,54 @@
 //! the minimum band, so the draw is over the tie set the buckets hold rather
 //! than the one the live degrees define.
 
-use super::*;
+use std::time::Instant;
+
+use super::bucket_map::{BucketMap, BucketStorage, uniform_sampling_mass};
+use super::fill_affected::FillAffected;
+use super::fill_count::FillScratch;
 use crate::deadline::expired;
+use crate::elimination::execution::{
+    Cutoff, DeadlinePacer, ElimExit, ElimSink, ElimStop, exceeds_width_bound, take_bag,
+};
+use crate::elimination::graph::EliminationGraph;
 use crate::rng::search_stream;
+
+/// The graph-sized buffers one sampled elimination works in.
+///
+/// A portfolio runs a sampled core thousands of times over the same residual,
+/// and a fresh set of these is a few hundred kilobytes of zeroed pages per
+/// run — enough to be mapped and unmapped each time. The caller keeps one set
+/// and hands it to every run instead. A run resets what it takes rather than
+/// what it leaves, since a run that stops at its deadline stops in the middle
+/// of its own state.
+pub(in crate::elimination) struct SampleScratch {
+    /// The marker the seeding scan counts fill from.
+    fill: FillScratch,
+    /// What each elimination reads for the scores it disturbs.
+    affected: FillAffected,
+    /// The priority buckets the draw picks from.
+    buckets: BucketStorage,
+    /// The live neighbours of the vertex being eliminated.
+    live_nbrs: Vec<u32>,
+    /// Each vertex's fill, for the scores that do not file it as the key.
+    fills: Vec<u64>,
+    /// Which degrees the min-degree sampler has still to re-file.
+    degree_stale: Vec<bool>,
+}
+
+impl SampleScratch {
+    /// Buffers for no graph at all: every run sizes them to its own.
+    pub(in crate::elimination) fn new() -> Self {
+        Self {
+            fill: FillScratch::new(0),
+            affected: FillAffected::new(0),
+            buckets: BucketStorage::new(),
+            live_nbrs: Vec::new(),
+            fills: Vec::new(),
+            degree_stale: Vec::new(),
+        }
+    }
+}
 
 /// Units the sampled fill cores charge for each vertex they eliminate, beyond
 /// the graph work and the bucket moves they charge as they go: filing the
@@ -60,7 +105,7 @@ pub(in crate::elimination) struct SampleSeed<'a> {
 /// Quantization factor for [`FillPriority::Relative`]: bucket keys are
 /// `ceil(fill * RELATIVE_FILL_SCALE / degree.max(1))`, so key 0 holds
 /// simplicial vertices alone and every vertex with degree `d` has key at most
-/// `8 * (d - 1)`, well inside [`PriorityBuckets`]'s dense slots.
+/// `8 * (d - 1)`, well inside [`super::bucket_map::PriorityBuckets`]'s dense slots.
 pub(super) const RELATIVE_FILL_SCALE: u64 = 16;
 
 /// A vertex's bucket key, and the live vertex count a negative coefficient
