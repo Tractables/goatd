@@ -9,12 +9,9 @@ use crate::elimination::execution::Cutoff;
 
 use super::trace::{CandidateOrigin, CandidateOutcome, Pass, Shape, Stage};
 
-/// Units [`CandidateSet::push`] charges per bag vertex and per bag of the
-/// decomposition it is handed: reading it into the bag pool, its quality key,
-/// the compaction plan and, for a traced run, its shape, and in the end
-/// freeing it. Measured at about 7 ns a bag vertex and 10 ns a bag on
-/// decompositions of 187 to 6,621 vertices, where every candidate the
-/// sampled restarts produce passes through here.
+/// Units [`CandidateSet::push`] charges per bag vertex and per bag for
+/// bag-pool absorption, quality-key calculation, subsumed-bag compaction
+/// planning, optional shape computation, and freeing the decomposition.
 const PUSH_UNITS_PER_BAG_VERTEX: u64 = 6;
 /// See [`PUSH_UNITS_PER_BAG_VERTEX`].
 const PUSH_UNITS_PER_BAG: u64 = 8;

@@ -3,9 +3,9 @@
 /// Deterministic xorshift64 with the usual 13 / 7 / 17 shift triple.
 ///
 /// State 0 is the recurrence's fixed point and yields an endless run of zeros,
-/// so a caller starting from a caller-supplied seed has to move it off zero
-/// first — [`search_stream`] and [`bisector_stream`] are two of the three
-/// offsets in use for that.
+/// so a caller starting from a caller-supplied seed moves it off zero first
+/// through [`search_stream`] or [`bisector_stream`] (or passes an already
+/// offset non-zero state to [`Xorshift64::from_state`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Xorshift64(u64);
 

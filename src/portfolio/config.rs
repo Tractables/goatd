@@ -49,24 +49,13 @@ pub(super) const FLOWCUTTER_CANDIDATE_ITERATIONS: u32 = 50;
 pub(super) const FLOWCUTTER_CANDIDATE_BASE_WINDOW: Duration = Duration::from_millis(4_750);
 
 /// Residual size at or below which the standard portfolio runs the MCS-M
-/// candidate. MCS-M costs one search per vertex over the whole residual, so its
-/// cost grows with the vertex count times the edge count; above this it takes
-/// more of the budget than the restarts it displaces are worth. On a corpus of
-/// formula graphs it stays under a tenth of a second at this size and wins the
-/// portfolio often; on larger residuals it costs a second or more and the
-/// greedy orders were narrower anyway.
+/// candidate. MCS-M costs one traversal of the residual per vertex.
 const DEFAULT_MINIMAL_TRIANGULATION_VERTICES: u32 = 1_000;
 
 /// Residual size at or below which the standard portfolio runs the maximum
-/// cardinality search candidate. The plain search has no path walk to pay for,
-/// so it costs one scan of the unnumbered vertices per vertex plus one pass
-/// over the edges, and stays affordable on residuals far larger than MCS-M can
-/// be run on: on a corpus of formula graphs it takes a couple of milliseconds
-/// up to ten thousand vertices and about half a second above that, against a
-/// budget of several seconds. Gates of two, ten and forty thousand were
-/// compared on that corpus and the widest was the best on every reading,
-/// because most of what the candidate wins is on residuals too large for the
-/// greedy orders to run on at all.
+/// cardinality search candidate. Plain MCS scans unnumbered vertices once per
+/// vertex plus one edge pass, so it stays affordable on much larger residuals
+/// than MCS-M.
 const DEFAULT_MAXIMUM_CARDINALITY_VERTICES: u32 = 40_000;
 
 /// Graph size at or below which the standard portfolio minimalizes the
@@ -127,35 +116,18 @@ pub(super) const RECOMBINATION_RATE_PER_MS: u64 = 12_000;
 pub(super) const RESIDUAL_SURGERY_RATE_PER_MS: u64 = 4_000;
 /// Where the pool slots of the extra draws start, past every stage's own.
 pub(super) const VARIETY_SLOT: u32 = 400;
-/// How large a projection the bipartite lift will build before it is allowed
-/// to look at it, as a multiple of the input's edge count.
-///
-/// Eliminating a side turns each of its neighbourhoods into a clique, so a
-/// side holding a vertex of high degree projects to something far denser than
-/// the input: on an incidence graph the clause side projects to the primal
-/// graph, roughly the edge count of the input, while the variable side
-/// projects to a clique per variable and a variable in a few thousand clauses
-/// alone puts millions of edges there. The limit is what separates the two,
-/// and it is a multiple of the input's edges rather than a fixed number
-/// because what the projection costs to decompose is relative to the graph the
-/// portfolio would otherwise be running on. It is only the guard on building
-/// one: a projection that is built and turns out to hold more edges than the
-/// input is dropped whatever this says.
-/// The bipartite lift runs on a side whose eliminations would add fewer than
-/// this multiple of the input's edges, counted with repeats.
+/// Upper bound on estimated clique edges (as a multiple of the input edge
+/// count) before a bipartite-lift side is built. A built projection that still
+/// holds more edges than the input is discarded regardless.
 const DEFAULT_BIPARTITE_LIFT_EDGE_FACTOR: f64 = 3.0;
 
-/// Edges of work per millisecond of the share the bipartite lift would take.
+/// Edges of work per millisecond of the share the bipartite lift takes.
 const DEFAULT_BIPARTITE_LIFT_RATE: f64 = 150.0;
 
-/// Dimensions the hedge places the vertices in, one weighted stage each, in
-/// this order. Which graphs a dimension improves is close to arbitrary and two
-/// dimensions improve mostly different ones, so a hedge that runs several
-/// collects more of them. Three leads because on its own it is the dimension
-/// that helps most: under a budget that fits one stage, that is the one to
-/// spend it on. The series runs every dimension the embedding has, since the
-/// budget rule stops it where there is no time for another stage and most
-/// graphs finish the earlier stages with time to spare.
+/// Dimensions the eccentricity hedge runs, one weighted stage each, in order.
+/// Dimension 3 runs first so budgets fitting only one stage spend it there;
+/// [`PortfolioConfig::with_hedge_reserve`] stops later stages when they do not
+/// fit.
 pub const DEFAULT_HEDGE_DIMS: [usize; 8] = [3, 1, 2, 4, 8, 5, 6, 7];
 
 /// Dimensions the hedge places the vertices in when a caller asks for the
@@ -204,50 +176,26 @@ const DEFAULT_SAMPLE_BAND: u64 = 3;
 /// restarts are: what it has already spent says how long it waits.
 const TAIL_PATIENCE_SHARE: f64 = 0.5;
 
-/// Whether the ordinary restarts give up on their own. See
-/// [`SamplingPatience`].
-///
-/// Off in every configuration: the restarts are what the widths in this
-/// library rest on, and a replay of the stall rule over a traced corpus run
-/// loses width on about one small view in nine at every figure that saves
-/// worthwhile time. A caller who would rather have the time asks for it with
+/// Default sampling patience: off, so restarts and the trailing FlowCutter
+/// candidate run to their configured count or deadline unless enabled via
 /// [`PortfolioConfig::with_sampling_patience`].
 const DEFAULT_SAMPLING_PATIENCE: SamplingPatience = SamplingPatience::Off;
 
-/// When the portfolio stops drawing further sampled restarts.
-///
-/// The seeds converge. On a traced corpus run the restarts reach their best
-/// width early and then repeat it for the rest of the list, so the tail of the
-/// list costs the caller time and returns the tree it already had. This says
-/// how long the portfolio waits for a restart to improve on what it holds
-/// before it stops asking; the trailing FlowCutter candidate runs either way,
-/// on the budget it was configured with.
+/// When the portfolio stops drawing further sampled restarts and bounds the
+/// trailing FlowCutter candidate on long windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SamplingPatience {
     /// The restarts run to their count or their deadline, whichever comes
     /// first.
     Off,
-    /// Stop once enough ordinary restarts have run and the last one that
-    /// improved the portfolio's best decomposition — width first, then total
-    /// bag size — is in the first half of them.
+    /// Stop once at least `min_restarts` ordinary restarts have run (capped at
+    /// half the configured restart count) and the last improving restart lies
+    /// in the first half of those run so far.
     ///
-    /// The patience is a share of the restarts already run rather than a fixed
-    /// count, so a longer budget, which fits more restarts, also waits longer
-    /// before giving up. `min_restarts` is the floor under that share, and it
-    /// is read against the restarts the schedule can actually draw: where the
-    /// count is what stops them ([`PortfolioConfig::with_sampling_runs`],
-    /// 100 by default), the floor is at most half that count, so the rule can
-    /// still fire before the list runs out.
-    ///
-    /// Replaying the rule over a traced corpus run, 200 is where the width it
-    /// costs stops falling faster than the time it saves: below it the loss
-    /// grows about twice as fast as the saving. On the 100-restart schedule
-    /// the same replay puts the floor at 50, which is what 200 becomes there.
-    ///
-    /// The trailing FlowCutter candidate is bounded the same way: above a
-    /// short window it stops when it has gone half the window without
-    /// improving, instead of running the window out.
+    /// On a trailing FlowCutter window longer than the short-window base, also
+    /// bounds FlowCutter patience to half the window, capped by prior elapsed
+    /// time and the base window.
     Halving {
         /// Restarts that always run before the rule can stop anything, at most
         /// half of what the schedule draws. Must be at least 1; use
@@ -264,12 +212,6 @@ impl SamplingPatience {
 
     /// Whether the restarts stop rather than run restart `index`, counting the
     /// ordinary restarts of this run from zero.
-    ///
-    /// `last_improvement` is the index of the last restart that improved the
-    /// portfolio's best decomposition, and `None` where none has. A restart the
-    /// incumbent width bound cut produced nothing, so it is not an improvement.
-    /// `restarts` is how many the schedule draws, which the floor is read
-    /// against.
     pub(super) fn stalled(self, index: u64, last_improvement: Option<u64>, restarts: u64) -> bool {
         match self {
             SamplingPatience::Off => false,
@@ -280,21 +222,10 @@ impl SamplingPatience {
         }
     }
 
-    /// How long the trailing FlowCutter candidate goes without improving before
-    /// it stops, on a window longer than [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`].
-    /// `None` leaves it running to the end of its window, which is what it does
-    /// with the rule off.
-    ///
-    /// Half the window, and never longer than either what the rest of the
-    /// schedule took before it or
-    /// [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`]. Without those two bounds a
-    /// deadline an hour away leaves the tail an hour-long window and half an
-    /// hour of patience, so the run spends the clock on a candidate that
-    /// stopped improving in its first seconds. The schedule's own time is what
-    /// keeps a quick graph quick; the base window is the absolute that does not
-    /// grow with the deadline at all, and on a traced hour-long run of a 900
-    /// vertex grid it is the one that matters — the restarts took 32.6 s there,
-    /// so that bound alone would have left the tail another 34.8 s.
+    /// FlowCutter patience on a window longer than
+    /// [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`]: half the window, bounded above by
+    /// `spent` and [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`], and bounded below by
+    /// [`FLOWCUTTER_CANDIDATE_PATIENCE`]. Returns `None` when patience is off.
     pub(super) fn tail_patience(self, window: Duration, spent: Duration) -> Option<Duration> {
         match self {
             SamplingPatience::Off => None,
@@ -310,60 +241,25 @@ impl SamplingPatience {
 }
 
 /// Residuals of this size or smaller run the whole schedule whatever the budget
-/// is. Above the line the measurement decides: the schedule runs where a
-/// min-fill pass over the residual is cheap enough for the budget to hold the
-/// whole of it; see [`MIN_FILL_COST_MULTIPLE`] and [`FULL_SCHEDULE_PASSES`]. A
-/// run with no soft budget has no window to measure a pass against, so the line
-/// is the whole rule there.
+/// is. Above this line, a timed run measures one min-fill pass against
+/// [`FULL_SCHEDULE_PASSES`] to decide between the full and paced schedules.
 pub(super) const MAX_RESIDUAL_FOR_FULL_SCHEDULE: usize = 10_000;
 
-/// What a min-fill pass over the residual costs, as a multiple of what the
-/// portfolio's first min-degree candidate cost. Both walk the same elimination
-/// loop and differ in the score they keep, so the ratio between them is a
-/// property of the graph rather than of the machine, and the machine's speed
-/// cancels when one is estimated from the other.
-///
-/// Measured on 131 corpus graphs whose initial min-fill candidate finished
-/// inside its window: the pass cost a median 6.7 times the first min-degree
-/// candidate, with the middle eight tenths of them between 5.1 and 13.5.
+/// Estimated ratio of one min-fill pass over the residual to the first
+/// min-degree candidate's cost.
 pub(super) const MIN_FILL_COST_MULTIPLE: f64 = 6.7;
 
-/// How many min-fill passes over the residual the whole schedule is worth. The
-/// diverse pass alone is [`MAX_DIVERSE_SAMPLING_RUNS`] candidates and the hedge
-/// and the restarts are more, so admitting the schedule wherever one pass fits
-/// would admit it on residuals it cannot get through. The schedule runs while
-/// the time the soft deadline has left holds this many estimated passes.
-///
-/// Fitted on 240 corpus graphs: at a 4,750 ms soft budget it adds 20 residuals
-/// of 10,307 to 35,786 vertices, sparse enough that a pass over them is
-/// estimated at 107 to 309 ms, to the 139 the vertex line already took. A
-/// smaller number here admits residuals the schedule cannot get through; at the
-/// same budget halving it takes those 20 additions to 32 and quartering it to
-/// 39.
+/// Estimated min-fill passes the remaining soft budget must hold to admit the
+/// full schedule above [`MAX_RESIDUAL_FOR_FULL_SCHEDULE`].
 pub(super) const FULL_SCHEDULE_PASSES: f64 = 15.0;
 
-/// The default largest residual the expensive orders run on by size alone.
-/// Between the full-schedule rule and this number they run on a paced schedule
-/// whatever a pass costs; above it they run where the budget pays for one, which
-/// is [`PACED_SCHEDULE_PASSES`].
-/// [`PortfolioConfig::with_expensive_orders_up_to`] moves the upper line.
+/// Default upper residual size admitted to the paced schedule by size alone;
+/// [`PortfolioConfig::with_expensive_orders_up_to`] moves this threshold.
 pub(super) const DEFAULT_MAX_RESIDUAL_FOR_EXPENSIVE_ORDERS: usize = 300_000;
 
-/// How many min-fill passes over the residual the paced schedule is worth: the
-/// same test [`FULL_SCHEDULE_PASSES`] makes, at the fraction of the window the
-/// paced schedule gets.
-///
-/// Above the line the paced schedule adds one min-fill order to the initial
-/// loop, and the restarts follow it where it finished. That order runs to half
-/// of what the restart deadline has left, so a pass the window cannot hold twice
-/// is a pass that returns nothing, and the residual keeps the min-degree
-/// candidates it has always had.
-///
-/// The line stays a floor: below it the paced schedule runs whatever a pass
-/// costs, so this can only add residuals to the ones the line already took. It
-/// adds none at the ten-second protocol, where a first min-degree candidate over
-/// a residual of that size costs seconds of a 4.75-second budget and the
-/// estimate is several times that again.
+/// Estimated min-fill passes the remaining soft budget must hold to admit the
+/// paced schedule above the caller's size limit (since the paced min-fill order
+/// receives half the remaining restart window).
 pub(super) const PACED_SCHEDULE_PASSES: f64 = 2.0;
 
 /// Where one weighted stage takes its sampling weights from.
@@ -682,30 +578,18 @@ impl PortfolioConfig {
     }
 
     /// Defaults for the standard candidate set: no deadline, up to 100 extra
-    /// seeds, no FlowCutter candidate, and the eccentricity hedge.
+    /// seeds, no diverse pass, no trailing FlowCutter candidate, and the
+    /// eccentricity hedge.
     ///
-    /// With no deadline the hedge runs every stage of its series: the reserve
-    /// exists to leave the restarts their time, and here there is no budget to
-    /// take that time from. A stage is then only the fixed orders that read
-    /// weights, since without a deadline the diverse pass does not run, so the
-    /// whole series costs a handful of deterministic eliminations and the
-    /// schedule does not depend on how long any of them took.
+    /// Adding a soft budget via [`PortfolioConfig::with_soft_budget`] bounds
+    /// this fixed-count schedule without enabling the budgeted stages. For the
+    /// full timed schedule, use [`PortfolioConfig::standard_with_budget`].
     ///
-    /// A soft budget added with [`PortfolioConfig::with_soft_budget`] cuts the
-    /// restarts short but does not extend them: the count stops them unless
-    /// [`PortfolioConfig::with_restarts_to_deadline`] is turned on. This set
-    /// under a budget is the no-deadline schedule wearing a clock — no diverse
-    /// pass, no trailing FlowCutter candidate, at most 100 restarts — and it
-    /// returns as soon as those have run, however much of the budget is left.
-    /// A caller who wants the schedule the budget was measured for wants
-    /// [`PortfolioConfig::standard_with_budget`].
-    ///
-    /// The bipartite lift, the recombination stage, the merge loop and the
-    /// local re-triangulation are all off here. Each takes a share of a window
-    /// this set does not have, so turning one on without also setting a soft
-    /// budget is refused rather than ignored. Final vertex reinsertion is
-    /// enabled on the configuration so it runs once a budget is attached, and
-    /// is skipped when no budget is set.
+    /// The window-carving stages (bipartite lift, recombination, merge loop,
+    /// and local merge) are off here and rejected if enabled without a soft
+    /// budget. Triangulation refinement and final vertex reinsertion are
+    /// enabled on the configuration (vertex reinsertion runs once a budget is
+    /// attached and is skipped without one).
     pub fn standard() -> Self {
         Self {
             soft_budget: None,
@@ -734,43 +618,27 @@ impl PortfolioConfig {
         }
     }
 
-    /// Standard candidates under a soft wall-clock budget. Every part of the
-    /// schedule is offered on any budget and each decides against the clock
-    /// whether it runs, so nothing here is switched by the size of the budget
-    /// itself.
+    /// Standard candidates under a soft wall-clock budget. Every stage is
+    /// offered on any budget and gates itself against the remaining clock.
     ///
-    /// The hedge runs its first weighted stage on any budget and one more for
-    /// as long as half of what the plain pass left holds another; what does not
-    /// fit stays with the ordinary restarts. [`PortfolioConfig::with_hedge_reserve`]
-    /// changes that fraction. The diverse pass runs on a residual the schedule
-    /// admits — 10,000 vertices or fewer, or above that line with a min-fill
-    /// pass cheap enough for the budget to hold the passes the schedule is made
-    /// of — and there while one more elimination of the kind the initial orders
-    /// just ran fits in half the time the restart deadline has left. The
-    /// trailing FlowCutter candidate runs while the window it is left is long
-    /// enough to seed it and long enough for the backend's setup and first
-    /// restart on this graph; on a window over 4.75 seconds that window is also
-    /// what ends it, and on a shorter one it stops early once it has gone half a
-    /// second without a narrower decomposition, or after 50 restarts. Its slot
-    /// is configured with at least the 50 ms a FlowCutter candidate needs, so a
-    /// budget below that is accepted like any other: the window the hard
-    /// deadline leaves the tail is then shorter than that, and the tail
-    /// declines it.
+    /// Relative to [`PortfolioConfig::standard`], this enables:
+    /// - the bipartite lift on bipartite graphs whose projection fits the edge
+    ///   factor and work-rate gate ([`PortfolioConfig::without_bipartite_lift`]);
+    /// - the full diverse pass ([`MAX_DIVERSE_SAMPLING_RUNS`]) and hedged
+    ///   weighted stages up to [`PortfolioConfig::with_hedge_reserve`];
+    /// - ordinary restarts continuing until the restart deadline
+    ///   ([`PortfolioConfig::with_restarts_to_deadline`]);
+    /// - a trailing FlowCutter candidate configured to `budget.max(50 ms)`
+    ///   ([`PortfolioConfig::runs_flowcutter_candidate`]);
+    /// - closing refinement stages carved from the end of the hard window:
+    ///   triangulation refinement, bag-pool recombination
+    ///   ([`PortfolioConfig::with_recombination`]), merge loop
+    ///   ([`PortfolioConfig::with_merge_loop`]), local merge
+    ///   ([`PortfolioConfig::with_local_merge`]), terminal relative-fill, and
+    ///   final vertex reinsertion
+    ///   ([`PortfolioConfig::without_vertex_reinsertion`]).
     ///
-    /// The ordinary restarts run past the soft deadline into the hard window,
-    /// stopping 1.5 s before the hard deadline so the trailing FlowCutter
-    /// candidate still has that much to run in. A residual past
-    /// [`PortfolioConfig::with_expensive_orders_up_to`] does not: its restarts
-    /// stop at the soft deadline and the second stage stays with FlowCutter —
-    /// unless FlowCutter's own work model says it cannot start and stop inside
-    /// that stage on a graph this size, in which case the elimination keeps the
-    /// whole window and gives back only the time it needs to write its answer
-    /// out. One more restart starts only while what the previous one cost still
-    /// fits before that stop, so the deadline rather than the count is what
-    /// ends them; the count is what a run stops at with
-    /// [`PortfolioConfig::with_restarts_to_deadline`] turned off.
-    ///
-    /// A caller with a share of time per graph passes half of it here and the
+    /// A caller with a total share per graph passes half of it here and the
     /// whole share to [`PortfolioConfig::with_hard_budget`]:
     ///
     /// ```
@@ -780,18 +648,9 @@ impl PortfolioConfig {
     /// let config = PortfolioConfig::standard_with_budget(share / 2).with_hard_budget(share);
     /// ```
     ///
-    /// The trailing FlowCutter candidate is the FlowCutter run of that share,
-    /// and it is already inside it, so there is nothing left to refine
-    /// afterwards. The run uses the whole share whether or not the restarts are
-    /// still finding anything;
-    /// [`PortfolioConfig::with_sampling_patience`] gives back what the
-    /// restarts and the trailing candidate spend after they have stalled, at a
-    /// cost in width.
-    ///
-    /// The recombination stage is on here, on graphs small enough for its
-    /// search to fit a share of the window;
-    /// [`PortfolioConfig::without_recombination`] turns it off and
-    /// [`PortfolioConfig::with_recombination`] moves the size it stops at.
+    /// The run uses the whole budget unless
+    /// [`PortfolioConfig::with_sampling_patience`] stops stalled restarts and
+    /// bounds the trailing FlowCutter candidate.
     pub fn standard_with_budget(budget: Duration) -> Self {
         Self {
             soft_budget: Some(budget),
@@ -916,76 +775,35 @@ impl PortfolioConfig {
     /// When the ordinary restarts give up on finding anything better, and with
     /// them the trailing FlowCutter candidate.
     ///
-    /// The default, [`SamplingPatience::Off`], runs the whole list: the count
-    /// set by [`PortfolioConfig::with_sampling_runs`], or the restart deadline
-    /// where [`PortfolioConfig::with_restarts_to_deadline`] is on, and a
-    /// trailing candidate that runs its window out.
-    /// [`SamplingPatience::Halving`] stops both once they have stalled and
-    /// gives the caller the rest of the budget back. It costs width: on a
-    /// traced corpus run about one small view in nine came back wider, so it
-    /// is for a caller who wants the time more than the last of the width.
+    /// The default, [`SamplingPatience::Off`], runs to the count set by
+    /// [`PortfolioConfig::with_sampling_runs`] or the restart deadline when
+    /// [`PortfolioConfig::with_restarts_to_deadline`] is on, and lets a
+    /// trailing FlowCutter candidate run its window out.
+    /// [`SamplingPatience::Halving`] stops stalled runs early to save time at
+    /// a possible cost in width.
     pub fn with_sampling_patience(mut self, patience: SamplingPatience) -> Self {
         self.sampling_patience = patience;
         self
     }
 
-    /// The largest residual the expensive orders still run on, in vertices left
-    /// after preprocessing. The default is 300,000. The residual size decides
-    /// between three schedules.
+    /// Largest preprocessed residual (default 300,000 vertices) admitted to the
+    /// paced min-fill schedule by size alone.
     ///
-    /// At or below 10,000 vertices the portfolio runs the whole schedule: every
-    /// initial order, the diverse pass, the hedge, and sampled min-fill
-    /// restarts. This lower boundary is fixed.
+    /// - At or below 10,000 vertices: full schedule (every initial order,
+    ///   diverse pass, hedge, and sampled min-fill restarts).
+    /// - Between 10,000 and `vertices`: a timed run prices one min-fill pass
+    ///   from the first candidate; if the remaining soft budget holds 15
+    ///   estimated passes the full schedule runs, otherwise the paced schedule
+    ///   runs (min-fill capped at half the remaining restart window, nested
+    ///   dissection/diverse/hedge skipped, and restarts following min-fill if
+    ///   initial min-fill finished or min-degree otherwise).
+    /// - Above `vertices`: a timed run still admits the paced schedule if the
+    ///   remaining soft budget holds 2 estimated passes; otherwise only
+    ///   min-degree candidates and sampled min-degree restarts run. Without a
+    ///   soft budget, `vertices` is the hard boundary.
     ///
-    /// Between 10,000 and the number given here the expensive orders still run,
-    /// on terms that suit the size:
-    ///
-    /// - min-fill runs to half the time the restart deadline has left when it
-    ///   starts, rather than to the whole window, with the incumbent width
-    ///   cutoff as everywhere else. An order that cannot finish gives the rest
-    ///   back, and the restarts always start with time in hand;
-    /// - the loop over the initial candidates runs to the restart deadline
-    ///   rather than to the soft one, so a first candidate that spends the
-    ///   whole soft budget does not end the schedule. Each candidate's own
-    ///   search still stops at the soft deadline, which is what leaves the
-    ///   next one room;
-    /// - nested dissection does not run: it reads its deadline between levels,
-    ///   and one level's bisection of a graph with a million edges takes
-    ///   seconds on its own;
-    /// - the diverse pass and the hedge do not run;
-    /// - the restarts are sampled min-fill when an initial min-fill produced a
-    ///   decomposition and sampled min-degree when none did, and run to the
-    ///   restart deadline either way;
-    /// - the trailing FlowCutter candidate runs as on any residual, under its
-    ///   own vertex cap.
-    ///
-    /// The restart deadline those first two read is the hard deadline less what
-    /// the trailing FlowCutter candidate can use. Up to a 4.75-second soft
-    /// budget that candidate stops long before its window and the reserve is
-    /// 1.5 seconds, so the schedule gets the rest of the second stage. Over it
-    /// the window is what ends the candidate and the reserve is the whole
-    /// second stage, so the schedule stops at the soft deadline and the stage is
-    /// the candidate's.
-    ///
-    /// Above the number given here the size does not settle the schedule on its
-    /// own: the portfolio runs its first min-degree candidate, prices a min-fill pass
-    /// over the residual from what that cost, and runs the paced schedule where
-    /// the time the soft deadline has left holds two of those passes, which is
-    /// what the min-fill order it adds would run to. Where it does not, only the
-    /// min-degree candidates are left: the initial list drops min-fill and
-    /// nested dissection after the first candidate, the diverse pass and the
-    /// hedge do not run, and the ordinary restarts are sampled min-degree. A run
-    /// with no soft budget has no window to price a pass against, so the number
-    /// given here is the whole rule there.
-    ///
-    /// The candidates carrying a vertex cap of their own are not part of this
-    /// choice, the way the trailing FlowCutter candidate already was not: the
-    /// two cardinality searches and the fill-dropping pass each answer their own
-    /// gate.
-    ///
-    /// Setting it to 10,000 or lower leaves no middle band, and every residual
-    /// over the number runs min-degree plus whatever those gates admit, unless
-    /// the budget pays for a paced pass over it.
+    /// Stages with their own vertex gates (MCS, MCS-M, triangulation
+    /// refinement, and trailing FlowCutter) follow those gates independently.
     pub fn with_expensive_orders_up_to(mut self, vertices: usize) -> Self {
         self.expensive_orders_up_to = vertices;
         self
@@ -1062,21 +880,16 @@ impl PortfolioConfig {
         self
     }
 
-    /// Minimalize the triangulation behind the portfolio's winner on graphs of
-    /// at most `max_vertices` vertices.
+    /// Minimalize the triangulation behind the portfolio's winner when the
+    /// effective vertex count (the preprocessed residual when reductions left a
+    /// proper non-empty core, otherwise the input graph) is at most
+    /// `max_vertices`.
     ///
-    /// The winner's bags are completed to cliques, the added edges that can go
-    /// without breaking chordality are dropped, and the cliques of what remains
-    /// become the new bags. The pass never widens the decomposition; where it
-    /// drops nothing, or improves neither the width nor the total bag size, the
-    /// winner is returned unchanged.
-    ///
-    /// The gate is a vertex count, a filter asked before the winner is priced.
-    /// It is not what keeps the pass inside the budget: the
-    /// pass costs about what completing the winner's bags costs, which the
-    /// winner says in advance, so the portfolio runs it only while that fits in
-    /// what is left of the hard deadline and stops it there if the sweeps run
-    /// long.
+    /// When the winner projects cleanly onto the preprocessed residual within
+    /// the remaining budget, minimalization runs on the residual and stitches
+    /// the preprocessing prefix back; otherwise it falls back to the raw graph
+    /// when `graph.num_vertices() <= max_vertices`. The pass never widens the
+    /// decomposition, and stops at the remaining hard deadline.
     pub fn with_triangulation_refinement(mut self, max_vertices: u32) -> Self {
         self.triangulation_refinement = Some(max_vertices);
         self
@@ -1092,20 +905,15 @@ impl PortfolioConfig {
     /// Recombine the bags of the candidates on graphs of at most
     /// `max_vertices` vertices.
     ///
-    /// The last stage of the schedule collects the bags of every decomposition
-    /// the run produced and searches over that pool for the narrowest tree
-    /// decomposition whose bags all come from it. The pool holds the winner's
-    /// own bags, so the search cannot come back wider, and the portfolio keeps
-    /// the result only where it is narrower.
+    /// Runs after elimination and triangulation refinement (and before merge
+    /// loop, local merge, terminal relative-fill, and final vertex
+    /// reinsertion). Collects bags from the produced decompositions and
+    /// searches that pool for the narrowest tree decomposition; because the
+    /// pool contains the winner's bags, the result is never wider.
     ///
-    /// The stage is given what its search is estimated to cost, never more than
-    /// a share of the hard window, and it is taken off the end, so every other
-    /// candidate stops that much earlier. A run with no soft budget has no
-    /// window to take a share of, so setting this without one is an error. The
-    /// gate is a vertex count because the search costs a pass over the graph per bag in
-    /// the pool: above it the reserve the stage would need is more of the
-    /// window than it can be worth. What the search holds is capped separately,
-    /// by a constant the graph's size does not enter.
+    /// Takes its estimated search cost (at most a share of the hard window) off
+    /// the end of the window, so setting this without a soft budget is an
+    /// error.
     pub fn with_recombination(mut self, max_vertices: u32) -> Self {
         self.recombination = Some(max_vertices);
         self
@@ -1203,19 +1011,10 @@ impl PortfolioConfig {
         self
     }
 
-    /// How much work the bipartite lift may do per millisecond of the share it
-    /// takes, in edges: the input's edges for the colouring and the pricing,
-    /// plus the cheaper side's estimate for building the projection and
-    /// searching it. Over that rate the stage does not run and its share stays
-    /// with the rest of the schedule.
-    ///
-    /// This is what keeps the stage off a graph that is large for the window
-    /// rather than off a large graph: the same 500,000-edge incidence graph is
-    /// refused under a ten-second budget and decomposed under a four-minute
-    /// one. At the default, on the graphs it was calibrated from, every view
-    /// where the lift returned nothing inside ten seconds is above the rate by
-    /// at least a factor of two, and every view it narrowed at either budget is
-    /// under it.
+    /// Maximum bipartite-lift work per millisecond of its window share, in
+    /// input edges plus estimated projected edges. When the cheapest side
+    /// exceeds this rate for the current budget, the lift is skipped and its
+    /// share stays with direct elimination.
     pub fn with_bipartite_lift_rate(mut self, edges_per_millisecond: f64) -> Self {
         self.bipartite_lift_rate = FloatBits(edges_per_millisecond);
         self

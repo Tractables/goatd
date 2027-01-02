@@ -24,177 +24,92 @@ options:
                           minfill             greedy min-fill order
                           mindegree           greedy min-degree order
                           nested-dissection   multilevel nested dissection
-                          flowcutter          the FlowCutter solver (default
+                          flowcutter          FlowCutter solver (default
                                               budget 200 ms, 150 ms patience)
-                          merge-loop          independent decompositions built,
-                                              improved and merged into one
-                                              list of bags, searched for the
-                                              narrowest tree it admits
+                          merge-loop          build, improve, and merge
+                                              independent decompositions
                           portfolio           several orders under one budget,
                                               keeping the narrowest
-  --seed <n>            tie-breaking seed for every order but flowcutter
+  --seed <n>            tie-breaking seed for every order except flowcutter
                         (default: 0)
   --ties sample         minfill / mindegree only: break ties by weighted
-                        sampling from the whole tie set instead of by salt
+                        sampling from the tie set instead of by salt
   --weights <file>      with --ties sample: one integer per vertex, one per
-                        line; a smaller weight is eliminated earlier
-                        (default: every vertex weighs the same)
-  --budget <ms>         wall-clock budget: the elimination orders' soft
-                        deadline, flowcutter's run time, merge-loop's hard
-                        deadline, the portfolio's soft deadline and the length
-                        of its trailing FlowCutter slot, and the refinement's
-                        deadline. Each is its own deadline, so --refine can
-                        spend it twice
-  --hard-budget <ms>    portfolio only: hard wall-clock cutoff; defaults to
-                        twice --budget
-  --hedge-dims <list>   portfolio only: run the hedge's weighted stage once per
-                        dimension of a comma-separated list, in the order
-                        given, each on a ranking from its own placement, such
-                        as 1,2,3, in place of the default 3,1,2,4,8,5,6,7.
-                        Dimensions run 1 to 8 and no dimension repeats. The
-                        restarts stay plain and the incumbent width bounds the
-                        stages that follow. Not with --hedge-random or
-                        --no-hedge
-  --hedge-random <k>    portfolio only: k weighted stages on random weights
-                        instead, the control for --hedge-dims. Each stage draws
-                        from a seed of its own, --seed + 6151 + i * 104729 for
-                        stage i. Same restrictions as --hedge-dims
-  --hedge-reserve <f>   portfolio only: the share of the budget left after the
-                        plain pass the hedge's weighted stages may spend
-                        between them, 0 < f <= 1 (default 0.5). The rest is
-                        kept for the ordinary restarts: a stage costs about
-                        what the plain pass cost, and the portfolio runs one
-                        more only while that fits. The first stage runs on any
-                        budget, so this needs a series of two or more stages —
-                        the default one, or --hedge-dims or --hedge-random
-                        asking for that many. The share is a share of a
-                        deadline, so it needs --budget
-  --mcs-up-to <n>       portfolio only: run the maximum cardinality search
-                        candidate while the preprocessed residual has at most n
-                        vertices, in place of the built-in gate. The search
-                        numbers the residual by numbered-neighbour count and the
-                        candidate eliminates along that numbering reversed; it
-                        is one deterministic candidate, and it costs a scan of
-                        the unnumbered vertices per vertex, which is what the
-                        gate bounds
-  --no-mcs              portfolio only: run no maximum cardinality search
-                        candidate
-  --mcsm-up-to <n>      portfolio only: run the MCS-M candidate while the
-                        preprocessed residual has at most n vertices, in place
-                        of the built-in gate. MCS-M eliminates along a minimal
-                        triangulation of the residual; it is one deterministic
-                        candidate, and it costs a traversal of the residual per
-                        vertex, which is what the gate bounds
-  --no-mcsm             portfolio only: run no MCS-M candidate
-  --drop-fill-up-to <n> portfolio only: rebuild the winner on a minimal
-                        triangulation of the same graph, dropping the fill edges
-                        its bags do not need, on graphs of at most n vertices,
-                        in place of the built-in gate. The pass never widens,
-                        and it runs only while what it is projected to cost
-                        fits in what is left of the hard budget, so a wide n
-                        costs memory rather than time
-  --no-drop-fill        portfolio only: leave the winner's fill edges alone
-  --recombine-up-to <n> portfolio only: after the candidates, search the bags
-                        of all of them for the narrowest decomposition built out
-                        of them, on graphs of at most n vertices, in place of
-                        the built-in gate. The stage takes what its search is
-                        estimated to cost off the end of the hard window, so it
-                        needs --budget, and it costs a pass over the graph per
-                        bag it pooled, which is what the gate bounds
-  --no-recombine        portfolio only: return the best single candidate. The
-                        stage runs only under --budget, so this needs one too
-  --merge-up-to <n>     portfolio only: after the recombination stage, build a
-                        decomposition independently of everything the run has,
-                        improve it until it is no wider, and search the two
-                        lists of bags together, on graphs of at most n
-                        vertices, in place of the built-in gate. Like the
-                        recombination stage it takes its share off the end of
-                        the hard window, so it needs --budget
-  --no-merge            portfolio only: merge no independent decomposition into
-                        the run's answer. The stage runs only under --budget,
-                        so this needs one too
+                        line; smaller weights are eliminated earlier
+                        (default: uniform weights)
+  --budget <ms>         wall-clock budget: elimination soft deadline,
+                        flowcutter run time, merge-loop hard deadline,
+                        portfolio soft deadline and FlowCutter slot, and
+                        --refine deadline (each phase receives its own budget)
+  --hard-budget <ms>    portfolio only: hard wall-clock cutoff (default:
+                        twice --budget)
+  --hedge-dims <list>   portfolio only: comma-separated embedding dimensions
+                        in 1..=8 (no repeats) for hedged weighted stages,
+                        replacing the default 3,1,2,4,8,5,6,7. Not with
+                        --hedge-random or --no-hedge
+  --hedge-random <k>    portfolio only: k hedged weighted stages on random
+                        weights (1..=8). Same restrictions as --hedge-dims
+  --hedge-reserve <f>   portfolio only: fraction of remaining restart time
+                        (0 < f <= 1, default 0.5) available to weighted stages
+                        after the first. Needs --budget and >= 2 stages
+  --no-hedge            portfolio only: run every candidate once on uniform
+                        weights without weighted stages
+  --mcs-up-to <n>       portfolio only: run maximum cardinality search when the
+                        preprocessed residual has at most n vertices
+  --no-mcs              portfolio only: disable maximum cardinality search
+  --mcsm-up-to <n>      portfolio only: run MCS-M when the preprocessed
+                        residual has at most n vertices
+  --no-mcsm             portfolio only: disable MCS-M
+  --drop-fill-up-to <n> portfolio only: minimalize the winner's triangulation
+                        (on the preprocessed residual when reductions shrank
+                        the graph, otherwise on the input graph) up to n
+                        vertices, checking time and memory before running
+  --no-drop-fill        portfolio only: disable triangulation minimalization
+  --recombine-up-to <n> portfolio only: recombine pooled candidate bags on
+                        graphs of at most n vertices (needs --budget)
+  --no-recombine        portfolio only: disable bag-pool recombination
+                        (needs --budget)
+  --merge-up-to <n>     portfolio only: run the closing merge loop on graphs of
+                        at most n vertices (needs --budget)
+  --no-merge            portfolio only: disable the closing merge loop
+                        (needs --budget)
   --local-merge-up-to <n>
-                        portfolio only: after the merge loop, re-triangulate the
-                        piece of the graph a bag of the answer and a bag of
-                        another decomposition the run built leave between them,
-                        and search the pooled bags together with the cliques
-                        that come back, on graphs of at most n vertices, in
-                        place of the built-in gate. Like the recombination
-                        stage it takes its share off the end of the hard
-                        window, so it needs --budget
-  --no-local-merge      portfolio only: re-triangulate between no two of the
-                        decompositions the run built. The stage runs only under
-                        --budget, so this needs one too
-  --no-hedge            portfolio only: run every candidate once, on uniform
-                        weights, instead of repeating the candidates that read
-                        weights on a ranking the portfolio computes itself
-  --no-bipartite-lift   portfolio only: do not decompose the projection onto
-                        one side of a bipartite graph and put the other side
-                        back, which the budgeted portfolio otherwise tries
-                        before its elimination orders. Only a budgeted run has
-                        the stage, so this needs --budget
+                        portfolio only: re-triangulate between pooled trees on
+                        graphs of at most n vertices (needs --budget)
+  --no-local-merge      portfolio only: disable local merge (needs --budget)
+  --no-bipartite-lift   portfolio only: disable bipartite projection-and-lift
+                        (needs --budget)
   --bipartite-lift-rate R
-                        portfolio only: how much work the bipartite lift may do
-                        per millisecond of the share it takes, in edges of the
-                        input plus edges of the projection it would build
-                        (default 150). Above the rate the stage does not run and
-                        the time stays with the rest of the schedule. Only a
-                        budgeted run has the stage, so this needs --budget
-  --capped-restarts     portfolio only: stop the ordinary restarts at their
-                        count instead of drawing seeds until the restart
-                        deadline, which is the hard cutoff less the reserve
-                        kept for the trailing FlowCutter candidate. Needs
-                        --budget: with no deadline the count is what stops
-                        them anyway
-  --sample-band <eps>   portfolio only: the ordinary restarts draw from every
-                        vertex whose elimination adds at most eps fill edges
-                        more than the best. 0 draws only from the vertices
-                        tied at the minimum; the library's own band is the
-                        default. The other candidates keep their exact
-                        minimum
+                        portfolio only: maximum bipartite-lift work in edges
+                        per millisecond of its share (default 150; needs
+                        --budget)
+  --capped-restarts     portfolio only: stop ordinary restarts at their count
+                        instead of running to the restart deadline (needs
+                        --budget)
+  --sample-band <eps>   portfolio only: allow ordinary restarts to draw from
+                        vertices within eps fill edges of the minimum (0 for
+                        exact minimum; default: 3)
   --sample-band-alternate
-                        portfolio only: alternate the ordinary restarts
-                        between the exact minimum and --sample-band, an even
-                        restart drawing from the minimum and an odd one from
-                        the band. Refused with --sample-band 0, which is the
-                        exact minimum
+                        portfolio only: alternate ordinary restarts between the
+                        exact minimum and --sample-band (refused with 0)
   --sampling-patience <n>
-                        portfolio only: the ordinary restarts stop once n of
-                        them have run and the last one that improved the best
-                        decomposition is in the first half of them, and the
-                        trailing flowcutter candidate stops after half its
-                        window without improving. n is capped at half the
-                        restarts the schedule draws. Off by default, and it
-                        costs width
+                        portfolio only: stop ordinary restarts once >= n have
+                        run and the last improvement lies in the first half,
+                        and bound trailing FlowCutter patience (off by default)
   --no-sampling-patience
-                        portfolio only: the default, run every ordinary
-                        restart the count or the deadline allows and let the
-                        trailing candidate run its window out
+                        portfolio only: disable sampling patience (default)
   --expensive-orders-up-to <n>
-                        portfolio only: the largest residual, in vertices left
-                        after preprocessing, that still runs min-fill (default
-                        300000). At or below 10000 vertices the whole schedule
-                        runs. Above 10000 and at or below this, the portfolio
-                        times its first candidate to estimate a min-fill pass:
-                        the whole schedule still runs while the time --budget
-                        has left holds 15 estimated passes; otherwise a paced
-                        schedule runs where min-fill stops at half the time
-                        the restart deadline has left when it starts, so the
-                        restarts keep a share of it; nested dissection, the
-                        diverse pass and the hedge stay off; and the restarts
-                        follow min-fill if the initial min-fill finished and
-                        min-degree if it did not. Above this the paced
-                        schedule runs where the time --budget has left holds
-                        two estimated passes, and otherwise only the
-                        min-degree candidates run
-  --trace               portfolio only: write one line per candidate and one
-                        for the winner to stderr as they complete
-  --steps <n>           flowcutter only: a step budget in place of a clock,
-                        for a run that repeats exactly
-  --refine              re-cut the decomposition along FlowCutter separators
-                        before writing it. Not with --order portfolio and
-                        --budget, whose trailing candidate is FlowCutter
-                        already
+                        portfolio only: largest residual (default 300000)
+                        admitted to the paced min-fill schedule by size alone;
+                        at or below 10000 runs the full schedule, and above
+                        these lines a timed run admits full or paced schedules
+                        when the remaining budget fits enough estimated passes
+  --trace               portfolio only: write candidate and winner trace lines
+                        to stderr
+  --steps <n>           flowcutter only: deterministic step budget (not with
+                        --budget)
+  --refine              refine the decomposition along FlowCutter separators
+                        (not with --order portfolio and --budget)
   -h, --help            this text
 ";
 

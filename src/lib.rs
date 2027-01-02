@@ -9,7 +9,9 @@
 //! weights those orders break ties with. [`flowcutter`] provides the vendored
 //! FlowCutter decomposer and a Rust separator search. [`portfolio`] combines
 //! constructions, and [`decomposition`] contains the result type and its
-//! separator-based refinement. [`partition`] holds the multilevel bisectors:
+//! post-construction refinement passes (FlowCutter separator refinement,
+//! triangulation minimalization, bag-pool recombination, merging, and vertex
+//! reinsertion). [`partition`] holds the multilevel bisectors:
 //! nested dissection runs on the graph one, and the hypergraph one is for a
 //! caller cutting a hypergraph, such as a formula with clauses as hyperedges.
 //!

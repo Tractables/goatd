@@ -40,39 +40,20 @@ const HEDGE_RANDOM_SEED_OFFSET: u64 = 6151;
 /// Separates one random hedge weighting from the next.
 const HEDGE_RANDOM_SEED_STRIDE: u64 = 104_729;
 
-/// Nanoseconds [`writeout_reserve`] keeps per residual vertex for each thousand
-/// vertices the residual holds.
-///
-/// Bagging the residual and picking the winner out of the candidates grow
-/// with the residual, because the residual goes into one bag and every bag
-/// beside it is then tested against that one. Measured across 121 graphs of
-/// 10,000 vertices and up, stopped part-way through min-degree and then handed
-/// over, it came to 1.0 second at 105,000 vertices, 1.6 at 152,000, 2.7 at
-/// 200,000 and 3.3 at 237,000: a little under 15 microseconds a vertex, which
-/// is what this keeps.
+/// Nanoseconds [`writeout_reserve`] keeps per residual vertex to cover bagging
+/// the residual and comparing candidates against it.
 const WRITEOUT_NANOS_PER_RESIDUAL_VERTEX: u64 = 15_000;
 
-/// Nanoseconds [`writeout_reserve`] keeps per vertex and per edge of the whole
-/// graph, for building the decomposition and writing it out. Its bags hold
-/// every vertex once plus the fill the order added, and both are serialised a
-/// vertex at a time: measured at under 30 ns per bag vertex, with the widest
-/// run writing 4 million of them in 127 ms. Three hundred leaves room for a
-/// caller that has to get the graph in and the decomposition out around the
-/// run, which on a graph of 17 million edges took another 1.2 seconds.
+/// Nanoseconds [`writeout_reserve`] keeps per graph vertex and edge for
+/// building and serialising the decomposition.
 const WRITEOUT_NANOS_PER_ELEMENT: u64 = 300;
 
-/// Floor under [`writeout_reserve`]. Below about 3,000 vertices the terms above
-/// come to less than the granularity the elimination stops at.
+/// Floor under [`writeout_reserve`], below which the linear terms fall under
+/// elimination polling granularity.
 pub(super) const MIN_WRITEOUT_RESERVE: Duration = Duration::from_millis(50);
 
-/// Ceiling on [`writeout_reserve`]. The handover does not keep growing with the
-/// graph: over every corpus graph above 300,000 vertices, up to 2.4 million, it
-/// stayed between 0.2 and 3.9 seconds with no trend in size, because what it
-/// costs follows how many bags the elimination built rather than how many
-/// vertices it started with. Without a ceiling the terms above would price a
-/// graph of a million vertices out of the second stage altogether. Four seconds
-/// covers the widest handover measured and still leaves the elimination a share
-/// of the stage on any graph.
+/// Ceiling on [`writeout_reserve`]: prevents giant graphs from pricing
+/// themselves out of the second stage while covering large handovers.
 pub(super) const MAX_WRITEOUT_RESERVE: Duration = Duration::from_millis(4_000);
 
 /// The residual's class and the three deadlines that follow from it:

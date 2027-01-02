@@ -290,10 +290,7 @@ fn main() {
     install_terminate_handler();
     let mut td = construct(&args, &graph, weights);
     if args.refine && !stop_flag().load(Ordering::Relaxed) {
-        // The budget is a deadline per phase, as it is for every other phase
-        // the usage text lists. Giving the pass what the construction left of
-        // one shared budget made it a no-op on every graph the construction
-        // did not finish early, which is the graph it is wanted on.
+        // `--refine` receives its own `--budget` phase deadline.
         td = refine_with_flowcutter(td, &graph, args.budget)
             .unwrap_or_else(|error| fail(&error.to_string()));
     }

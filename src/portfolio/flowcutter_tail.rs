@@ -146,15 +146,10 @@ pub(super) fn at_observed_rate(estimate: Duration, spent: Spent) -> Duration {
     Duration::from_millis(estimate_ms.saturating_mul(elapsed) / modelled)
 }
 
-/// What the end of a FlowCutter run costs once its window is up.
-///
-/// The backend tests its deadline between restarts, so it returns up to one
-/// restart late, and the result is then copied out of it a bag at a time. On a
-/// 1,728-vertex primal graph whose result has 114,600 bags the two came to
-/// about 200 ms against a modelled restart of 172, so the reserve is two
-/// restarts. Both are taken at the rate the run has been going: at the model's
-/// own rate the reserve is a fraction of what a loaded machine spends here, and
-/// the candidate then returns after the deadline it was sized for.
+/// Estimated exit overhead for a FlowCutter run: the backend checks its
+/// deadline between restarts (up to one restart of overshoot) and then copies
+/// its bags out, scaled to the observed work rate so loaded machines do not
+/// overrun the hard deadline.
 pub(super) fn flowcutter_reserve(graph: &Graph, spent: Spent) -> Duration {
     // The same work-unit model the metered path charges the backend with.
     let one_restart = Duration::from_millis(crate::meter::milliseconds_for_units(
@@ -166,15 +161,10 @@ pub(super) fn flowcutter_reserve(graph: &Graph, spent: Spent) -> Duration {
     at_observed_rate(RESERVE_RESTARTS * one_restart, spent)
 }
 
-/// Whether a FlowCutter candidate given `timeout` on `graph` would run at all.
-///
-/// Two windows are too small. Below [`MIN_FLOWCUTTER_CANDIDATE_MS`] there is no
-/// room to seed useful iterations; FFI overhead alone eats tens of ms on small
-/// graphs. And a graph whose setup and first restart already outlast the window
-/// cannot be stopped inside it, so the run comes back long after the
-/// portfolio's hard deadline with a result the caller has no time left to
-/// write. Measured at a 4.75-second window: 6.8 seconds on a graph of 79,000
-/// vertices and 175,000 edges, 115 seconds on one of 92,000 and 1.08 million.
+/// Whether a FlowCutter candidate given `timeout` on `graph` can run inside it:
+/// requires at least [`MIN_FLOWCUTTER_CANDIDATE_MS`] and enough room for
+/// backend setup plus the first restart so the run cannot stall past the hard
+/// deadline.
 pub(super) fn flowcutter_runs_in(graph: &Graph, timeout: Duration) -> bool {
     if timeout < Duration::from_millis(MIN_FLOWCUTTER_CANDIDATE_MS) {
         return false;
@@ -242,34 +232,14 @@ pub(super) fn flowcutter_candidate(
     }
 }
 
-/// What an admitted residual's schedule keeps at the end of the hard window for
-/// the trailing FlowCutter candidate: either the fixed [`FLOWCUTTER_RESERVE`],
-/// which leaves the schedule the rest of the second stage, or the whole
-/// `second_stage`, which leaves the schedule nothing past the soft deadline.
+/// Reserve an admitted residual's schedule leaves at the end of the hard window
+/// for the trailing FlowCutter candidate.
 ///
-/// `tail_budget` is what the trailing slot is configured with, and `None` where
-/// there is no trailing slot. Its window is at most that budget, so this is the
-/// same [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`] switch [`flowcutter_window`] and
-/// [`flowcutter_candidate_limits`] make on the window itself, read here from the
-/// budget because the schedule is fixed before the tail is reached.
-///
-/// Up to the base window the tail keeps the patience and the restart cap that
-/// window was tuned for, so it stops well short of the window it is given and
-/// the fixed reserve is all it uses. The rest of the second stage is worth more
-/// to the schedule, which on a residual this size often spends the whole soft
-/// budget on its first candidate: at a ten-second budget, giving it back took a
-/// 9,413-graph comparison corpus from 8,616 to 8,629 graphs at the best width
-/// the field reached, and moved nothing below 10,000 residual vertices.
-///
-/// Above the base window the window is what ends the tail, and then the second
-/// stage is worth much more to the tail than to the schedule. At a sixty-second
-/// wall on 215 graphs of 10,000 to 100,000 residual vertices, against a schedule
-/// and a tail that both stop at the soft deadline: the tail given the whole
-/// second stage is narrower on 93 and wider on 14, the schedule given it instead
-/// is narrower on 49 and wider on 65, and the two sharing it read as the
-/// schedule alone does — the schedule spends the stage before the tail is
-/// reached, so there is nothing left to enlarge. The same-binary repeat on those
-/// graphs moves 27 one way and 32 the other.
+/// Up to [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`], the tail keeps its short-window
+/// patience and iteration cap, so [`FLOWCUTTER_RESERVE`] suffices and the
+/// elimination schedule uses the rest of the second stage. Above the base
+/// window, the window itself bounds the tail, so the whole `second_stage` is
+/// reserved for FlowCutter and the restarts stop at the soft deadline.
 pub(super) fn admitted_flowcutter_reserve(
     second_stage: Duration,
     tail_budget: Option<Duration>,
