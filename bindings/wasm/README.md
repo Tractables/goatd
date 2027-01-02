@@ -32,7 +32,7 @@ the settings is a soft one and a hard cutoff at twice it ends the
 construction, so a solve can take about twice the budget. Seed and budget
 accept integers from 0 to 4294967295; an empty field means zero.
 
-The page is `index.html`, `styles.css`, `app.js`, `worker.js`, `runtime.js`, `logo.png` and
+The page is `index.html`, `styles.css`, `runtime.js`, `pace.js`, `render.js`, `app.js`, `worker.js`, `logo.png` and
 one graph file beside the Emscripten build of the crate: no framework, no
 bundler, nothing fetched from anywhere else. It follows `main`, so it may be
 ahead of the latest release.
@@ -51,7 +51,7 @@ AR_wasm32_unknown_emscripten=emar \
 CXXFLAGS_wasm32_unknown_emscripten=-fwasm-exceptions \
   cargo build --release
 mkdir -p site
-cp index.html styles.css app.js worker.js runtime.js logo.png mcc2025-track1-093.gr \
+cp index.html styles.css runtime.js pace.js render.js app.js worker.js logo.png mcc2025-track1-093.gr \
    target/wasm32-unknown-emscripten/release/goatd.{js,wasm} site/
 python3 -m http.server -d site
 ```
@@ -63,7 +63,7 @@ so the files have to come from a server.
 
 `.github/workflows/wasm.yml` builds it, uploads the files as the `goatd-web`
 artifact and, on `main`, commits them at the root of the `gh-pages` branch,
-beside the solver comparison under `comparison/`. It stamps the three references
+beside the solver comparison under `comparison/`. It stamps the five references
 in `index.html` with the commit (`app.js?v=<sha>`), and the page passes the
 stamp on to the worker, the module and the graph file it fetches, so a new
 page never runs with an older file a browser still holds.

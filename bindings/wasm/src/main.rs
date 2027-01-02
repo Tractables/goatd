@@ -116,3 +116,6 @@ fn into_c_string(result: Result<String, String>) -> *mut c_char {
         .unwrap_or_else(|_| c"error: the result contains a NUL byte".to_owned())
         .into_raw()
 }
+
+#[cfg(test)]
+mod tests;
