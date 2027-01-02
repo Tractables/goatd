@@ -3,6 +3,8 @@
 use std::os::raw::c_int;
 use std::ptr::NonNull;
 
+use rustc_hash::FxHashSet;
+
 use super::{Budget, BudgetKind, TimeoutBehavior, duration_ms};
 use crate::{Error, Graph, TdBag, TreeDecomposition};
 
@@ -261,9 +263,9 @@ fn extract(native: &NativeDecomposition, graph: &Graph) -> Result<TreeDecomposit
             adjacency.push(neighbors);
         }
 
-        let adjacency = reconstruct_native_adjacency(&adjacency);
+        let adjacency = reconstruct_native_adjacency(&adjacency)?;
         let decomposition = TreeDecomposition::from_parts(graph.num_vertices, bags, adjacency);
-        decomposition.debug_validate(graph);
+        decomposition.validate(graph)?;
         Ok(decomposition)
     }
 }
@@ -298,21 +300,51 @@ fn read_bag_items<T: TryFrom<usize>>(
         .collect()
 }
 
-/// Rebuild undirected adjacency in the native adapter's stable orientation:
-/// edges are admitted when their lower-index endpoint is visited. Lower
-/// neighbours therefore precede a bag's forward neighbours, while the
-/// decomposer's meaningful forward-neighbour order is retained.
-pub(super) fn reconstruct_native_adjacency(native: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut adjacency = vec![Vec::new(); native.len()];
+/// Validate the raw backend bag adjacency and rebuild it in the native
+/// adapter's stable orientation: edges are admitted when their lower-index
+/// endpoint is visited. Lower neighbours therefore precede a bag's forward
+/// neighbours, while the decomposer's meaningful forward-neighbour order is
+/// retained.
+pub(super) fn reconstruct_native_adjacency(
+    native: &[Vec<usize>],
+) -> Result<Vec<Vec<usize>>, Error> {
+    let num_bags = native.len();
+    let mut arcs =
+        FxHashSet::with_capacity_and_hasher(num_bags.saturating_mul(2), Default::default());
+    let mut adjacency = vec![Vec::new(); num_bags];
     for (bag, neighbours) in native.iter().enumerate() {
         for &neighbour in neighbours {
+            if neighbour >= num_bags {
+                return Err(Error::InvalidDecomposition(format!(
+                    "FlowCutter bag {bag} has neighbour {neighbour}, outside 0..{num_bags}"
+                )));
+            }
+            if neighbour == bag {
+                return Err(Error::InvalidDecomposition(format!(
+                    "FlowCutter bag {bag} is adjacent to itself"
+                )));
+            }
+            if !arcs.insert((bag, neighbour)) {
+                return Err(Error::InvalidDecomposition(format!(
+                    "FlowCutter bag {neighbour} occurs more than once in adjacency list {bag}"
+                )));
+            }
             if neighbour > bag {
                 adjacency[bag].push(neighbour);
                 adjacency[neighbour].push(bag);
             }
         }
     }
-    adjacency
+    for (bag, neighbours) in native.iter().enumerate() {
+        for &neighbour in neighbours {
+            if !arcs.contains(&(neighbour, bag)) {
+                return Err(Error::InvalidDecomposition(format!(
+                    "FlowCutter bag {bag} names {neighbour} as a neighbour, but the reverse edge is missing"
+                )));
+            }
+        }
+    }
+    Ok(adjacency)
 }
 
 /// Fitted setup charge per vertex or directed edge touched by the backend.
