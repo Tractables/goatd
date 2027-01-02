@@ -39,7 +39,7 @@ name = "goatd"
 
 [[bin]]
 name = "goatd"
-path = "src/bin/goatd.rs"
+path = "src/bin/goatd/main.rs"
 
 [dependencies]
 rustc-hash = "2"

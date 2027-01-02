@@ -1,28 +1,18 @@
-//! `goatd`: a PACE `.gr` graph in, a `.td` tree decomposition out, by any of
-//! the library's routes.
+//! Parses argv into a validated [`Args`] value (including a ready
+//! [`PortfolioConfig`]), rejecting inert or conflicting flags with a typed
+//! [`CliError`] naming the offending flag and order.
 //!
-//! Usage and every option are in [`USAGE`]. Order-specific flags are rejected
-//! when used with another construction.
+//! Hides raw flag storage, stage-gate table validation, and [`USAGE`] text
+//! behind [`parse_args`] and [`CliError`].
 
-use std::io::{BufWriter, Read, Write};
-#[cfg(unix)]
-use std::os::unix::io::{AsFd, AsRawFd, RawFd};
-use std::process::exit;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goatd::decomposition::refine_with_flowcutter;
-use goatd::elimination::{Order, decompose as eliminate};
 use goatd::embedding::MAX_DIM;
-use goatd::flowcutter::{Budget, decompose as flowcutter};
 use goatd::portfolio::{
-    CandidateOutcome, CandidateTrace, DEFAULT_HEDGE_DIMS, Hedge, HedgeSeries, MAX_HEDGE_PASSES,
-    Pass, PortfolioConfig, SamplingPatience, Stage, decompose as portfolio,
-    decompose_traced as portfolio_traced,
+    DEFAULT_HEDGE_DIMS, Hedge, HedgeSeries, MAX_HEDGE_PASSES, PortfolioConfig, SamplingPatience,
 };
-use goatd::{Graph, TreeDecomposition, stop_flag};
 
-const USAGE: &str = "\
+pub(super) const USAGE: &str = "\
 usage: goatd <graph.gr | -> [options]
 
 Reads a PACE .gr graph (- for stdin) and writes a PACE .td tree
@@ -208,9 +198,22 @@ options:
   -h, --help            this text
 ";
 
+/// Why command-line parsing did not produce an [`Args`] value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CliError {
+    /// `-h` or `--help` requested usage text on stdout (exit code 0).
+    Help,
+    /// Invalid, missing, conflicting, or inert CLI flag (exit code 2).
+    Usage(String),
+}
+
+fn usage(msg: impl Into<String>) -> CliError {
+    CliError::Usage(msg.into())
+}
+
 /// Which construction `--order` named.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Method {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Method {
     MinFill,
     MinDegree,
     NestedDissection,
@@ -246,54 +249,129 @@ impl Method {
 
 /// The command line, parsed and checked for flags that the chosen order
 /// cannot act on.
-struct Args {
-    input: String,
-    out: Option<String>,
-    order: Method,
-    seed: Option<u64>,
-    sample: bool,
-    weights: Option<String>,
-    budget: Option<Duration>,
-    steps: Option<u64>,
-    trace: bool,
-    refine: bool,
+#[derive(Debug)]
+pub(super) struct Args {
+    pub(super) input: String,
+    pub(super) out: Option<String>,
+    pub(super) order: Method,
+    pub(super) seed: Option<u64>,
+    pub(super) sample: bool,
+    pub(super) weights: Option<String>,
+    pub(super) budget: Option<Duration>,
+    pub(super) steps: Option<u64>,
+    pub(super) trace: bool,
+    pub(super) refine: bool,
     /// Built whatever the order is. Every portfolio flag is refused under the
     /// other constructions, so there this is the default nothing reads.
-    portfolio: PortfolioConfig,
+    pub(super) portfolio: PortfolioConfig,
 }
 
-fn usage_error(msg: &str) -> ! {
-    eprintln!("goatd: {msg}\n\n{USAGE}");
-    exit(2)
+/// Parsed values for one `--<stage>-up-to <n>` / `--no-<stage>` flag pair.
+#[derive(Clone, Copy, Default)]
+struct StageGateFlag {
+    up_to: Option<u32>,
+    off: bool,
 }
 
-fn fail(msg: &str) -> ! {
-    eprintln!("goatd: {msg}");
-    exit(1)
+/// Static descriptor for one portfolio stage-gate flag pair, driving argument
+/// parsing, portfolio-only gating, conflict checks, budget checks, and
+/// [`PortfolioConfig`] construction from a single source of truth.
+pub(super) struct StageGateSpec {
+    pub(super) up_to_flag: &'static str,
+    pub(super) off_flag: &'static str,
+    pub(super) stage_name: &'static str,
+    pub(super) budget_window: Option<&'static str>,
+    apply_up_to: fn(PortfolioConfig, u32) -> PortfolioConfig,
+    apply_off: fn(PortfolioConfig) -> PortfolioConfig,
+}
+
+pub(super) const STAGE_GATE_SPECS: [StageGateSpec; 6] = [
+    StageGateSpec {
+        up_to_flag: "--mcs-up-to",
+        off_flag: "--no-mcs",
+        stage_name: "maximum cardinality search candidate",
+        budget_window: None,
+        apply_up_to: PortfolioConfig::with_maximum_cardinality,
+        apply_off: PortfolioConfig::without_maximum_cardinality,
+    },
+    StageGateSpec {
+        up_to_flag: "--mcsm-up-to",
+        off_flag: "--no-mcsm",
+        stage_name: "MCS-M candidate",
+        budget_window: None,
+        apply_up_to: PortfolioConfig::with_minimal_triangulation,
+        apply_off: PortfolioConfig::without_minimal_triangulation,
+    },
+    StageGateSpec {
+        up_to_flag: "--drop-fill-up-to",
+        off_flag: "--no-drop-fill",
+        stage_name: "fill-dropping pass",
+        budget_window: None,
+        apply_up_to: PortfolioConfig::with_triangulation_refinement,
+        apply_off: PortfolioConfig::without_triangulation_refinement,
+    },
+    StageGateSpec {
+        up_to_flag: "--recombine-up-to",
+        off_flag: "--no-recombine",
+        stage_name: "recombination stage",
+        budget_window: Some("hard window"),
+        apply_up_to: PortfolioConfig::with_recombination,
+        apply_off: PortfolioConfig::without_recombination,
+    },
+    StageGateSpec {
+        up_to_flag: "--merge-up-to",
+        off_flag: "--no-merge",
+        stage_name: "merge loop",
+        budget_window: Some("hard window"),
+        apply_up_to: PortfolioConfig::with_merge_loop,
+        apply_off: PortfolioConfig::without_merge_loop,
+    },
+    StageGateSpec {
+        up_to_flag: "--local-merge-up-to",
+        off_flag: "--no-local-merge",
+        stage_name: "local re-triangulation stage",
+        budget_window: Some("hard window"),
+        apply_up_to: PortfolioConfig::with_local_merge,
+        apply_off: PortfolioConfig::without_local_merge,
+    },
+];
+
+fn find_stage_gate(arg: &str) -> Option<(usize, bool)> {
+    for (index, spec) in STAGE_GATE_SPECS.iter().enumerate() {
+        if arg == spec.up_to_flag {
+            return Some((index, false));
+        }
+        if arg == spec.off_flag {
+            return Some((index, true));
+        }
+    }
+    None
 }
 
 /// Read a comma-separated dimension list such as `1,2,3`: dimensions in
 /// `1..=MAX_DIM`, none of them repeated, which holds the list to
 /// [`MAX_HEDGE_PASSES`] entries.
-fn parse_hedge_dims(text: &str) -> Vec<usize> {
+fn parse_hedge_dims(text: &str) -> Result<Vec<usize>, CliError> {
     let mut dims = Vec::new();
     for field in text.split(',') {
-        let dim: usize = field.trim().parse().unwrap_or_else(|_| {
-            usage_error(&format!(
+        let dim: usize = field.trim().parse().map_err(|_| {
+            usage(format!(
                 "--hedge-dims wants dimensions in 1..={MAX_DIM} separated by commas, not {text:?}"
             ))
-        });
+        })?;
         if dim == 0 || dim > MAX_DIM {
-            usage_error(&format!("--hedge-dims wants dimensions in 1..={MAX_DIM}"));
+            return Err(usage(format!(
+                "--hedge-dims wants dimensions in 1..={MAX_DIM}"
+            )));
         }
         if dims.contains(&dim) {
-            usage_error(&format!(
+            return Err(usage(format!(
                 "--hedge-dims runs dimension {dim} twice, which is the same stage twice"
-            ));
+            )));
         }
         dims.push(dim);
     }
-    dims
+    Ok(dims)
 }
 
 #[derive(Default)]
@@ -309,18 +387,7 @@ struct RawArgs {
     hedge_dims: Option<Vec<usize>>,
     hedge_random: Option<usize>,
     hedge_reserve: Option<f64>,
-    mcs_up_to: Option<u32>,
-    no_mcs: bool,
-    mcsm_up_to: Option<u32>,
-    no_mcsm: bool,
-    drop_fill_up_to: Option<u32>,
-    no_drop_fill: bool,
-    recombine_up_to: Option<u32>,
-    no_recombine: bool,
-    merge_up_to: Option<u32>,
-    no_merge: bool,
-    local_merge_up_to: Option<u32>,
-    no_local_merge: bool,
+    stage_gates: [StageGateFlag; STAGE_GATE_SPECS.len()],
     no_hedge: bool,
     no_bipartite_lift: bool,
     bipartite_lift_rate: Option<f64>,
@@ -335,185 +402,174 @@ struct RawArgs {
     refine: bool,
 }
 
-fn arg_value(argv: &[String], i: &mut usize, flag: &str) -> String {
+fn arg_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, CliError> {
     *i += 1;
     argv.get(*i)
         .cloned()
-        .unwrap_or_else(|| usage_error(&format!("{flag} needs a value")))
+        .ok_or_else(|| usage(format!("{flag} needs a value")))
 }
 
-fn arg_number(argv: &[String], i: &mut usize, flag: &str) -> u64 {
-    let v = arg_value(argv, i, flag);
+fn arg_number(argv: &[String], i: &mut usize, flag: &str) -> Result<u64, CliError> {
+    let v = arg_value(argv, i, flag)?;
     v.parse()
-        .unwrap_or_else(|_| usage_error(&format!("{flag} wants a non-negative integer, got {v:?}")))
+        .map_err(|_| usage(format!("{flag} wants a non-negative integer, got {v:?}")))
 }
 
-fn arg_vertices(argv: &[String], i: &mut usize, flag: &str) -> u32 {
-    u32::try_from(arg_number(argv, i, flag)).unwrap_or_else(|_| {
-        usage_error(&format!("{flag} wants a vertex count in 0..={}", u32::MAX))
-    })
+fn arg_vertices(argv: &[String], i: &mut usize, flag: &str) -> Result<u32, CliError> {
+    u32::try_from(arg_number(argv, i, flag)?)
+        .map_err(|_| usage(format!("{flag} wants a vertex count in 0..={}", u32::MAX)))
 }
 
 impl RawArgs {
-    fn parse(argv: &[String]) -> Self {
+    fn parse(argv: &[String]) -> Result<Self, CliError> {
         let mut raw = Self::default();
         let mut i = 0;
         while i < argv.len() {
             let arg = argv[i].as_str();
-            match arg {
-                "-h" | "--help" => {
-                    print!("{USAGE}");
-                    exit(0)
+            if let Some((slot, is_off)) = find_stage_gate(arg) {
+                if is_off {
+                    raw.stage_gates[slot].off = true;
+                } else {
+                    raw.stage_gates[slot].up_to = Some(arg_vertices(argv, &mut i, arg)?);
                 }
-                "--out" => raw.out = Some(arg_value(argv, &mut i, arg)),
+                i += 1;
+                continue;
+            }
+            match arg {
+                "-h" | "--help" => return Err(CliError::Help),
+                "--out" => raw.out = Some(arg_value(argv, &mut i, arg)?),
                 "--order" => {
-                    let name = arg_value(argv, &mut i, arg);
+                    let name = arg_value(argv, &mut i, arg)?;
                     raw.order = Some(
                         Method::parse(&name)
-                            .unwrap_or_else(|| usage_error(&format!("unknown --order {name:?}"))),
+                            .ok_or_else(|| usage(format!("unknown --order {name:?}")))?,
                     );
                 }
-                "--seed" => raw.seed = Some(arg_number(argv, &mut i, arg)),
+                "--seed" => raw.seed = Some(arg_number(argv, &mut i, arg)?),
                 "--ties" => {
-                    let how = arg_value(argv, &mut i, arg);
+                    let how = arg_value(argv, &mut i, arg)?;
                     if how != "sample" {
-                        usage_error(&format!("--ties takes only `sample`, got {how:?}"));
+                        return Err(usage(format!("--ties takes only `sample`, got {how:?}")));
                     }
                     raw.sample = true;
                 }
-                "--weights" => raw.weights = Some(arg_value(argv, &mut i, arg)),
+                "--weights" => raw.weights = Some(arg_value(argv, &mut i, arg)?),
                 "--budget" => {
-                    let milliseconds = arg_number(argv, &mut i, arg);
+                    let milliseconds = arg_number(argv, &mut i, arg)?;
                     if milliseconds == 0 {
-                        usage_error("--budget wants a positive millisecond count");
+                        return Err(usage("--budget wants a positive millisecond count"));
                     }
                     raw.budget = Some(Duration::from_millis(milliseconds));
                 }
                 "--hard-budget" => {
-                    let milliseconds = arg_number(argv, &mut i, arg);
+                    let milliseconds = arg_number(argv, &mut i, arg)?;
                     if milliseconds == 0 {
-                        usage_error("--hard-budget wants a positive millisecond count");
+                        return Err(usage("--hard-budget wants a positive millisecond count"));
                     }
                     raw.hard_budget = Some(Duration::from_millis(milliseconds));
                 }
                 "--hedge-dims" => {
-                    let list = arg_value(argv, &mut i, arg);
-                    raw.hedge_dims = Some(parse_hedge_dims(&list));
+                    let list = arg_value(argv, &mut i, arg)?;
+                    raw.hedge_dims = Some(parse_hedge_dims(&list)?);
                 }
                 "--hedge-random" => {
-                    let stages = arg_number(argv, &mut i, arg);
+                    let stages = arg_number(argv, &mut i, arg)?;
                     if stages == 0 || stages > MAX_HEDGE_PASSES as u64 {
-                        usage_error(&format!(
+                        return Err(usage(format!(
                             "--hedge-random wants a stage count in 1..={MAX_HEDGE_PASSES}"
-                        ));
+                        )));
                     }
                     raw.hedge_random = Some(stages as usize);
                 }
                 "--hedge-reserve" => {
-                    let text = arg_value(argv, &mut i, arg);
-                    let fraction: f64 = text.parse().unwrap_or_else(|_| {
-                        usage_error(&format!(
+                    let text = arg_value(argv, &mut i, arg)?;
+                    let fraction: f64 = text.parse().map_err(|_| {
+                        usage(format!(
                             "--hedge-reserve wants a fraction in 0 < f <= 1, such as 0.5, not {text:?}"
                         ))
-                    });
+                    })?;
                     if !fraction.is_finite() || fraction <= 0.0 || fraction > 1.0 {
-                        usage_error("--hedge-reserve wants a fraction in 0 < f <= 1");
+                        return Err(usage("--hedge-reserve wants a fraction in 0 < f <= 1"));
                     }
                     raw.hedge_reserve = Some(fraction);
                 }
-                "--mcs-up-to" => raw.mcs_up_to = Some(arg_vertices(argv, &mut i, arg)),
-                "--no-mcs" => raw.no_mcs = true,
-                "--mcsm-up-to" => raw.mcsm_up_to = Some(arg_vertices(argv, &mut i, arg)),
-                "--no-mcsm" => raw.no_mcsm = true,
-                "--drop-fill-up-to" => raw.drop_fill_up_to = Some(arg_vertices(argv, &mut i, arg)),
-                "--no-drop-fill" => raw.no_drop_fill = true,
-                "--recombine-up-to" => raw.recombine_up_to = Some(arg_vertices(argv, &mut i, arg)),
-                "--no-recombine" => raw.no_recombine = true,
-                "--merge-up-to" => raw.merge_up_to = Some(arg_vertices(argv, &mut i, arg)),
-                "--no-merge" => raw.no_merge = true,
-                "--local-merge-up-to" => {
-                    raw.local_merge_up_to = Some(arg_vertices(argv, &mut i, arg))
-                }
-                "--no-local-merge" => raw.no_local_merge = true,
                 "--no-hedge" => raw.no_hedge = true,
                 "--no-bipartite-lift" => raw.no_bipartite_lift = true,
                 "--bipartite-lift-rate" => {
-                    let text = arg_value(argv, &mut i, arg);
-                    let rate: f64 = text.parse().unwrap_or_else(|_| {
-                        usage_error(&format!(
+                    let text = arg_value(argv, &mut i, arg)?;
+                    let rate: f64 = text.parse().map_err(|_| {
+                        usage(format!(
                             "--bipartite-lift-rate wants edges per millisecond above zero, \
                              such as 150, not {text:?}"
                         ))
-                    });
+                    })?;
                     if !rate.is_finite() || rate <= 0.0 {
-                        usage_error("--bipartite-lift-rate wants edges per millisecond above zero");
+                        return Err(usage(
+                            "--bipartite-lift-rate wants edges per millisecond above zero",
+                        ));
                     }
                     raw.bipartite_lift_rate = Some(rate);
                 }
                 "--capped-restarts" => raw.capped_restarts = true,
-                "--sample-band" => raw.sample_band = Some(arg_number(argv, &mut i, arg)),
+                "--sample-band" => raw.sample_band = Some(arg_number(argv, &mut i, arg)?),
                 "--sample-band-alternate" => raw.sample_band_alternate = true,
                 "--sampling-patience" => {
-                    let restarts = arg_number(argv, &mut i, arg);
+                    let restarts = arg_number(argv, &mut i, arg)?;
                     if restarts == 0 {
-                        usage_error(
+                        return Err(usage(
                             "--sampling-patience wants a positive restart floor; a floor of zero \
                              stops the restarts before the first one runs, and \
                              --no-sampling-patience is how the rule is turned off",
-                        );
+                        ));
                     }
                     raw.sampling_patience = Some(restarts);
                 }
                 "--no-sampling-patience" => raw.no_sampling_patience = true,
                 "--expensive-orders-up-to" => {
                     raw.expensive_orders_up_to = Some(
-                        usize::try_from(arg_number(argv, &mut i, arg)).unwrap_or_else(|_| {
-                            usage_error(&format!(
-                                "{arg} wants a vertex count in 0..={}",
-                                usize::MAX
-                            ))
-                        }),
+                        usize::try_from(arg_number(argv, &mut i, arg)?).map_err(|_| {
+                            usage(format!("{arg} wants a vertex count in 0..={}", usize::MAX))
+                        })?,
                     );
                 }
                 "--trace" => raw.trace = true,
                 "--steps" => {
-                    let n = arg_number(argv, &mut i, arg);
+                    let n = arg_number(argv, &mut i, arg)?;
                     if n == 0 {
-                        usage_error("--steps wants a positive step count");
+                        return Err(usage("--steps wants a positive step count"));
                     }
                     raw.steps = Some(n);
                 }
                 "--refine" => raw.refine = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    usage_error(&format!("unknown option {arg:?}"))
+                    return Err(usage(format!("unknown option {arg:?}")));
                 }
                 _ => {
                     if raw.input.replace(arg.to_string()).is_some() {
-                        usage_error("more than one input graph given");
+                        return Err(usage("more than one input graph given"));
                     }
                 }
             }
             i += 1;
         }
-        raw
+        Ok(raw)
     }
 
-    fn validate_order_and_hedge(&self, order: Method) {
-        // Validate order-specific flags after the order and all flags are known.
+    fn validate_order_and_hedge(&self, order: Method) -> Result<(), CliError> {
         let greedy = matches!(order, Method::MinFill | Method::MinDegree);
         if self.sample {
-            Self::require_order(order, "--ties sample", greedy, "minfill or mindegree");
+            Self::require_order(order, "--ties sample", greedy, "minfill or mindegree")?;
         }
         if let Some(weights) = self.weights.as_deref() {
-            Self::require_order(order, "--weights", greedy, "minfill or mindegree");
+            Self::require_order(order, "--weights", greedy, "minfill or mindegree")?;
             if !self.sample {
-                usage_error("--weights requires --ties sample");
+                return Err(usage("--weights requires --ties sample"));
             }
             if self.input.as_deref() == Some("-") && weights == "-" {
-                usage_error(
+                return Err(usage(
                     "input \"-\" and --weights - cannot both read from stdin; \
                      pass at least one as a file",
-                );
+                ));
             }
         }
         if self.seed.is_some() {
@@ -522,25 +578,25 @@ impl RawArgs {
                 "--seed",
                 order != Method::FlowCutter,
                 "minfill, mindegree, nested-dissection, merge-loop or portfolio",
-            );
+            )?;
         }
         if self.steps.is_some() {
-            Self::require_order(order, "--steps", order == Method::FlowCutter, "flowcutter");
+            Self::require_order(order, "--steps", order == Method::FlowCutter, "flowcutter")?;
             if self.budget.is_some() {
-                usage_error("--steps and --budget both bound flowcutter; give one");
+                return Err(usage(
+                    "--steps and --budget both bound flowcutter; give one",
+                ));
             }
         }
-        self.validate_portfolio_only_flags(order);
+        self.validate_portfolio_only_flags(order)?;
         if let Some(hard) = self.hard_budget {
             let Some(soft) = self.budget else {
-                usage_error("--hard-budget requires --budget");
+                return Err(usage("--hard-budget requires --budget"));
             };
             if hard < soft {
-                usage_error("--hard-budget must be at least --budget");
+                return Err(usage("--hard-budget must be at least --budget"));
             }
         }
-        // --hedge-dims and --hedge-random both say what the hedge's weighted stages
-        // run, so each is refused beside anything else that says it.
         if let Some(flag) = self
             .hedge_dims
             .is_some()
@@ -548,30 +604,31 @@ impl RawArgs {
             .or(self.hedge_random.is_some().then_some("--hedge-random"))
         {
             if self.hedge_dims.is_some() && self.hedge_random.is_some() {
-                usage_error(
+                return Err(usage(
                     "--hedge-dims and --hedge-random each say what the hedge's weighted stages \
                      run; give one",
-                );
-            }
-            if self.no_hedge {
-                usage_error(&format!(
-                    "{flag} asks for weighted stages and --no-hedge runs none; give one"
                 ));
             }
+            if self.no_hedge {
+                return Err(usage(format!(
+                    "{flag} asks for weighted stages and --no-hedge runs none; give one"
+                )));
+            }
         }
+        Ok(())
     }
 
-    fn require_order(order: Method, flag: &str, ok: bool, orders: &str) {
+    fn require_order(order: Method, flag: &str, ok: bool, orders: &str) -> Result<(), CliError> {
         if !ok {
-            usage_error(&format!(
+            return Err(usage(format!(
                 "{flag} is not valid with --order {}; use --order {orders}",
                 order.name()
-            ));
+            )));
         }
+        Ok(())
     }
 
-    fn validate_portfolio_only_flags(&self, order: Method) {
-        // Every flag here tunes something only the portfolio has.
+    fn validate_portfolio_only_flags(&self, order: Method) -> Result<(), CliError> {
         for (flag, given) in [
             ("--hard-budget", self.hard_budget.is_some()),
             ("--hedge-dims", self.hedge_dims.is_some()),
@@ -580,18 +637,30 @@ impl RawArgs {
             ("--no-hedge", self.no_hedge),
             ("--no-bipartite-lift", self.no_bipartite_lift),
             ("--bipartite-lift-rate", self.bipartite_lift_rate.is_some()),
-            ("--mcs-up-to", self.mcs_up_to.is_some()),
-            ("--no-mcs", self.no_mcs),
-            ("--mcsm-up-to", self.mcsm_up_to.is_some()),
-            ("--no-mcsm", self.no_mcsm),
-            ("--drop-fill-up-to", self.drop_fill_up_to.is_some()),
-            ("--no-drop-fill", self.no_drop_fill),
-            ("--recombine-up-to", self.recombine_up_to.is_some()),
-            ("--no-recombine", self.no_recombine),
-            ("--merge-up-to", self.merge_up_to.is_some()),
-            ("--no-merge", self.no_merge),
-            ("--local-merge-up-to", self.local_merge_up_to.is_some()),
-            ("--no-local-merge", self.no_local_merge),
+        ] {
+            if given {
+                Self::require_order(order, flag, order == Method::Portfolio, "portfolio")?;
+            }
+        }
+        for (spec, flag) in STAGE_GATE_SPECS.iter().zip(&self.stage_gates) {
+            if flag.up_to.is_some() {
+                Self::require_order(
+                    order,
+                    spec.up_to_flag,
+                    order == Method::Portfolio,
+                    "portfolio",
+                )?;
+            }
+            if flag.off {
+                Self::require_order(
+                    order,
+                    spec.off_flag,
+                    order == Method::Portfolio,
+                    "portfolio",
+                )?;
+            }
+        }
+        for (flag, given) in [
             ("--capped-restarts", self.capped_restarts),
             ("--sample-band", self.sample_band.is_some()),
             ("--sample-band-alternate", self.sample_band_alternate),
@@ -604,98 +673,68 @@ impl RawArgs {
             ("--trace", self.trace),
         ] {
             if given {
-                Self::require_order(order, flag, order == Method::Portfolio, "portfolio");
+                Self::require_order(order, flag, order == Method::Portfolio, "portfolio")?;
             }
         }
+        Ok(())
     }
 
-    fn validate_stage_gates_and_budgets(&self) {
-        self.validate_hedge_and_sampling_gates();
-        self.validate_stage_gate_conflicts();
-        self.validate_budget_required_stage_flags();
+    fn validate_stage_gates_and_budgets(&self) -> Result<(), CliError> {
+        self.validate_hedge_and_sampling_gates()?;
+        self.validate_stage_gate_conflicts()?;
+        self.validate_budget_required_stage_flags()
     }
 
     /// Refuse `--refine` after a portfolio that ends on its own FlowCutter
-    /// candidate, which is the same cut the refinement pass looks for. Without
-    /// a budget the portfolio runs no such candidate and the pass has work to
-    /// do, so the bindings accept it there and so does the tool.
-    fn validate_refine(&self, order: Method, portfolio: &PortfolioConfig) {
-        // What settles it is whether the schedule ends on that candidate, so
-        // ask the configuration that will run rather than read the budget here.
+    /// candidate, which is the same cut the refinement pass looks for.
+    fn validate_refine(&self, order: Method, portfolio: &PortfolioConfig) -> Result<(), CliError> {
         if self.refine && order == Method::Portfolio && portfolio.runs_flowcutter_candidate() {
-            usage_error(
+            return Err(usage(
                 "--refine is not valid with --order portfolio and --budget: the portfolio ends \
                  on a FlowCutter candidate of its own, so the pass would spend another --budget \
                  without narrowing the result",
-            );
+            ));
         }
+        Ok(())
     }
 
-    fn validate_budget_required_stage_flags(&self) {
+    fn validate_budget_required_stage_flags(&self) -> Result<(), CliError> {
         if self.budget.is_some() {
-            return;
+            return Ok(());
         }
-        // Four stages take their share off a window a run with no budget does not
-        // have. The library refuses the equivalent config.
-        for (flag, given, stage, window) in [
-            (
-                "--no-bipartite-lift",
-                self.no_bipartite_lift,
-                "bipartite lift",
-                "soft budget",
-            ),
-            (
-                "--bipartite-lift-rate",
-                self.bipartite_lift_rate.is_some(),
-                "bipartite lift",
-                "soft budget",
-            ),
-            (
-                "--recombine-up-to",
-                self.recombine_up_to.is_some(),
-                "recombination stage",
-                "hard window",
-            ),
-            (
-                "--no-recombine",
-                self.no_recombine,
-                "recombination stage",
-                "hard window",
-            ),
-            (
-                "--merge-up-to",
-                self.merge_up_to.is_some(),
-                "merge loop",
-                "hard window",
-            ),
-            ("--no-merge", self.no_merge, "merge loop", "hard window"),
-            (
-                "--local-merge-up-to",
-                self.local_merge_up_to.is_some(),
-                "local re-triangulation stage",
-                "hard window",
-            ),
-            (
-                "--no-local-merge",
-                self.no_local_merge,
-                "local re-triangulation stage",
-                "hard window",
-            ),
+        for (flag, given) in [
+            ("--no-bipartite-lift", self.no_bipartite_lift),
+            ("--bipartite-lift-rate", self.bipartite_lift_rate.is_some()),
         ] {
             if given {
-                usage_error(&format!(
-                    "{flag} requires --budget: the {stage} runs on a share of the {window}, \
-                     and a run with no budget does not run it at all"
-                ));
+                return Err(usage(format!(
+                    "{flag} requires --budget: the bipartite lift runs on a share of the soft \
+                     budget, and a run with no budget does not run it at all"
+                )));
             }
         }
+        for (spec, flag) in STAGE_GATE_SPECS.iter().zip(&self.stage_gates) {
+            let Some(window) = spec.budget_window else {
+                continue;
+            };
+            for (name, given) in [
+                (spec.up_to_flag, flag.up_to.is_some()),
+                (spec.off_flag, flag.off),
+            ] {
+                if given {
+                    return Err(usage(format!(
+                        "{name} requires --budget: the {} runs on a share of the {window}, and a \
+                         run with no budget does not run it at all",
+                        spec.stage_name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn validate_hedge_and_sampling_gates(&self) {
+    fn validate_hedge_and_sampling_gates(&self) -> Result<(), CliError> {
         if self.hedge_reserve.is_some() {
-            // The reserve decides how many stages follow the first, so it says nothing
-            // where there is no second stage to refuse. With neither flag the series is
-            // the portfolio's own, which has more than one stage.
             let stages = self
                 .hedge_dims
                 .as_ref()
@@ -703,113 +742,63 @@ impl RawArgs {
                 .or(self.hedge_random)
                 .unwrap_or(DEFAULT_HEDGE_DIMS.len());
             if stages < 2 {
-                usage_error(
+                return Err(usage(
                     "--hedge-reserve decides how many weighted stages run after the first, and \
                      the first runs on any budget; give --hedge-dims or --hedge-random with two \
                      or more stages",
-                );
+                ));
             }
             if self.no_hedge {
-                usage_error(
+                return Err(usage(
                     "--hedge-reserve says how much of the budget the hedge's weighted stages may \
                      spend and --no-hedge runs none; give one",
-                );
+                ));
             }
             if self.budget.is_none() {
-                usage_error(
+                return Err(usage(
                     "--hedge-reserve requires --budget: the reserve is a fraction of the time the \
                      restarts would otherwise take, and a run with no budget leaves every stage \
                      unbounded",
-                );
-            }
-        }
-        // The rate decides whether the bipartite lift runs, so it says nothing
-        // where the stage is off.
-        if self.bipartite_lift_rate.is_some() && self.no_bipartite_lift {
-            usage_error(
-                "--bipartite-lift-rate says how much work the bipartite lift may do, and \
-                 --no-bipartite-lift turns it off",
-            );
-        }
-        // The count is what stops the restarts of a run with no deadline, so the
-        // flag decides nothing there.
-        if self.capped_restarts && self.budget.is_none() {
-            usage_error(
-                "--capped-restarts requires --budget: with no deadline the restarts stop at \
-                 their count anyway",
-            );
-        }
-        // Alternating with a band of zero is the exact minimum on every restart,
-        // so the flag would decide nothing. Without --sample-band the library's
-        // own band applies, which is not zero, so only the flag set to zero is
-        // the inert pair.
-        if self.sample_band_alternate && self.sample_band == Some(0) {
-            usage_error(
-                "--sample-band-alternate alternates between the exact minimum and the band, \
-                 and --sample-band 0 is the exact minimum",
-            );
-        }
-        if self.sampling_patience.is_some() && self.no_sampling_patience {
-            usage_error(
-                "--sampling-patience and --no-sampling-patience both say when the restarts \
-                 stop; give one",
-            );
-        }
-    }
-
-    fn validate_stage_gate_conflicts(&self) {
-        // Each pair says whether one construction runs and how large a graph it
-        // runs on, so giving both leaves one of them with nothing to decide.
-        for (gate, gate_given, off, off_given, stage) in [
-            (
-                "--mcs-up-to",
-                self.mcs_up_to.is_some(),
-                "--no-mcs",
-                self.no_mcs,
-                "maximum cardinality search candidate",
-            ),
-            (
-                "--mcsm-up-to",
-                self.mcsm_up_to.is_some(),
-                "--no-mcsm",
-                self.no_mcsm,
-                "MCS-M candidate",
-            ),
-            (
-                "--drop-fill-up-to",
-                self.drop_fill_up_to.is_some(),
-                "--no-drop-fill",
-                self.no_drop_fill,
-                "fill-dropping pass",
-            ),
-            (
-                "--recombine-up-to",
-                self.recombine_up_to.is_some(),
-                "--no-recombine",
-                self.no_recombine,
-                "recombination stage",
-            ),
-            (
-                "--merge-up-to",
-                self.merge_up_to.is_some(),
-                "--no-merge",
-                self.no_merge,
-                "merge loop",
-            ),
-            (
-                "--local-merge-up-to",
-                self.local_merge_up_to.is_some(),
-                "--no-local-merge",
-                self.no_local_merge,
-                "local re-triangulation stage",
-            ),
-        ] {
-            if gate_given && off_given {
-                usage_error(&format!(
-                    "{gate} gates the {stage} and {off} runs none; give one"
                 ));
             }
         }
+        if self.bipartite_lift_rate.is_some() && self.no_bipartite_lift {
+            return Err(usage(
+                "--bipartite-lift-rate says how much work the bipartite lift may do, and \
+                 --no-bipartite-lift turns it off",
+            ));
+        }
+        if self.capped_restarts && self.budget.is_none() {
+            return Err(usage(
+                "--capped-restarts requires --budget: with no deadline the restarts stop at \
+                 their count anyway",
+            ));
+        }
+        if self.sample_band_alternate && self.sample_band == Some(0) {
+            return Err(usage(
+                "--sample-band-alternate alternates between the exact minimum and the band, \
+                 and --sample-band 0 is the exact minimum",
+            ));
+        }
+        if self.sampling_patience.is_some() && self.no_sampling_patience {
+            return Err(usage(
+                "--sampling-patience and --no-sampling-patience both say when the restarts \
+                 stop; give one",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_stage_gate_conflicts(&self) -> Result<(), CliError> {
+        for (spec, flag) in STAGE_GATE_SPECS.iter().zip(&self.stage_gates) {
+            if flag.up_to.is_some() && flag.off {
+                return Err(usage(format!(
+                    "{} gates the {} and {} runs none; give one",
+                    spec.up_to_flag, spec.stage_name, spec.off_flag
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn build_portfolio_config(&self) -> PortfolioConfig {
@@ -838,41 +827,13 @@ impl RawArgs {
         if let Some(fraction) = self.hedge_reserve {
             config = config.with_hedge_reserve(fraction);
         }
-        if let Some(count) = self.mcs_up_to {
-            config = config.with_maximum_cardinality(count);
-        }
-        if self.no_mcs {
-            config = config.without_maximum_cardinality();
-        }
-        if let Some(count) = self.mcsm_up_to {
-            config = config.with_minimal_triangulation(count);
-        }
-        if self.no_mcsm {
-            config = config.without_minimal_triangulation();
-        }
-        if let Some(count) = self.drop_fill_up_to {
-            config = config.with_triangulation_refinement(count);
-        }
-        if self.no_drop_fill {
-            config = config.without_triangulation_refinement();
-        }
-        if let Some(count) = self.recombine_up_to {
-            config = config.with_recombination(count);
-        }
-        if self.no_recombine {
-            config = config.without_recombination();
-        }
-        if let Some(count) = self.merge_up_to {
-            config = config.with_merge_loop(count);
-        }
-        if self.no_merge {
-            config = config.without_merge_loop();
-        }
-        if let Some(count) = self.local_merge_up_to {
-            config = config.with_local_merge(count);
-        }
-        if self.no_local_merge {
-            config = config.without_local_merge();
+        for (spec, flag) in STAGE_GATE_SPECS.iter().zip(&self.stage_gates) {
+            if let Some(count) = flag.up_to {
+                config = (spec.apply_up_to)(config, count);
+            }
+            if flag.off {
+                config = (spec.apply_off)(config);
+            }
         }
         if self.capped_restarts {
             config = config.with_restarts_to_deadline(false);
@@ -896,18 +857,18 @@ impl RawArgs {
     }
 }
 
-fn parse_args(argv: &[String]) -> Args {
-    let raw = RawArgs::parse(argv);
+pub(super) fn parse_args(argv: &[String]) -> Result<Args, CliError> {
+    let raw = RawArgs::parse(argv)?;
     let Some(input) = raw.input.clone() else {
-        usage_error("no input graph given");
+        return Err(usage("no input graph given"));
     };
     let order = raw.order.unwrap_or(Method::Portfolio);
-    raw.validate_order_and_hedge(order);
-    raw.validate_stage_gates_and_budgets();
+    raw.validate_order_and_hedge(order)?;
+    raw.validate_stage_gates_and_budgets()?;
     let portfolio = raw.build_portfolio_config();
-    raw.validate_refine(order, &portfolio);
+    raw.validate_refine(order, &portfolio)?;
 
-    Args {
+    Ok(Args {
         input,
         out: raw.out,
         order,
@@ -919,279 +880,5 @@ fn parse_args(argv: &[String]) -> Args {
         trace: raw.trace,
         refine: raw.refine,
         portfolio,
-    }
-}
-
-fn read_input(path: &str) -> String {
-    let mut text = String::new();
-    let result = if path == "-" {
-        std::io::stdin().read_to_string(&mut text)
-    } else {
-        std::fs::File::open(path).and_then(|mut f| f.read_to_string(&mut text))
-    };
-    if let Err(e) = result {
-        fail(&format!("cannot read {path}: {e}"));
-    }
-    text
-}
-
-/// One weight per vertex, one per line, in vertex order.
-fn read_weights(path: &str, num_vertices: u32) -> Vec<u32> {
-    let text = read_input(path);
-    let weights: Vec<u32> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('c'))
-        .map(|l| {
-            l.parse()
-                .unwrap_or_else(|_| fail(&format!("{path}: not a vertex weight: {l:?}")))
-        })
-        .collect();
-    if weights.len() != num_vertices as usize {
-        fail(&format!(
-            "{path}: {} weights for a graph of {num_vertices} vertices",
-            weights.len()
-        ));
-    }
-    weights
-}
-
-fn construct(args: &Args, graph: &Graph, weights: Option<Vec<u32>>) -> TreeDecomposition {
-    let seed = args.seed.unwrap_or(0);
-    let budget = args.budget;
-    let result = match args.order {
-        Method::MinFill | Method::MinDegree => {
-            let weights = args
-                .sample
-                .then(|| weights.unwrap_or_else(|| vec![1; graph.num_vertices() as usize]));
-            let config = match (args.order, weights.as_deref()) {
-                (Method::MinFill, None) => Order::MinFill,
-                (Method::MinFill, Some(weights)) => Order::MinFillSampled { weights },
-                (_, None) => Order::MinDegree,
-                (_, Some(weights)) => Order::MinDegreeSampled { weights },
-            };
-            eliminate(graph, config, seed, budget)
-        }
-        Method::NestedDissection => eliminate(graph, Order::NestedDissection, seed, budget),
-        Method::FlowCutter => flowcutter(graph, Budget::standalone(budget, args.steps)),
-        Method::MergeLoop => goatd::decomposition::decompose_by_merging(graph, seed, budget),
-        // A traced run computes each candidate's shape numbers, which is a pass
-        // over its bags. Without --trace there is nowhere to report them, so
-        // the untraced run does not ask for them.
-        Method::Portfolio if !args.trace => {
-            let weights = vec![1; graph.num_vertices() as usize];
-            portfolio(graph, &weights, seed, args.portfolio)
-        }
-        Method::Portfolio => {
-            let weights = vec![1; graph.num_vertices() as usize];
-            let mut winner = None;
-            let mut report = |candidate: CandidateTrace| {
-                print_candidate(&candidate);
-                if let CandidateOutcome::Produced { best: true, .. } = candidate.outcome {
-                    winner = Some((candidate.stage, candidate.seed, candidate.pass));
-                }
-            };
-            let result = portfolio_traced(graph, &weights, seed, args.portfolio, &mut report);
-            if result.is_ok()
-                && let Some((stage, seed, pass)) = winner
-            {
-                eprintln!("c trace winner {}", format_candidate_id(stage, seed, pass));
-            }
-            result
-        }
-    };
-    result.unwrap_or_else(|error| fail(&error.to_string()))
-}
-
-/// Candidate identity shared by `c trace candidate=…` and `c trace winner …`.
-fn format_candidate_id(stage: Stage, seed: u64, pass: Pass) -> String {
-    let mut id = format!("candidate={stage} seed={seed}");
-    match pass {
-        Pass::Only => {}
-        Pass::Plain => id.push_str(" pass=plain"),
-        // A hedge of one weighting reports every modified candidate as stage 0,
-        // so only a series says which stage a candidate came from.
-        Pass::Modified { index: 0 } => id.push_str(" pass=modified"),
-        Pass::Modified { index } => id.push_str(&format!(" pass=modified:{index}")),
-    }
-    id
-}
-
-/// `c trace candidate=…`, on stderr so it does not touch the decomposition.
-fn print_candidate(candidate: &CandidateTrace) {
-    let mut line = format!(
-        "c trace {}",
-        format_candidate_id(candidate.stage, candidate.seed, candidate.pass)
-    );
-    match candidate.outcome {
-        CandidateOutcome::Produced {
-            width,
-            total_bag_size,
-            shape,
-            ..
-        } => {
-            line.push_str(&format!(" width={width} bags={total_bag_size}"));
-            if let Some(shape) = shape {
-                line.push_str(&format!(
-                    " bag-mass={:.2} max-separator={}",
-                    shape.bag_mass, shape.max_separator
-                ));
-            }
-        }
-        CandidateOutcome::SamplingStopped {
-            restarts,
-            last_improvement,
-            left,
-        } => {
-            line.push_str(&format!(" outcome=sampling-stopped restarts={restarts}"));
-            match last_improvement {
-                Some(index) => line.push_str(&format!(" last-improvement={index}")),
-                None => line.push_str(" last-improvement=none"),
-            }
-            match left {
-                Some(duration) => {
-                    line.push_str(&format!(" left-ms={}", duration.as_millis()));
-                }
-                None => line.push_str(" left-ms=none"),
-            }
-        }
-        CandidateOutcome::TailBounded {
-            window,
-            patience,
-            spent,
-        } => line.push_str(&format!(
-            " outcome=tail-bounded window-ms={} patience-ms={} spent-ms={}",
-            window.as_millis(),
-            patience.as_millis(),
-            spent.as_millis()
-        )),
-        CandidateOutcome::WidthAborted => line.push_str(" outcome=aborted"),
-        CandidateOutcome::DeadlineReached => line.push_str(" outcome=deadline"),
-        CandidateOutcome::NotStarted => line.push_str(" outcome=not-started"),
-        CandidateOutcome::StageSkipped {
-            projected,
-            spent,
-            allowance,
-        } => line.push_str(&format!(
-            " outcome=skipped projected={}ms spent={}ms allowance={}ms",
-            projected.as_millis(),
-            spent.as_millis(),
-            allowance.as_millis()
-        )),
-    }
-    eprintln!("{line} ms={}", candidate.elapsed.as_millis());
-}
-
-/// Ask the library to stop. The handler stores one byte and does nothing else,
-/// so it is safe to run from a signal.
-#[cfg(unix)]
-extern "C" fn on_terminate(_signal: std::os::raw::c_int) {
-    stop_flag().store(true, Ordering::Relaxed);
-}
-
-/// Answer `SIGTERM` by stopping the search rather than by dying, so a caller
-/// that runs the tool under a wall clock still gets the decomposition found so
-/// far. Installed once the inputs have been read, so a `SIGTERM` during
-/// argument parsing or input reading keeps the default behaviour of ending the
-/// process.
-#[cfg(unix)]
-fn install_terminate_handler() {
-    // SAFETY: `action` is fully initialized below, and the handler only stores
-    // into an atomic. `sigaction` is given a valid pointer and a null old-action
-    // pointer.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_terminate as *const () as usize;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
-    }
-}
-
-#[cfg(not(unix))]
-fn install_terminate_handler() {}
-
-/// Restore the default `SIGTERM` action so a blocked non-regular output write
-/// ends the process on `SIGTERM`.
-#[cfg(unix)]
-fn restore_terminate_handler() {
-    // SAFETY: `action` is fully initialized below with `SIG_DFL`. `sigaction`
-    // is given a valid pointer and a null old-action pointer.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
-    }
-}
-
-/// Whether `fd` refers to a regular file rather than a pipe, FIFO, socket, or
-/// terminal.
-#[cfg(unix)]
-fn is_regular_file(fd: RawFd) -> bool {
-    // SAFETY: `stat` is zeroed before `fstat` writes into it; `fstat` checks
-    // `fd` validity and returns -1 on error.
-    unsafe {
-        let mut stat: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &raw mut stat) == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
-    }
-}
-
-#[cfg(unix)]
-fn write_output<W: Write + AsFd>(td: &TreeDecomposition, writer: W) -> std::io::Result<()> {
-    if !is_regular_file(writer.as_fd().as_raw_fd()) {
-        // Restore SIG_DFL for non-regular descriptors (pipes, FIFOs, sockets,
-        // terminals) so a SIGTERM during output writing ends a blocked write.
-        // Regular files keep `on_terminate` installed through output writing so
-        // a SIGTERM arriving during flush grace cannot truncate the `.td`.
-        restore_terminate_handler();
-    }
-    write_decomposition(td, writer)
-}
-
-#[cfg(not(unix))]
-fn write_output(td: &TreeDecomposition, writer: impl Write) -> std::io::Result<()> {
-    write_decomposition(td, writer)
-}
-
-fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = parse_args(&argv);
-
-    let graph = Graph::from_gr(&read_input(&args.input))
-        .unwrap_or_else(|e| fail(&format!("{}: {e}", args.input)));
-    let weights = args
-        .weights
-        .as_deref()
-        .map(|path| read_weights(path, graph.num_vertices()));
-
-    // Not before the reads: a SIGTERM while reading the graph or weights must
-    // end the process, not leave it blocked on input with the stop flag set.
-    install_terminate_handler();
-    let mut td = construct(&args, &graph, weights);
-    if args.refine && !stop_flag().load(Ordering::Relaxed) {
-        // The budget is a deadline per phase, as it is for every other phase
-        // the usage text lists. Giving the pass what the construction left of
-        // one shared budget made it a no-op on every graph the construction
-        // did not finish early, which is the graph it is wanted on.
-        td = refine_with_flowcutter(td, &graph, args.budget)
-            .unwrap_or_else(|error| fail(&error.to_string()));
-    }
-
-    let written = match &args.out {
-        Some(path) => std::fs::File::create(path)
-            .and_then(|file| write_output(&td, file))
-            .map_err(|e| format!("cannot write {path}: {e}")),
-        None => write_output(&td, std::io::stdout().lock())
-            .map_err(|e| format!("cannot write to stdout: {e}")),
-    };
-    if let Err(e) = written {
-        fail(&e);
-    }
-}
-
-fn write_decomposition(td: &TreeDecomposition, writer: impl Write) -> std::io::Result<()> {
-    let mut writer = BufWriter::new(writer);
-    td.write_td(&mut writer)?;
-    writer.flush()
+    })
 }
