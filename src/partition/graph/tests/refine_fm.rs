@@ -1,7 +1,8 @@
 use crate::partition::common::BisectionStop;
 use crate::partition::graph::csr::build_csr;
+use crate::partition::graph::initial::edge_cut;
 use crate::partition::graph::refine_fm::{
-    FmScratch, RegionScratch, localized_fm_pass, refine_finest_level, refine_level,
+    FmScratch, RegionScratch, fm_refine_pass, localized_fm_pass, refine_finest_level, refine_level,
 };
 
 /// A path of `n` vertices, split down the middle with the two vertices either
@@ -105,4 +106,55 @@ fn the_finest_level_charges_for_the_work_refine_level_does_not_do() {
         finest > level,
         "the finest level charged {finest} and refine_level alone {level}"
     );
+}
+
+#[test]
+fn fm_refine_pass_improves_cut_and_keeps_best_prefix() {
+    let (edges, start) = misplaced_path(20);
+    let graph = build_csr(20, &edges);
+    assert_eq!(edge_cut(&graph, &start), 3);
+
+    let mut part = start;
+    let improved = fm_refine_pass(
+        &graph,
+        &mut part,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    );
+    assert!(improved);
+    assert_eq!(edge_cut(&graph, &part), 1);
+    let expected: Vec<u8> = (0..20).map(|v| u8::from(v >= 9)).collect();
+    assert_eq!(part, expected);
+}
+
+#[test]
+fn fm_refine_pass_rolls_back_when_cut_cannot_improve() {
+    // A 10-path split cleanly down the middle already has minimum cut 1;
+    // zero-gain moves must be rolled back completely.
+    let edges: Vec<(u32, u32)> = (0..9).map(|v| (v, v + 1)).collect();
+    let graph = build_csr(10, &edges);
+    let start = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    let mut part = start.clone();
+
+    assert!(!fm_refine_pass(
+        &graph,
+        &mut part,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    ));
+    assert_eq!(part, start);
+
+    // Graphs with <= 2 vertices decline immediately without touching `part`.
+    let tiny = build_csr(2, &[(0, 1)]);
+    let mut tiny_part = vec![0, 1];
+    assert!(!fm_refine_pass(
+        &tiny,
+        &mut tiny_part,
+        0.2,
+        &mut FmScratch::new(),
+        &mut BisectionStop::new(None),
+    ));
+    assert_eq!(tiny_part, vec![0, 1]);
 }

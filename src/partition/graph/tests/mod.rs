@@ -1,5 +1,6 @@
 //! Tests of the graph partitioner's private scoring representation.
 
+mod coarsen;
 mod initial;
 mod refine_fm;
 

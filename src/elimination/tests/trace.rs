@@ -630,3 +630,54 @@ fn weighted_min_fill_trace_honors_tight_deadline() {
         .validate(&graph)
         .unwrap();
 }
+
+#[test]
+fn trace_completes_and_builds_valid_decomposition_for_all_remaining_orders() {
+    let n = 36u32;
+    let mut state = 123u64;
+    let edges = random_edges(n, 220, &mut state);
+    let graph = Graph::new(n, edges);
+    let weights: Vec<u32> = (0..n).map(|v| (v * 11) % 7).collect();
+    let expected_vertices: Vec<u32> = (0..n).collect();
+
+    let orders = [
+        ("RelativeFill", Order::RelativeFill),
+        ("MinDegree", Order::MinDegree),
+        ("NestedDissection", Order::NestedDissection),
+        ("MinimalTriangulation", Order::MinimalTriangulation),
+        ("MaximumCardinality", Order::MaximumCardinality),
+        (
+            "MinDegreeSampled",
+            Order::MinDegreeSampled { weights: &weights },
+        ),
+        (
+            "FillDegreeSampled",
+            Order::FillDegreeSampled {
+                weights: &weights,
+                degree_coefficient: 2,
+            },
+        ),
+    ];
+
+    for (label, order) in orders {
+        let first = completed(trace(&graph, order, 17, RunConfig::default()).unwrap());
+        let repeat = completed(trace(&graph, order, 17, RunConfig::default()).unwrap());
+        assert_eq!(first, repeat, "{label} must repeat for the same seed");
+        assert_eq!(first.neighbours().len(), n as usize, "{label} full steps");
+        let mut seen = first.order().to_vec();
+        seen.sort_unstable();
+        assert_eq!(seen, expected_vertices, "{label} must permute all vertices");
+        first
+            .decomposition(&graph)
+            .unwrap()
+            .validate(&graph)
+            .unwrap();
+    }
+
+    // Cardinality searches ignore the seed.
+    for order in [Order::MinimalTriangulation, Order::MaximumCardinality] {
+        let a = completed(trace(&graph, order, 1, RunConfig::default()).unwrap());
+        let b = completed(trace(&graph, order, 999, RunConfig::default()).unwrap());
+        assert_eq!(a, b);
+    }
+}
