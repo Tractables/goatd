@@ -115,7 +115,8 @@ impl Trace {
 /// # Errors
 ///
 /// Returns an error for an order whose weights or ranks do not fit the graph,
-/// and for budgets [`Prepared::run`](super::Prepared::run) refuses.
+/// for [`Order::MinFillWeighted`] weights that are zero or sum to at least
+/// `2^32`, and for budgets [`Prepared::run`](super::Prepared::run) refuses.
 pub fn trace(
     graph: &Graph,
     order: Order<'_>,

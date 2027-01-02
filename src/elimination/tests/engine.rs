@@ -348,7 +348,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             prebuilt.prefix(),
             prebuilt.components(),
             None,
-            Some(prebuilt.active()),
+            Some(prebuilt.active_vertices()),
             first_spec,
             &mut RunScratch::new(),
         ) else {
@@ -464,7 +464,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
                 prebuilt.prefix(),
                 prebuilt.components(),
                 prebuilt.initial_fill(),
-                Some(prebuilt.active()),
+                Some(prebuilt.active_vertices()),
                 spec,
                 &mut RunScratch::new(),
             ) else {
@@ -503,7 +503,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             promoting_first.prefix(),
             promoting_first.components(),
             None,
-            Some(promoting_first.active()),
+            Some(promoting_first.active_vertices()),
             rel_spec,
             &mut RunScratch::new(),
         ) else {
@@ -539,7 +539,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             rel_sampled_first.prefix(),
             rel_sampled_first.components(),
             rel_sampled_first.initial_fill(),
-            Some(rel_sampled_first.active()),
+            Some(rel_sampled_first.active_vertices()),
             rel_sampled_spec,
             &mut RunScratch::new(),
         ) else {
@@ -571,7 +571,7 @@ fn prebuilt_promoted_cache_matches_fresh_output_and_meter() {
             rel_sampled_first.prefix(),
             rel_sampled_first.components(),
             rel_sampled_first.initial_fill(),
-            Some(rel_sampled_first.active()),
+            Some(rel_sampled_first.active_vertices()),
             rel_sampled_second,
             &mut RunScratch::new(),
         ) else {

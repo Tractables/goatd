@@ -1,6 +1,6 @@
 //! The tie-set-sampling cores.
 //!
-//! These stay outside `greedy.rs`'s skeleton on purpose. They do not pop from
+//! These stay outside the deterministic greedy skeleton on purpose. They do not pop from
 //! a heap: they draw a vertex at random from the minimum-priority bucket of a
 //! [`BucketMap`] — or, with a `band`, from every bucket within `band` of the
 //! minimum — so there is no lazy deletion and nothing to discard on a pop.
@@ -16,9 +16,7 @@
 //! Eliminating `v` leaves `u` at `deg(u) - 1 + fill(u)`, which can be below the
 //! key `u` is filed under, and while it sits one bucket too high it is outside
 //! the minimum band, so the draw is over the tie set the buckets hold rather
-//! than the one the live degrees define. Refiling eagerly was measured on the
-//! counting benchmark and moved no width on either hard block, so the lazy
-//! version stays.
+//! than the one the live degrees define.
 
 use super::*;
 use crate::deadline::expired;
@@ -27,47 +25,43 @@ use crate::rng::search_stream;
 /// Units the sampled fill cores charge for each vertex they eliminate, beyond
 /// the graph work and the bucket moves they charge as they go: filing the
 /// vertex at the start, the draw, taking its bag and recording it, and the
-/// queue the fill repair drains. Over the restarts on 43 graphs of 187 to
-/// 6,621 vertices that came to about 400 ns an elimination, and without it
-/// the restarts on a small residual ran up to eight times longer than they
-/// charged.
+/// queue the fill repair drains.
 const SAMPLED_FILL_STEP_UNITS: u64 = 300;
 
-/// The same for sampled min-degree, which has no fill to repair: about
-/// 120 ns an elimination on the same graphs.
+/// Per-elimination overhead for sampled min-degree, which has no fill repair.
 const SAMPLED_DEGREE_STEP_UNITS: u64 = 90;
 
 /// How a sampled core draws: the weights that bias the tie set, how far above
 /// the minimum score the tie set reaches, and which stream the draws come
 /// from.
 #[derive(Clone, Copy)]
-pub(crate) struct SampleDraw<'a> {
+pub(in crate::elimination) struct SampleDraw<'a> {
     /// One weight per graph vertex; a smaller weight is drawn more often.
-    pub(crate) weights: &'a [u32],
+    pub(in crate::elimination) weights: &'a [u32],
     /// The band above the minimum score, in the score's own units. 0 draws
     /// from the vertices tied at the minimum, as the samplers always have.
-    pub(crate) band: u64,
+    pub(in crate::elimination) band: u64,
     /// Selects the RNG stream the tie-set draws come from.
-    pub(crate) seed: u64,
+    pub(in crate::elimination) seed: u64,
 }
 
 /// Cached inputs a sampled core can seed its initial buckets from instead of
 /// scanning and recounting the whole graph.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SampleSeed<'a> {
-    pub initial_fill: Option<&'a [u64]>,
-    pub active: Option<&'a [u32]>,
+pub(in crate::elimination) struct SampleSeed<'a> {
+    pub(in crate::elimination) initial_fill: Option<&'a [u64]>,
+    pub(in crate::elimination) active: Option<&'a [u32]>,
     /// When true and `initial_fill` is absent, stop the initial fill scan once
     /// `setup_deadline` (or a stop flag / wall cutoff) expires.
-    pub abortable_setup: bool,
-    pub setup_deadline: Option<Instant>,
+    pub(in crate::elimination) abortable_setup: bool,
+    pub(in crate::elimination) setup_deadline: Option<Instant>,
 }
 
 /// Quantization factor for [`FillPriority::Relative`]: bucket keys are
 /// `ceil(fill * RELATIVE_FILL_SCALE / degree.max(1))`, so key 0 holds
 /// simplicial vertices alone and every vertex with degree `d` has key at most
 /// `8 * (d - 1)`, well inside [`PriorityBuckets`]'s dense slots.
-pub(crate) const RELATIVE_FILL_SCALE: u64 = 16;
+pub(super) const RELATIVE_FILL_SCALE: u64 = 16;
 
 /// A vertex's bucket key, and the live vertex count a negative coefficient
 /// counts down from.
@@ -213,7 +207,7 @@ fn seeding_order<'a>(
 ///
 /// `band` widens the tie set to every vertex whose fill is at most `band` above
 /// the smallest; 0 is the exact minimum.
-pub(crate) fn eliminate_sampled_min_fill(
+pub(in crate::elimination) fn eliminate_sampled_min_fill(
     graph: &mut EliminationGraph,
     draw: SampleDraw<'_>,
     sink: ElimSink<'_>,
@@ -226,7 +220,7 @@ pub(crate) fn eliminate_sampled_min_fill(
 
 /// Fill-plus-coefficient-times-degree elimination with weighted sampling from
 /// the complete minimum-score tie set, or from a `band` above it.
-pub(crate) fn eliminate_sampled_fill_degree(
+pub(in crate::elimination) fn eliminate_sampled_fill_degree(
     graph: &mut EliminationGraph,
     draw: SampleDraw<'_>,
     sink: ElimSink<'_>,
@@ -245,7 +239,7 @@ pub(crate) fn eliminate_sampled_fill_degree(
 /// Relative-fill elimination (`ceil(fill * RELATIVE_FILL_SCALE / degree.max(1))`)
 /// with weighted sampling from the complete minimum-score tie set, or from a
 /// `band` above it.
-pub(crate) fn eliminate_sampled_relative_fill(
+pub(in crate::elimination) fn eliminate_sampled_relative_fill(
     graph: &mut EliminationGraph,
     draw: SampleDraw<'_>,
     sink: ElimSink<'_>,
@@ -426,7 +420,7 @@ fn eliminate_sampled_fill_based(
 /// random sampling from the full min-degree tie set. `weights` biases the
 /// sample and `band` widens the tie set by degree, both as in
 /// `eliminate_sampled_min_fill`.
-pub(crate) fn eliminate_sampled_min_degree(
+pub(in crate::elimination) fn eliminate_sampled_min_degree(
     graph: &mut EliminationGraph,
     draw: SampleDraw<'_>,
     mut sink: ElimSink<'_>,

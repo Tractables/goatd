@@ -10,10 +10,7 @@ use crate::{TdBag, TreeDecomposition};
 
 /// Units [`build_td_from_ranked_bags`] charges per bag vertex: the parent
 /// rule's rank lookups, the bag's sort, and the allocations of its row and of
-/// the copy the caller made to hand it over. Measured at about 7 ns a vertex
-/// on decompositions of 187 to 6,621 vertices; on a graph that preprocessing
-/// mostly reduces, building each candidate out of the reductions' bags costs
-/// more than the elimination that produced it.
+/// the copy the caller made to hand it over.
 const BUILD_UNITS_PER_BAG_VERTEX: u64 = 6;
 
 /// Build a `TreeDecomposition` from elimination bags and their vertex ranks.

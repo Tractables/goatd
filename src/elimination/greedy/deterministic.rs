@@ -12,7 +12,7 @@
 //! monomorphizes to the loop it had as a standalone function, with every hook
 //! a direct call.
 //!
-//! The two sampling cores in `sampling.rs` deliberately stay outside this
+//! The sampling cores in `sampling.rs` deliberately stay outside this
 //! skeleton.
 
 use std::time::Instant;
@@ -61,10 +61,10 @@ pub(super) enum AfterElim {
 /// whose queue holds one entry per vertex and refiles it on every change has
 /// nothing stale to guard against and returns `None` from `rescore_on_pop`.
 ///
-/// Only [`pop`](Self::pop), [`push`](Self::push) and
-/// [`live_score`](Self::live_score) have to be written. The defaults below are the simplest core there is — seed the
-/// queue in one pass, re-score every pop, owe the neighbours nothing — and
-/// each override marks a real difference between the cores.
+/// Only [`pop`](Self::pop), [`push`](Self::push) and [`seed`](Self::seed) have
+/// to be written. The defaults assume the queue holds current scores and owes
+/// eliminated vertices' neighbours nothing; each override marks a real
+/// difference between the cores.
 pub(super) trait ElimPolicy {
     /// This core's queue entry.
     type Entry: ElimEntry;
@@ -98,26 +98,13 @@ pub(super) trait ElimPolicy {
     /// surfaces.
     fn push(&mut self, graph: &EliminationGraph, v: u32, score: u64);
 
-    /// `v`'s true score in the current graph.
-    fn live_score(&mut self, graph: &EliminationGraph, v: u32) -> u64;
-
-    /// Score every active vertex and fill the queue. The default scores each
-    /// vertex as it reaches it; a core whose scoring pass is expensive enough
-    /// to need its own deadline handling overrides this.
+    /// Score every active vertex and fill the queue.
     fn seed(
         &mut self,
         graph: &mut EliminationGraph,
-        _: Option<Instant>,
-        _: Option<Instant>,
-    ) -> Seeded {
-        for v in 0..graph.len() {
-            if graph.active[v] {
-                let score = self.live_score(graph, v as u32);
-                self.push(graph, v as u32, score);
-            }
-        }
-        Seeded::Ready
-    }
+        deadline: Option<Instant>,
+        hard_deadline: Option<Instant>,
+    ) -> Seeded;
 
     /// Whether an entry is the latest one filed for its vertex. Cores that
     /// push a second entry rather than move the existing one use this to
@@ -129,11 +116,10 @@ pub(super) trait ElimPolicy {
     }
 
     /// `v`'s live score, if its popped snapshot has to be re-checked at all.
-    /// The default re-scores unconditionally, which is right when a score is a
-    /// single lookup; a core whose scoring is expensive tracks which vertices
-    /// were disturbed and returns `None` for the rest.
-    fn rescore_on_pop(&mut self, graph: &EliminationGraph, v: u32) -> Option<u64> {
-        Some(self.live_score(graph, v))
+    /// Cores that maintain exact scores in the queue return `None` (the
+    /// default).
+    fn rescore_on_pop(&mut self, _graph: &EliminationGraph, _v: u32) -> Option<u64> {
+        None
     }
 
     /// Eliminate a vertex whose neighbourhood needs fill edges. A core that

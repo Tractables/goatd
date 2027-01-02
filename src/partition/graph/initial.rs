@@ -57,9 +57,8 @@ pub(super) fn greedy_graph_growing(
         .collect();
 
     while set_weight < target {
-        // Still charged a pass over the vertices per vertex added, which is
-        // what the heap replaced. The cutoff below reads the meter, so a
-        // different charge would move where a budgeted bisection stops.
+        // Charged as a pass over the vertices per vertex added to keep
+        // budgeted cutoff pacing stable.
         crate::meter::charge(n as u64);
         if stop.reached() {
             break;

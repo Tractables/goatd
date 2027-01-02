@@ -29,8 +29,8 @@ pub enum Order<'a> {
     /// [`Order::MinFillRanked`] on a graph whose vertices weigh: a fill edge
     /// counts the product of its ends' weights, so that where a vertex is a
     /// variable and its weight the number of values it takes, a vertex's fill
-    /// is the entries of the tables its elimination would add. Ties on fill
-    /// go by degree, then by rank. At weight one each it is
+    /// is the entries of the tables its elimination would add. Ties on weighted
+    /// fill go by unweighted degree, then by rank. At weight one each it is
     /// [`Order::MinFillRanked`].
     MinFillWeighted {
         /// Per-vertex ranks, one entry per input graph vertex.
@@ -145,7 +145,7 @@ impl<'a> Order<'a> {
     }
 
     /// The caller's tie ranks, for a ranked order.
-    pub(crate) fn tie_ranks(self) -> Option<&'a [u32]> {
+    pub(super) fn tie_ranks(self) -> Option<&'a [u32]> {
         match self {
             Order::MinFillRanked { ranks }
             | Order::MinFillWeighted { ranks, .. }
@@ -155,7 +155,7 @@ impl<'a> Order<'a> {
     }
 
     /// The vertex weights a weighted min-fill counts its fill by.
-    pub(crate) fn vertex_weights(self) -> Option<&'a [u64]> {
+    pub(super) fn vertex_weights(self) -> Option<&'a [u64]> {
         match self {
             Order::MinFillWeighted { weights, .. } => Some(weights),
             _ => None,

@@ -901,17 +901,6 @@ impl EliminationGraph {
         neighbours
     }
 
-    /// Collect `v`'s live neighbours, eliminate it, and return them. Every
-    /// caller in the library needs the list for the bag it records, so it
-    /// collects the list itself and calls `eliminate_with_nbrs`; this remains
-    /// as the one-call form the tests check that path against.
-    #[cfg(test)]
-    pub(super) fn eliminate(&mut self, v: u32) -> Vec<u32> {
-        let neighbours = self.live_neighbours(v);
-        self.eliminate_with_nbrs(v, &neighbours);
-        neighbours
-    }
-
     /// Eliminate vertex `v` given its pre-collected live neighbours. Avoids
     /// the extra `live_neighbours` allocation when the caller already has
     /// them.

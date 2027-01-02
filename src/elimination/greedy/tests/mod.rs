@@ -1,5 +1,6 @@
 //! Beside the module: these drive the private elimination sink directly.
 
+mod min_degree;
 mod min_fill;
 mod relative_fill;
 

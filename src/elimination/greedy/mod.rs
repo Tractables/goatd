@@ -14,25 +14,6 @@ use super::graph::{EliminationGraph, PREFETCH_DISTANCE, PreparedFill};
 use crate::prefetch::{prefetch, prefetching};
 use crate::rng::Xorshift64;
 
-/// Generates `Ord`/`PartialOrd` for a heap-entry struct that orders solely by
-/// its `key` field (each slot `Reverse`-wrapped so minimums pop first on
-/// Rust's max-heap).
-#[cfg(test)]
-macro_rules! ord_by_key {
-    ($t:ty) => {
-        impl Ord for $t {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.key.cmp(&other.key)
-            }
-        }
-        impl PartialOrd for $t {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-    };
-}
-
 mod degree_queue;
 mod deterministic;
 mod min_degree;
@@ -190,22 +171,10 @@ impl FillScratch {
         total_pairs - doubled / 2
     }
 
-    /// [`fill_count_of`](Self::fill_count_of) with each missing pair of
-    /// neighbours counted as the product of their weights: the weight of the
-    /// pairs of N(v), less that of the edges inside it. `nbrs` is a buffer.
-    pub(super) fn weighted_fill_of(
-        &mut self,
-        graph: &EliminationGraph,
-        v: u32,
-        weights: &[u64],
-        nbrs: &mut Vec<u32>,
-    ) -> u64 {
-        self.weighted_fill_and_nbr_weight(graph, v, weights, nbrs).0
-    }
-
-    /// [`weighted_fill_of`](Self::weighted_fill_of) together with the total
-    /// weight of `v`'s live neighbours, for initializing incremental weighted
-    /// fill updates.
+    /// Weighted [`fill_count_of`](Self::fill_count_of) — each missing pair of
+    /// neighbours counted as the product of their weights — together with the
+    /// total weight of `v`'s live neighbours, for initializing incremental
+    /// weighted fill updates. `nbrs` is a scratch buffer.
     pub(super) fn weighted_fill_and_nbr_weight(
         &mut self,
         graph: &EliminationGraph,
@@ -338,9 +307,7 @@ pub(super) struct WeightedElim {
 /// edges that finds the outside deltas. |B \ A| is the number of fill edges
 /// at `u`, which that same pass counts as it finds them, and |A \ B| follows
 /// from it and the degrees; a neighbourhood known to be a clique has no
-/// fill edges and reads no row at all. Before this the neighbours were
-/// recounted from scratch after every elimination, at the degree times the
-/// row width each, and that recount was most of a min-fill run.
+/// fill edges and reads no row at all.
 ///
 /// The order vertices are first touched in is the order they are re-filed
 /// in, which the sampled cores' draw depends on, so both passes visit the
@@ -1069,10 +1036,7 @@ const NO_BUCKET: u32 = u32::MAX;
 /// Units [`BucketMap::update`] charges for moving a vertex to another bucket:
 /// a removal that swaps the bucket's last vertex into the gap, an insertion
 /// that may take a bucket from the free list or the overflow map, and the
-/// position and mass updates of both. Measured at about 15 ns a move, which
-/// the graph work the sampled cores charge did not cover: on graphs whose
-/// residual repairs many scores per elimination the moves were a third of the
-/// run.
+/// position and mass updates of both.
 const BUCKET_MOVE_UNITS: u64 = 12;
 
 /// Priority key → bucket. Keys below `dense_keys` get a slot in `slots`,
@@ -1086,14 +1050,9 @@ struct PriorityBuckets {
     /// Bucket storage that no key names any more, waiting to be handed out.
     free: Vec<u32>,
     dense_keys: usize,
-    /// The buckets above the dense range, ordered by key so that
-    /// [`Self::smallest_key_from`] reads the smallest one instead of scanning
-    /// them. On a residual wide enough to put most keys here, every
-    /// elimination step asks for that minimum, and a scan made the run
-    /// quadratic in the live vertex count. The order costs a comparison walk
-    /// on each lookup and update above the dense range, which is a fraction of
-    /// the scan it replaces: keys reach the map at all only once the dense
-    /// range is full of them.
+    /// Buckets above the dense range, ordered by key so that
+    /// [`Self::smallest_key_from`] reads the smallest one without scanning
+    /// overflow entries.
     overflow: BTreeMap<u64, Bucket>,
 }
 

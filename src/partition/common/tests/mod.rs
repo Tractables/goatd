@@ -5,6 +5,14 @@ use crate::partition::common::{
 };
 use crate::rng::Xorshift64;
 
+impl GainBuckets {
+    fn new(n: usize) -> Self {
+        let mut queue = GainBuckets::empty();
+        queue.reset(n);
+        queue
+    }
+}
+
 #[test]
 fn the_index_and_tiny_fallbacks_cover_their_exact_domains() {
     assert_eq!(index_split(0), Vec::<u8>::new());

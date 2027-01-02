@@ -124,7 +124,7 @@ pub(crate) fn prebuild(input: &crate::Graph, soft_deadline: Option<Instant>) -> 
 
 /// Build the elimination representation without the reductions, so that the
 /// order eliminates every vertex.
-pub(crate) fn prebuild_unreduced(input: &crate::Graph) -> Prebuilt {
+pub(super) fn prebuild_unreduced(input: &crate::Graph) -> Prebuilt {
     let graph = EliminationGraph::from_edges(input.num_vertices, &input.edges);
     prebuilt_over(Reduced {
         graph,
@@ -230,11 +230,6 @@ impl Prebuilt {
     #[cfg(test)]
     pub(super) fn components(&self) -> &[Vec<u32>] {
         &self.components
-    }
-
-    #[cfg(test)]
-    pub(super) fn active(&self) -> &[u32] {
-        &self.active
     }
 
     #[cfg(test)]
@@ -353,7 +348,7 @@ pub(crate) struct RunSpec<'a> {
     /// fill-based order seeds its buckets from are computed with the clock
     /// read between vertices, and a run whose setup reaches the instant
     /// reports the hard cutoff without eliminating. Without one the setup
-    /// runs to completion, which is what every run did before the field.
+    /// runs to completion.
     pub(crate) setup_deadline: Option<Instant>,
 }
 
@@ -429,11 +424,9 @@ pub(crate) fn run_order_prebuilt(prebuilt: &mut Prebuilt, spec: RunSpec<'_>) -> 
     };
     let work = match &mut prebuilt.work {
         Some(work) => {
-            // The refill reads every row of the residual and every bitset word
-            // before the candidate eliminates a vertex: about a nanosecond a
-            // vertex and an edge end, and half that a word. Charge from
-            // `residual` rather than `source` so metered runs stay identical
-            // to cloning the unpromoted residual and promoting inside the core.
+            // Charge from `residual` rather than `source` so metered runs stay
+            // identical to cloning the unpromoted residual and promoting inside
+            // the core.
             crate::meter::charge(
                 (2 * residual.len() as u64)
                     .saturating_add(2 * residual.num_edges as u64)
@@ -478,9 +471,8 @@ pub(super) fn run_traced(
 
 /// Draw the per-vertex tie-break salt one run works from into `salt`, which
 /// keeps its storage from the run before, or leave it empty for an order that
-/// never reads one: a sampled order breaks its ties from its own stream, and
-/// drawing a salt the size of the graph for each of its restarts was a pass
-/// over the graph for nothing.
+/// never reads one: a sampled order draws ties from its own stream and does
+/// not read the salt.
 ///
 /// The update-order min-degree variant does not read the salt, but keeping it
 /// here avoids another representation in component remapping.
@@ -562,9 +554,8 @@ fn run_elimination_raw(
 ) -> (ElimSteps, ElimExit, Vec<u32>) {
     // The run continues from what preprocessing already eliminated; it records
     // only its own steps, numbered after the prefix's, and the two are joined
-    // once it has something to build. Most restarts on a large graph abort,
-    // and copying a prefix of a million bags for each was most of what they
-    // allocated.
+    // once it has something to build. Deferring the prefix copy avoids
+    // allocating it on runs that abort.
     let mut steps = ElimSteps::after(prefix);
     let sampled_draw = |weights| SampleDraw {
         weights,

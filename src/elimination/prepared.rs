@@ -19,7 +19,8 @@ pub struct Preparation {
 
 /// Per-candidate elimination limits over an already prepared graph.
 ///
-/// Budgets use the construction clock, starting at each [`Prepared::run`].
+/// Budgets use the construction clock, starting at each [`Prepared::run`] or
+/// [`trace`](super::trace).
 /// With no hard budget specified, the hard cutoff is twice the soft budget.
 /// Limits are cooperative: graph setup and valid-tree reconstruction can finish
 /// after a cutoff. A width bound prunes candidates; it is not a hardness claim.

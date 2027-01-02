@@ -21,9 +21,11 @@
 //!   vertex's incidences for it.
 //! - **What a stopped sweep hands back.** Both read the cutoff in the loops
 //!   they spend their time in, so both answer a caller's stop flag. The graph
-//!   side has one sweep to lose and gives the index split. The hypergraph side
-//!   ranks restarts, so it keeps the best restart that finished and falls back
-//!   to the index split only when none did.
+//!   side runs one sweep with V-cycles, keeping the last completed pass if a
+//!   V-cycle stops and falling back to the index split only if the first pass
+//!   did not finish. The hypergraph side ranks restarts, so it keeps the best
+//!   restart that finished (including one stopped during a V-cycle) and falls
+//!   back to the index split only when none did.
 
 #[cfg(test)]
 mod tests;
@@ -611,15 +613,6 @@ pub(super) struct GainBuckets {
 }
 
 impl GainBuckets {
-    /// An empty queue over `n` vertices, for tests. Both refiners keep their
-    /// queues in scratch and reset them per pass instead.
-    #[cfg(test)]
-    pub(super) fn new(n: usize) -> Self {
-        let mut queue = GainBuckets::empty();
-        queue.reset(n);
-        queue
-    }
-
     /// A queue with no vertex slots, for reuse across passes.
     pub(super) fn empty() -> Self {
         GainBuckets {

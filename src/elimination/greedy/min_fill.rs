@@ -1,17 +1,20 @@
 //! Min-fill elimination: repeatedly remove the active vertex whose removal adds
 //! the fewest fill edges, ties broken by degree and then by the caller's salt.
 //!
-//! One instantiation of the greedy skeleton in `greedy`, and the portfolio's
-//! main order. Fill is costly enough to be maintained rather than recomputed
-//! per pop: a seeding scan measures every active vertex, then each elimination
-//! updates every vertex whose neighbourhood or neighbour-pair edges changed,
-//! from what `FillAffected` read before the elimination. Heap generations
-//! discard the older entries those updates replace.
+//! One instantiation of the deterministic greedy skeleton in `deterministic`,
+//! and the portfolio's main order. Fill is costly enough to be maintained
+//! rather than recomputed per pop: a seeding scan measures every active vertex,
+//! then each elimination updates every vertex whose neighbourhood or
+//! neighbour-pair edges changed, from what `FillAffected` read before the
+//! elimination. Heap generations discard the older entries those updates
+//! replace.
 //!
-//! Past the soft deadline the run continues in cheap mode — neighbours are
-//! re-pushed with fill 0, so the rest of the elimination pops in degree order.
-//! What it emits is still a complete decomposition, but no longer a min-fill
-//! one. The returned decomposition does not record that transition.
+//! Past the soft deadline, residuals above [`CHEAP_MODE_MAX_ACTIVE`] active
+//! vertices stop with [`Cutoff::Soft`] so the engine completes the residual;
+//! smaller residuals continue in cheap mode — neighbours are re-pushed with
+//! fill 0, so the rest of the elimination pops in degree order. What cheap mode
+//! emits is still a complete decomposition, but no longer a min-fill one, and
+//! the returned decomposition does not record that transition.
 
 use std::time::Instant;
 
@@ -131,9 +134,8 @@ fn scan_fill(
             }
             None => scratch.fill_count_of(graph, v as u32),
         };
-        // Paced by what the scores have cost, not by how many were taken: one
-        // score on a dense residual runs into milliseconds, and 64 of them used
-        // to carry the scan seconds past the hard deadline.
+        // Paced by charged work rather than vertex count, because single scores
+        // on dense residuals vary widely in cost.
         if pacer.due() {
             if expired(hard_deadline) {
                 return Seeded::Bailed;
@@ -149,9 +151,7 @@ fn scan_fill(
 /// Units [`MinFill`] charges for each entry it pushes: the sift up through a
 /// heap that holds every entry not yet popped, stale ones included, and the
 /// sift down when the entry is popped, current or not. The graph work of the
-/// scores is charged where it is done. Measured at about 130 ns an entry
-/// over the min-fill runs on 43 graphs of 187 to 6,621 vertices, where the
-/// heap was more than half of a run's time and none of its charge.
+/// scores is charged where it is done.
 const HEAP_ENTRY_UNITS: u64 = 100;
 
 /// Greedy min-fill: rank by the number of fill edges eliminating a vertex
@@ -171,20 +171,18 @@ struct MinFill<'a, const RELATIVE: bool> {
     prepared: bool,
     salt: &'a [u32],
     options: FillOptions<'a>,
-    /// A buffer for the neighbours a weighted fill is read from.
-    nbrs: Vec<u32>,
 }
 
 /// What a min-fill run may be asked beyond its salt.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct FillOptions<'a> {
+pub(in crate::elimination) struct FillOptions<'a> {
     /// Per-vertex weights: a missing pair counts the product of its ends'
     /// weights rather than one, maintained incrementally as fill edges are
     /// added.
-    pub(crate) weights: Option<&'a [u64]>,
+    pub(in crate::elimination) weights: Option<&'a [u64]>,
     /// Whether the vertices found left as one clique go by salt and then
     /// number, as the ties do, rather than in their entries' order.
-    pub(crate) ranked_tail: bool,
+    pub(in crate::elimination) ranked_tail: bool,
 }
 
 impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
@@ -214,15 +212,6 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
 
     fn entry_is_current(&self, entry: &HeapEntry<RELATIVE>) -> bool {
         self.generation[entry.vertex() as usize] == entry.generation()
-    }
-
-    fn live_score(&mut self, graph: &EliminationGraph, v: u32) -> u64 {
-        match self.options.weights {
-            Some(weights) => self
-                .scratch
-                .weighted_fill_of(graph, v, weights, &mut self.nbrs),
-            None => self.scratch.fill_count_of(graph, v),
-        }
     }
 
     fn tail_rank(&self, v: u32) -> Option<(u32, u32)> {
@@ -257,10 +246,6 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
             }
         }
         outcome
-    }
-
-    fn rescore_on_pop(&mut self, _graph: &EliminationGraph, _v: u32) -> Option<u64> {
-        None
     }
 
     fn eliminate_with_fill(
@@ -384,7 +369,7 @@ impl<const RELATIVE: bool> ElimPolicy for MinFill<'_, RELATIVE> {
 ///
 /// `salt[v]` breaks (fill, degree) ties; `0` salt gives deterministic
 /// vertex-id order, random values give diversification across seeds.
-pub(crate) fn eliminate_min_fill<const RELATIVE: bool>(
+pub(in crate::elimination) fn eliminate_min_fill<const RELATIVE: bool>(
     graph: &mut EliminationGraph,
     salt: &[u32],
     sink: ElimSink<'_>,
@@ -394,7 +379,7 @@ pub(crate) fn eliminate_min_fill<const RELATIVE: bool>(
 }
 
 /// [`eliminate_min_fill`] with `options`.
-pub(crate) fn eliminate_min_fill_with<const RELATIVE: bool>(
+pub(in crate::elimination) fn eliminate_min_fill_with<const RELATIVE: bool>(
     graph: &mut EliminationGraph,
     salt: &[u32],
     options: FillOptions<'_>,
@@ -417,7 +402,6 @@ pub(crate) fn eliminate_min_fill_with<const RELATIVE: bool>(
         prepared: false,
         salt,
         options,
-        nbrs: Vec::new(),
     };
     eliminate_greedy(&mut policy, graph, sink, stop)
 }
