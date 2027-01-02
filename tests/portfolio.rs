@@ -7,21 +7,8 @@ use goatd::portfolio::{
 };
 use goatd::{Graph, TreeDecomposition};
 
-fn grid(side: u32) -> Graph {
-    let mut edges = Vec::new();
-    for row in 0..side {
-        for col in 0..side {
-            let vertex = row * side + col;
-            if col + 1 < side {
-                edges.push((vertex, vertex + 1));
-            }
-            if row + 1 < side {
-                edges.push((vertex, vertex + side));
-            }
-        }
-    }
-    Graph::new(side * side, edges)
-}
+mod common;
+use common::grid;
 
 fn unit_weights(graph: &Graph) -> Vec<u32> {
     vec![1; graph.num_vertices() as usize]

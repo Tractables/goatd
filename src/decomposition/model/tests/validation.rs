@@ -311,3 +311,35 @@ fn validation_requires_the_running_intersection_property() {
         .to_string();
     assert!(error.contains("vertex 0") && error.contains("not connected"));
 }
+
+#[test]
+fn covers_edges_checks_vertex_counts_coverage_and_forest_components() {
+    let empty_td = TreeDecomposition::from_parts(0, Vec::new(), Vec::new());
+    assert!(empty_td.covers_edges(&Graph::new(0, [])));
+    assert!(!empty_td.covers_edges(&Graph::new(1, [])));
+    assert!(
+        !TreeDecomposition::from_parts(1, Vec::new(), Vec::new()).covers_edges(&Graph::new(1, []))
+    );
+
+    let path_td = make_td(
+        vec![vec![0, 1], vec![1, 2], vec![2, 3], vec![2, 4]],
+        vec![(0, 1), (1, 2), (2, 3)],
+    );
+    assert!(path_td.covers_edges(&Graph::new(5, [(0, 1), (1, 2), (2, 3), (2, 4)])));
+    assert!(!path_td.covers_edges(&Graph::new(5, [(0, 1), (3, 4)])));
+    assert!(!path_td.covers_edges(&Graph::new(5, [(0, 3)])));
+    assert!(!path_td.covers_edges(&Graph::new(4, [(0, 1)])));
+
+    let missing_vertex = make_td_for(3, vec![vec![0, 1]], Vec::new());
+    assert!(!missing_vertex.covers_edges(&Graph::new(3, [(0, 1)])));
+
+    let forest_td = make_td(vec![vec![0, 1], vec![2, 3]], Vec::new());
+    assert!(forest_td.covers_edges(&Graph::new(4, [(0, 1), (2, 3)])));
+    assert!(!forest_td.covers_edges(&Graph::new(4, [(0, 1), (0, 2), (2, 3)])));
+
+    let out_of_range = Graph {
+        num_vertices: 2,
+        edges: vec![(0, 5)],
+    };
+    assert!(!make_td(vec![vec![0, 1]], Vec::new()).covers_edges(&out_of_range));
+}

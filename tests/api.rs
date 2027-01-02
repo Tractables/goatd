@@ -1,9 +1,15 @@
+use std::error::Error as _;
 use std::time::Duration;
 
+use goatd::decomposition::{
+    decompose_by_merging, minimalize_triangulation, refine_with_flowcutter,
+};
 use goatd::elimination::{Order, decompose};
 use goatd::embedding::{DEFAULT_MAX_ROUNDS, DEFAULT_PATIENCE, DEFAULT_TOLERANCE, Embedding};
 use goatd::portfolio::{Hedge, HedgeSeries, PortfolioConfig, candidates};
-use goatd::{Graph, TreeDecomposition};
+use goatd::{Error, Graph, TreeDecomposition};
+
+mod common;
 
 #[test]
 fn graph_and_decomposition_are_readable_without_exposing_storage() {
@@ -190,4 +196,52 @@ fn a_portfolio_hedge_that_could_never_be_placed_is_rejected() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn decomposition_passes_reject_unrepresentable_budgets() {
+    let graph = common::path(4);
+    let td = common::giant_bag(&graph);
+
+    assert!(matches!(
+        minimalize_triangulation(td.clone(), &graph, Some(Duration::MAX)),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        refine_with_flowcutter(td, &graph, Some(Duration::MAX)),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        decompose_by_merging(&graph, 0, Some(Duration::MAX)),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn errors_with_context_display_that_context_verbatim() {
+    for error in [
+        Error::InvalidInput("bad parameter".into()),
+        Error::Parse("bad graph".into()),
+        Error::InvalidDecomposition("bad bags".into()),
+        Error::TooLarge("too many vertices".into()),
+    ] {
+        let expected = match &error {
+            Error::InvalidInput(message)
+            | Error::Parse(message)
+            | Error::InvalidDecomposition(message)
+            | Error::TooLarge(message) => message,
+            Error::NoDecomposition => unreachable!(),
+            _ => unreachable!("the test constructs only errors with stored context"),
+        };
+        assert_eq!(error.to_string(), expected.as_str());
+        assert!(error.source().is_none());
+    }
+}
+
+#[test]
+fn a_missing_flowcutter_result_has_a_stable_public_message() {
+    let error = Error::NoDecomposition;
+
+    assert_eq!(error.to_string(), "FlowCutter returned no decomposition");
+    assert!(error.source().is_none());
 }

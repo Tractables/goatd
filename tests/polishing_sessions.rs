@@ -1,29 +1,14 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use goatd::decomposition::{
-    FlowCutterConfig, FlowCutterSession,
+    self, FlowCutterConfig, FlowCutterSession,
     polishing::{Advance, Budget, Pause},
     vertex_rebuild,
 };
-use goatd::{Graph, TreeDecomposition, meter};
+use goatd::{Error, Graph, TreeDecomposition, meter};
 
-fn grid(side: u32) -> Graph {
-    Graph::new(
-        side * side,
-        (0..side * side).flat_map(|v| {
-            [
-                (v % side + 1 < side).then_some((v, v + 1)),
-                (v / side + 1 < side).then_some((v, v + side)),
-            ]
-            .into_iter()
-            .flatten()
-        }),
-    )
-}
-
-fn giant(graph: &Graph) -> TreeDecomposition {
-    TreeDecomposition::new(graph, [(0..graph.num_vertices()).collect::<Vec<_>>()], []).unwrap()
-}
+mod common;
+use common::{giant_bag as giant, grid, path};
 
 #[test]
 fn zero_and_expired_slices_do_no_lazy_work_even_with_a_work_clock() {
@@ -283,12 +268,6 @@ fn callers_can_accept_a_wider_separator_proposal() {
 
 #[test]
 fn reinsertion_real_deadline_ignores_advanced_work_clock() {
-    use goatd::decomposition::{
-        polishing::{Advance, Budget, Pause},
-        vertex_rebuild,
-    };
-    use goatd::{Graph, TreeDecomposition, meter};
-    use std::time::{Duration, Instant};
     let graph = Graph::new(3, [(0, 1), (1, 2)]);
     let tree = TreeDecomposition::new(&graph, [vec![0, 1, 2]], []).unwrap();
     let mut session = vertex_rebuild::Session::new(&graph, tree).unwrap();
@@ -302,4 +281,151 @@ fn reinsertion_real_deadline_ignores_advanced_work_clock() {
     );
     drop(result);
     assert_eq!(session.progress().steps, 1);
+}
+
+#[test]
+fn the_checked_entry_rejects_a_tree_for_a_different_graph() {
+    let graph = Graph::new(2, []);
+    let tree = TreeDecomposition::new(&graph, [vec![0], vec![1]], [(0, 1)]).unwrap();
+    assert!(vertex_rebuild::improve(&Graph::new(2, [(0, 1)]), &tree, Instant::now()).is_err());
+}
+
+#[test]
+fn separator_search_obeys_the_refinement_work_deadline() {
+    let graph = path(128);
+    let tree = giant(&graph);
+    let _clock = meter::arm(Instant::now());
+    let before = meter::units_spent();
+
+    let result =
+        decomposition::refine_with_flowcutter(tree, &graph, Some(Duration::from_millis(1)))
+            .unwrap();
+
+    result.validate(&graph).unwrap();
+    let spent = meter::units_spent() - before;
+    assert!(spent > 0, "the separator search must start");
+    assert!(
+        spent <= 2 * meter::UNITS_PER_MS,
+        "a one-millisecond allocation spent {spent} work units"
+    );
+}
+
+#[test]
+fn flowcutter_config_validation_checks_all_bounds() {
+    let invalid = [
+        FlowCutterConfig::default().with_search_steps(1, 0, 100),
+        FlowCutterConfig::default().with_search_steps(1, 200, 100),
+        FlowCutterConfig::default().with_search_steps(1, 1, i64::MAX as u64 + 1),
+        FlowCutterConfig::default().with_iterations(0),
+        FlowCutterConfig::default().with_iterations(i32::MAX as u32 + 1),
+        FlowCutterConfig::default().with_vertex_limits(10, Some(9)),
+    ];
+    for config in invalid {
+        assert!(
+            matches!(config.validate(), Err(Error::InvalidInput(_))),
+            "{config:?} must be rejected"
+        );
+    }
+
+    assert!(FlowCutterConfig::default().validate().is_ok());
+    assert!(
+        FlowCutterConfig::default()
+            .with_search_steps(0, 1, 1)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        FlowCutterConfig::default()
+            .with_search_steps(1, 1, i64::MAX as u64)
+            .with_iterations(i32::MAX as u32)
+            .with_vertex_limits(10, Some(10))
+            .validate()
+            .is_ok()
+    );
+
+    let graph = grid(4);
+    assert!(matches!(
+        FlowCutterSession::new(
+            &graph,
+            giant(&graph),
+            FlowCutterConfig::default().with_iterations(0),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn flowcutter_session_set_config_and_search_steps_govern_subsequent_searches() {
+    let graph = grid(4);
+    let mut session = FlowCutterSession::new(
+        &graph,
+        giant(&graph),
+        FlowCutterConfig::default().with_max_depth(0),
+    )
+    .unwrap();
+
+    // Invalid updates are rejected without corrupting the session.
+    assert!(matches!(
+        session.set_config(FlowCutterConfig::default().with_iterations(0)),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Replacing the config before a search begins enables separator search.
+    session
+        .set_config(
+            FlowCutterConfig::default()
+                .with_search_steps(2, 100, 500)
+                .with_iterations(2)
+                .with_vertex_limits(4, Some(16))
+                .with_max_depth(1),
+        )
+        .unwrap();
+    let Advance::Proposal(proposal) = session.advance(Budget::new(10_000)) else {
+        panic!("updated config should search the 4x4 grid");
+    };
+    proposal.candidate().validate(&graph).unwrap();
+    proposal.accept();
+
+    // Accepting clears the active search, so set_config succeeds again.
+    session
+        .set_config(FlowCutterConfig::default().with_max_depth(0))
+        .unwrap();
+    assert!(matches!(
+        session.advance(Budget::new(10_000)),
+        Advance::Exhausted
+    ));
+    session.current().validate(&graph).unwrap();
+
+    // `with_search_steps` caps restart count before `with_iterations`.
+    // On a 4x4 grid (n = 16, 2m = 48), each restart costs 1 step.
+    for limit in [2u64, 5] {
+        let mut bounded = FlowCutterSession::new(
+            &graph,
+            giant(&graph),
+            FlowCutterConfig::default()
+                .with_search_steps(1, limit, limit)
+                .with_iterations(10)
+                .with_vertex_limits(4, None)
+                .with_max_depth(1),
+        )
+        .unwrap();
+        while let Advance::Proposal(proposal) = bounded.advance(Budget::new(10_000)) {
+            proposal.reject();
+        }
+        assert_eq!(bounded.progress().attempted, limit);
+    }
+}
+
+#[test]
+fn vertex_rebuild_session_pauses_with_setup_estimate_when_deadline_is_tight() {
+    // 15,000-vertex single bag: bag_squares = 225,000,000 => 290 ms setup
+    // estimate, which exceeds 1 s / 8 = 125 ms without risking Deadline expiry.
+    let graph = Graph::new(15_000, []);
+    let mut session = vertex_rebuild::Session::new(&graph, giant(&graph)).unwrap();
+    let budget = Budget::new(1).with_deadline(Instant::now() + Duration::from_secs(1));
+    assert!(matches!(
+        session.advance(budget),
+        Advance::Paused(Pause::SetupEstimate)
+    ));
+    assert_eq!(session.progress().steps, 0);
 }

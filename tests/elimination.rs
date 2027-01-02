@@ -1,7 +1,42 @@
-use goatd::{
-    Graph,
-    elimination::{self, Order},
-};
+use std::time::{Duration, Instant};
+
+use goatd::elimination::{self, Order, decompose};
+use goatd::{Graph, meter};
+
+mod common;
+
+#[test]
+fn min_fill_returns_width_at_most_twenty_nine_on_a_twenty_by_twenty_grid() {
+    let graph = common::grid(20);
+    let decomposition = decompose(&graph, Order::MinFill, 0, None).unwrap();
+
+    decomposition.validate(&graph).unwrap();
+    assert!(
+        decomposition.treewidth() <= 29,
+        "min-fill returned width {}",
+        decomposition.treewidth(),
+    );
+}
+
+#[test]
+fn budgeted_min_fill_keeps_a_forty_by_forty_grid_compact() {
+    let graph = common::grid(40);
+    let _guard = meter::arm(Instant::now());
+    let decomposition =
+        decompose(&graph, Order::MinFill, 0, Some(Duration::from_millis(100))).unwrap();
+
+    decomposition.validate(&graph).unwrap();
+    assert!(
+        decomposition.treewidth() <= 100,
+        "budgeted min-fill returned width {}",
+        decomposition.treewidth(),
+    );
+    assert!(
+        decomposition.total_bag_size() <= 100_000,
+        "budgeted min-fill returned total bag size {}",
+        decomposition.total_bag_size(),
+    );
+}
 
 #[test]
 fn relative_fill_builds_tie_breaks_for_whole_and_disconnected_residuals() {

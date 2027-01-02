@@ -270,7 +270,7 @@ fn extract(native: &NativeDecomposition, graph: &Graph) -> Result<TreeDecomposit
     }
 }
 
-fn read_bag_items<T: TryFrom<usize>>(
+pub(super) fn read_bag_items<T: TryFrom<usize>>(
     bag_index: usize,
     count: c_int,
     limit: usize,

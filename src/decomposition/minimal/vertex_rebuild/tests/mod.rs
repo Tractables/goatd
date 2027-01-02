@@ -836,3 +836,38 @@ fn setup_estimate_scales_with_bag_squares_not_vertex_count_squared() {
         "sparse tree with tiny bags should pass setup estimate"
     );
 }
+
+#[test]
+fn setup_estimate_pauses_when_bag_squares_or_vertex_count_exceed_limits() {
+    use crate::decomposition::polishing::{Advance, Budget, Pause};
+
+    // 2,000-vertex single bag: bag_squares = 4,000,000 => 5 ms setup estimate.
+    // With 39 ms remaining, 5 ms > 39 ms / 8 (4.875 ms) triggers SetupEstimate.
+    let n = 2_000u32;
+    let graph = Graph::new(n, []);
+    let tree = TreeDecomposition::new(&graph, [(0..n).collect::<Vec<_>>()], []).unwrap();
+    let epoch = Instant::now();
+    let _clock = crate::meter::arm(epoch);
+    let mut session = Session::trusted(&graph, tree);
+    assert!(matches!(
+        session.advance_inner(Budget::new(1), Some(epoch + Duration::from_millis(39))),
+        Advance::Paused(Pause::SetupEstimate)
+    ));
+    assert_eq!(session.progress().steps, 0);
+
+    // Graphs above MAX_VERTICES (92,672) pause with SetupEstimate even without
+    // a deadline.
+    let huge_n = 92_673u32;
+    let huge_graph = Graph::new(huge_n, []);
+    let huge_tree = TreeDecomposition::from_parts(
+        huge_n,
+        vec![TdBag::already_sorted((0..huge_n).collect())],
+        vec![Vec::new()],
+    );
+    let mut huge_session = Session::trusted(&huge_graph, huge_tree);
+    assert!(matches!(
+        huge_session.advance(Budget::new(1)),
+        Advance::Paused(Pause::SetupEstimate)
+    ));
+    assert_eq!(huge_session.progress().steps, 0);
+}
