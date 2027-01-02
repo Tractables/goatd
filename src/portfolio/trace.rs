@@ -62,7 +62,7 @@ impl Stage {
     /// produced one is represented in the bags the recombination reads however
     /// wide it came out: what the search needs from a candidate is a tree
     /// shaped differently from the others, and the stages are what differ.
-    pub(crate) fn slot(self) -> u32 {
+    pub(super) fn slot(self) -> u32 {
         match self {
             Stage::MinFill => 0,
             Stage::RelativeFill => 15,

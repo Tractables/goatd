@@ -3,12 +3,14 @@ use std::time::{Duration, Instant};
 use crate::decomposition::{completion_fits, minimalize_at, vertex_rebuild};
 use crate::elimination::{Order, decompose, engine};
 use crate::portfolio::candidates::CandidateSet;
-use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
-use crate::portfolio::{
-    PortfolioConfig, SamplingPatience, TraceSink, candidates_traced, post_reinsert_merge_loop,
-    project_to_residual, reinsert_at_end, reinsertion_reserve, residual_surgery_cost,
-    residual_vertex_count, run_minimalize_stage, stitch_prefix_back,
+use crate::portfolio::closing::{
+    post_reinsert_merge_loop, reinsert_at_end, reinsertion_reserve, run_minimalize_stage,
 };
+use crate::portfolio::residual::{
+    project_to_residual, residual_surgery_cost, residual_vertex_count, stitch_prefix_back,
+};
+use crate::portfolio::trace::{CandidateOrigin, CandidateOutcome, Pass, Stage};
+use crate::portfolio::{PortfolioConfig, SamplingPatience, TraceSink, candidates_traced};
 use crate::{Graph, TreeDecomposition};
 
 const SEED_ORIGIN: CandidateOrigin = CandidateOrigin {

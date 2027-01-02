@@ -27,6 +27,27 @@ pub(super) const MIN_FLOWCUTTER_CANDIDATE_MS: u64 = 50;
 /// FlowCutter candidate when they run past the soft deadline.
 pub(super) const FLOWCUTTER_RESERVE: Duration = Duration::from_millis(1_500);
 
+/// Exit early if FlowCutter hasn't improved treewidth for this long, on a
+/// window of [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`] or less. Caps per-graph
+/// overhead where FlowCutter converges fast.
+pub(super) const FLOWCUTTER_CANDIDATE_PATIENCE: Duration = Duration::from_millis(500);
+
+/// Restarts the trailing candidate may run on a window of
+/// [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`] or less.
+pub(super) const FLOWCUTTER_CANDIDATE_ITERATIONS: u32 = 50;
+
+/// The window the trailing FlowCutter candidate keeps the two limits above on,
+/// and the window `flowcutter_window` takes its whole exit reserve out of.
+/// Over it neither limit applies and the reserve is capped at half the window.
+///
+/// The value is the largest window a 4.75-second soft budget produces, since
+/// the window is at most the configured FlowCutter budget and that is the
+/// budget here. A 4.75-second soft budget reaches the two-stage hard deadline
+/// at 9.5 s, leaving output headroom under a ten-second process limit, and it
+/// is the budget the patience and the restart cap were measured on. Only a
+/// longer budget puts the candidate on the other side of this.
+pub(super) const FLOWCUTTER_CANDIDATE_BASE_WINDOW: Duration = Duration::from_millis(4_750);
+
 /// Residual size at or below which the standard portfolio runs the MCS-M
 /// candidate. MCS-M costs one search per vertex over the whole residual, so its
 /// cost grows with the vertex count times the edge count; above this it takes
@@ -177,9 +198,9 @@ const DEFAULT_SAMPLE_BAND: u64 = 3;
 
 /// The share of its window the trailing FlowCutter candidate goes without
 /// improving before the stall rule ends it, with
-/// [`super::FLOWCUTTER_CANDIDATE_PATIENCE`] as the floor and the smaller of
+/// [`FLOWCUTTER_CANDIDATE_PATIENCE`] as the floor and the smaller of
 /// what the rest of the schedule spent and
-/// [`super::FLOWCUTTER_CANDIDATE_BASE_WINDOW`] as the ceiling. Half, so the tail is read the way the
+/// [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`] as the ceiling. Half, so the tail is read the way the
 /// restarts are: what it has already spent says how long it waits.
 const TAIL_PATIENCE_SHARE: f64 = 0.5;
 
@@ -274,8 +295,6 @@ impl SamplingPatience {
     /// grow with the deadline at all, and on a traced hour-long run of a 900
     /// vertex grid it is the one that matters — the restarts took 32.6 s there,
     /// so that bound alone would have left the tail another 34.8 s.
-    ///
-    /// [`FLOWCUTTER_CANDIDATE_BASE_WINDOW`]: super::FLOWCUTTER_CANDIDATE_BASE_WINDOW
     pub(super) fn tail_patience(self, window: Duration, spent: Duration) -> Option<Duration> {
         match self {
             SamplingPatience::Off => None,
@@ -283,8 +302,8 @@ impl SamplingPatience {
                 window
                     .mul_f64(TAIL_PATIENCE_SHARE)
                     .min(spent)
-                    .min(super::FLOWCUTTER_CANDIDATE_BASE_WINDOW)
-                    .max(super::FLOWCUTTER_CANDIDATE_PATIENCE),
+                    .min(FLOWCUTTER_CANDIDATE_BASE_WINDOW)
+                    .max(FLOWCUTTER_CANDIDATE_PATIENCE),
             ),
         }
     }

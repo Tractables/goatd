@@ -3,15 +3,21 @@ use std::time::{Duration, Instant};
 
 mod residual;
 
-use super::Schedule;
 use super::candidates::{CandidateSet, ScheduleStop};
-use super::config::{MAX_DIVERSE_SAMPLING_RUNS, MIN_FLOWCUTTER_CANDIDATE_MS, validate};
+use super::config::{
+    FLOWCUTTER_RESERVE, MAX_DIVERSE_SAMPLING_RUNS, MIN_FLOWCUTTER_CANDIDATE_MS, validate,
+};
+use super::flowcutter_tail::Spent;
+use super::residual::Residual;
+use super::schedule::{
+    EliminationPhase, ModifiedWeights, Sample, SampleBand, Schedule, StageBudget, elimination_stop,
+    extra_sample, hedge_random_seed, restart_admitted, restart_deadline, sample_seed,
+};
 use super::trace::CandidateOrigin;
-use super::{CandidateOutcome, DEFAULT_HEDGE_DIMS, HedgeSeries, HedgeWeights, Spent, StageBudget};
-use super::{EliminationPhase, Hedge, ModifiedWeights, Pass, PortfolioConfig, Residual};
-use super::{FLOWCUTTER_RESERVE, restart_admitted, restart_deadline};
-use super::{Sample, SampleBand, SamplingPatience};
-use super::{Stage, elimination_stop, extra_sample, hedge_random_seed, sample_seed};
+use super::{
+    CandidateOutcome, DEFAULT_HEDGE_DIMS, Hedge, HedgeSeries, HedgeWeights, Pass, PortfolioConfig,
+    SamplingPatience, Stage,
+};
 use crate::adjacency::Adjacency;
 use crate::elimination::Order;
 use crate::elimination::engine::EngineOrder;
@@ -196,14 +202,17 @@ fn the_restart_count_is_out_of_the_way_under_a_budget() {
     let deadline = crate::meter::now() + secs(1);
     let budgeted = PortfolioConfig::standard_with_budget(Duration::from_millis(4_750));
 
-    assert_eq!(super::restart_count(budgeted, Some(deadline)), u64::MAX);
     assert_eq!(
-        super::restart_count(budgeted.with_restarts_to_deadline(false), Some(deadline)),
+        super::schedule::restart_count(budgeted, Some(deadline)),
+        u64::MAX
+    );
+    assert_eq!(
+        super::schedule::restart_count(budgeted.with_restarts_to_deadline(false), Some(deadline)),
         100,
         "capped, the count stops them",
     );
     assert_eq!(
-        super::restart_count(PortfolioConfig::standard(), None),
+        super::schedule::restart_count(PortfolioConfig::standard(), None),
         100,
         "with no deadline to run to, the count is all there is",
     );
@@ -217,7 +226,7 @@ fn the_diverse_pass_is_admitted_at_the_evaluation_budget_whatever_the_orders_cos
     // soft deadline at the latest, and the pass is admitted anywhere in that
     // range.
     let admitted = |spent: u64, restart_window: u64| {
-        super::diverse_pass_fits(
+        super::schedule::diverse_pass_fits(
             Duration::from_millis(spent),
             6,
             Some(crate::meter::now() + Duration::from_millis(restart_window - spent)),
@@ -244,7 +253,7 @@ fn the_diverse_pass_is_admitted_at_the_evaluation_budget_whatever_the_orders_cos
     assert!(!admitted(2_000, 2_500), "a 2 s soft budget");
 
     // No restart deadline, so the pass takes its time from nothing.
-    assert!(super::diverse_pass_fits(secs(600), 6, None));
+    assert!(super::schedule::diverse_pass_fits(secs(600), 6, None));
 }
 
 #[test]
@@ -1067,7 +1076,7 @@ fn the_ten_second_protocol_admits_nothing_past_the_limit() {
     // most of the 4,750 ms on that candidate. Even so the estimated pass is
     // more than half of what is left, so the schedule stays what it was.
     let cost = Duration::from_millis(400);
-    let estimate = super::min_fill_estimate(Order::MinDegree, cost);
+    let estimate = super::residual::min_fill_estimate(Order::MinDegree, cost);
     let soft = crate::meter::now() + Duration::from_millis(4_750 - 400);
     assert_eq!(
         Residual::paced_above_the_limit(estimate, Some(soft)),
@@ -1089,13 +1098,13 @@ fn a_min_fill_pass_is_a_multiple_of_the_first_min_degree_candidate() {
     let cost = Duration::from_millis(100);
 
     assert_eq!(
-        super::min_fill_estimate(Order::MinDegree, cost),
+        super::residual::min_fill_estimate(Order::MinDegree, cost),
         cost.mul_f64(super::config::MIN_FILL_COST_MULTIPLE)
     );
     // A portfolio whose first candidate is already a min-fill order has
     // measured the pass rather than estimated it.
     assert_eq!(
-        super::min_fill_estimate(Order::MinFillSampled { weights: &weights }, cost),
+        super::residual::min_fill_estimate(Order::MinFillSampled { weights: &weights }, cost),
         cost
     );
 }
@@ -1109,7 +1118,7 @@ fn an_expensive_initial_order_on_an_admitted_residual_stops_at_half_the_budget_l
     // Half of what the restarts' own deadline has left, so the restarts keep
     // the rest. The first argument is that deadline, whatever the size rule
     // made it; here a one-second window stands in for it.
-    let cutoff = super::admitted_cutoff(Some(soft_deadline), Some(hard_deadline))
+    let cutoff = super::schedule::admitted_cutoff(Some(soft_deadline), Some(hard_deadline))
         .expect("a restart deadline gives a cutoff");
     let allowed = cutoff.saturating_duration_since(before);
     assert!(
@@ -1119,7 +1128,7 @@ fn an_expensive_initial_order_on_an_admitted_residual_stops_at_half_the_budget_l
     // With no restart deadline there is nothing to halve, so the order runs to
     // the portfolio's hard deadline as it would below the band.
     assert_eq!(
-        super::admitted_cutoff(None, Some(hard_deadline)),
+        super::schedule::admitted_cutoff(None, Some(hard_deadline)),
         Some(hard_deadline)
     );
 
@@ -1147,11 +1156,11 @@ fn an_expensive_initial_order_on_an_admitted_residual_stops_at_half_the_budget_l
     let weights = [1; 4];
     let order = Order::MinFillSampled { weights: &weights };
     assert_eq!(
-        super::stage_of(order, EliminationPhase::AdmittedInitial(Some(cutoff))),
+        super::schedule::stage_of(order, EliminationPhase::AdmittedInitial(Some(cutoff))),
         Stage::MinFill
     );
     assert_eq!(
-        super::stage_of(order, EliminationPhase::ExtraSampling),
+        super::schedule::stage_of(order, EliminationPhase::ExtraSampling),
         Stage::Sample
     );
 }
@@ -1187,26 +1196,26 @@ fn the_patience_rule_waits_in_proportion_to_the_restarts_already_run() {
 
 #[test]
 fn the_trailing_candidate_keeps_its_window_until_the_rule_is_asked_for() {
-    let long = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW * 4;
-    let short = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let long = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW * 4;
+    let short = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
     let rule = SamplingPatience::Halving { min_restarts: 200 };
     // What the rest of the schedule took, longer than the window here so the
     // share is what binds.
     let spent = long;
 
     assert_eq!(
-        super::flowcutter_candidate_limits(long, SamplingPatience::Off, spent).0,
+        super::flowcutter_tail::flowcutter_candidate_limits(long, SamplingPatience::Off, spent).0,
         None,
         "off, a long window is what ends the tail"
     );
     assert_eq!(
-        super::flowcutter_candidate_limits(long, rule, spent).0,
-        Some(super::FLOWCUTTER_CANDIDATE_BASE_WINDOW),
+        super::flowcutter_tail::flowcutter_candidate_limits(long, rule, spent).0,
+        Some(super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW),
         "on, a long window is cut to the base window"
     );
     assert_eq!(
-        super::flowcutter_candidate_limits(short, rule, spent).0,
-        super::flowcutter_candidate_limits(short, SamplingPatience::Off, spent).0,
+        super::flowcutter_tail::flowcutter_candidate_limits(short, rule, spent).0,
+        super::flowcutter_tail::flowcutter_candidate_limits(short, SamplingPatience::Off, spent).0,
         "a short window carries its own patience either way"
     );
 }
@@ -1220,18 +1229,18 @@ fn a_far_deadline_leaves_the_tail_no_more_patience_than_the_schedule_took() {
     let spent = Duration::from_secs(2);
 
     assert_eq!(
-        super::flowcutter_candidate_limits(hour, rule, spent).0,
+        super::flowcutter_tail::flowcutter_candidate_limits(hour, rule, spent).0,
         Some(spent),
         "the schedule's own time caps the patience where it is the smaller"
     );
     assert_eq!(
-        super::flowcutter_candidate_limits(hour, rule, hour).0,
-        Some(super::FLOWCUTTER_CANDIDATE_BASE_WINDOW),
+        super::flowcutter_tail::flowcutter_candidate_limits(hour, rule, hour).0,
+        Some(super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW),
         "and the base window caps it where the schedule was long"
     );
     assert_eq!(
-        super::flowcutter_candidate_limits(hour, rule, Duration::from_millis(1)).0,
-        Some(super::FLOWCUTTER_CANDIDATE_PATIENCE),
+        super::flowcutter_tail::flowcutter_candidate_limits(hour, rule, Duration::from_millis(1)).0,
+        Some(super::config::FLOWCUTTER_CANDIDATE_PATIENCE),
         "and the floor still stands under it"
     );
 }
@@ -1365,7 +1374,7 @@ fn the_flowcutter_slot_declines_a_graph_it_could_not_stop_on() {
     // A 20x20 grid needs a few milliseconds of setup and a restart, so even a
     // 200-millisecond window is enough for it.
     let small = grid(20);
-    let candidate = super::flowcutter_candidate(
+    let candidate = super::flowcutter_tail::flowcutter_candidate(
         &small,
         Duration::from_millis(200),
         None,
@@ -1378,7 +1387,7 @@ fn the_flowcutter_slot_declines_a_graph_it_could_not_stop_on() {
     // 60,000 vertices and 180,000 edges put setup and one restart at about
     // nine seconds, and the backend cannot stop before finishing that restart.
     let large = ring_with_chords(60_000);
-    let candidate = super::flowcutter_candidate(
+    let candidate = super::flowcutter_tail::flowcutter_candidate(
         &large,
         Duration::from_millis(4_750),
         None,
@@ -1397,7 +1406,7 @@ fn the_restarts_keep_a_flowcutter_reserve_at_the_end_of_the_hard_window() {
     let start = crate::meter::now();
     // The ten-second protocol: a soft budget the trailing candidate stops well
     // short of, and its hard window of twice that.
-    let base = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let base = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
     let soft = start + base;
     let hard = soft + base;
     let tail = Some(base);
@@ -1518,8 +1527,8 @@ fn the_measurement_decides_where_the_initial_loop_stops() {
     // loop stops there, leaving the rest of the window to the restarts and the
     // trailing FlowCutter candidate, whose reserve stands whatever the handover
     // asked before the class was known.
-    let tail = Some(super::FLOWCUTTER_CANDIDATE_BASE_WINDOW);
-    let promoted = super::Classified::new(
+    let tail = Some(super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW);
+    let promoted = super::schedule::Classified::new(
         Residual::Ordinary,
         Some(writeout),
         tail,
@@ -1533,14 +1542,15 @@ fn the_measurement_decides_where_the_initial_loop_stops() {
     // The same residual paced: the loop keeps starting candidates as long as
     // the restarts run, while each candidate's own search still ends at the
     // soft deadline. That is what the measurement decides between.
-    let paced = super::Classified::new(Residual::Admitted, None, tail, Some(soft), Some(hard));
+    let paced =
+        super::schedule::Classified::new(Residual::Admitted, None, tail, Some(soft), Some(hard));
     assert_eq!(paced.restart_deadline, Some(hard - FLOWCUTTER_RESERVE));
     assert_eq!(paced.initial_deadline, Some(hard - FLOWCUTTER_RESERVE));
     assert_eq!(paced.initial_cutoff, Some(soft));
 
     // Paced, on a graph FlowCutter declined: the elimination has the second
     // stage and keeps back only the handover.
-    let handed_over = super::Classified::new(
+    let handed_over = super::schedule::Classified::new(
         Residual::Admitted,
         Some(writeout),
         tail,
@@ -1564,7 +1574,7 @@ fn a_promoted_residual_prices_the_diverse_pass_against_the_restarts_window() {
     let hard = now + Duration::from_millis(5_500);
     let spent = Duration::from_millis(4_000);
 
-    let promoted = super::Classified::new(
+    let promoted = super::schedule::Classified::new(
         Residual::Ordinary,
         None,
         Some(Duration::from_millis(4_750)),
@@ -1573,12 +1583,12 @@ fn a_promoted_residual_prices_the_diverse_pass_against_the_restarts_window() {
     );
     assert_eq!(promoted.restart_deadline, Some(hard - FLOWCUTTER_RESERVE));
 
-    assert!(super::diverse_pass_fits(
+    assert!(super::schedule::diverse_pass_fits(
         spent,
         6,
         promoted.restart_deadline
     ));
-    assert!(!super::diverse_pass_fits(spent, 6, Some(soft)));
+    assert!(!super::schedule::diverse_pass_fits(spent, 6, Some(soft)));
 }
 
 #[test]
@@ -1593,20 +1603,30 @@ fn the_second_stage_is_declined_for_a_graph_flowcutter_cannot_stop_on() {
     // answer, which is what lets the elimination have the second stage.
     let large = ring_with_chords(60_000);
     assert!(
-        super::flowcutter_declines_second_stage(&large, config, Some(soft), Some(hard)),
+        super::flowcutter_tail::flowcutter_declines_second_stage(
+            &large,
+            config,
+            Some(soft),
+            Some(hard)
+        ),
         "a graph whose first restart outlasts the second stage is declined up front",
     );
 
     // A 20x20 grid runs in a fraction of it, so the second stage is FlowCutter's
     // and the elimination does not take it.
     assert!(
-        !super::flowcutter_declines_second_stage(&grid(20), config, Some(soft), Some(hard)),
+        !super::flowcutter_tail::flowcutter_declines_second_stage(
+            &grid(20),
+            config,
+            Some(soft),
+            Some(hard)
+        ),
         "a small graph is admitted, so the second stage stays with FlowCutter",
     );
 
     // With no trailing candidate configured nothing else wants the second stage.
     assert!(
-        super::flowcutter_declines_second_stage(
+        super::flowcutter_tail::flowcutter_declines_second_stage(
             &grid(20),
             PortfolioConfig::standard(),
             Some(soft),
@@ -1617,7 +1637,7 @@ fn the_second_stage_is_declined_for_a_graph_flowcutter_cannot_stop_on() {
 
     // With no hard deadline there is no second stage to hand over.
     assert!(
-        !super::flowcutter_declines_second_stage(&grid(20), config, None, None),
+        !super::flowcutter_tail::flowcutter_declines_second_stage(&grid(20), config, None, None),
         "an unbudgeted run leaves the schedule alone",
     );
 
@@ -1628,11 +1648,16 @@ fn the_second_stage_is_declined_for_a_graph_flowcutter_cannot_stop_on() {
     let short_hard = start + Duration::from_millis(2_500);
     let short = PortfolioConfig::standard_with_budget(Duration::from_millis(1_250));
     assert!(
-        super::flowcutter_declines_second_stage(&large, short, Some(short_soft), Some(short_hard)),
+        super::flowcutter_tail::flowcutter_declines_second_stage(
+            &large,
+            short,
+            Some(short_soft),
+            Some(short_hard)
+        ),
         "a graph too large to be stopped inside a 4.75 s stage is declined in a 1.25 s one",
     );
     assert!(
-        !super::flowcutter_declines_second_stage(
+        !super::flowcutter_tail::flowcutter_declines_second_stage(
             &grid(20),
             short,
             Some(short_soft),
@@ -1649,16 +1674,16 @@ fn a_long_second_stage_goes_back_to_the_candidate_the_whole_reserve_would_declin
     // plus first restart at 13.5, so the whole reserve declines it on any
     // window shorter than 30.9 seconds.
     let graph = ring_with_chords(82_000);
-    let reserve = super::flowcutter_reserve(&graph, Spent::unmeasured());
+    let reserve = super::flowcutter_tail::flowcutter_reserve(&graph, Spent::unmeasured());
     assert!(
-        !super::flowcutter_runs_in(&graph, secs(30) - reserve),
+        !super::flowcutter_tail::flowcutter_runs_in(&graph, secs(30) - reserve),
         "the whole reserve leaves too little of a 30-second stage to start in",
     );
 
     // At the ten-second protocol the window is the base window, the whole
     // reserve comes off it, and the elimination candidates take the stage.
     assert!(
-        super::flowcutter_declines_second_stage(
+        super::flowcutter_tail::flowcutter_declines_second_stage(
             &graph,
             PortfolioConfig::standard_with_budget(Duration::from_millis(4_750)),
             Some(start + Duration::from_millis(4_750)),
@@ -1671,7 +1696,7 @@ fn a_long_second_stage_goes_back_to_the_candidate_the_whole_reserve_would_declin
     // more than the graph needs, so the candidate keeps the stage and the
     // elimination stops at the soft deadline.
     assert!(
-        !super::flowcutter_declines_second_stage(
+        !super::flowcutter_tail::flowcutter_declines_second_stage(
             &graph,
             PortfolioConfig::standard_with_budget(secs(30)),
             Some(start + secs(30)),
@@ -1685,8 +1710,8 @@ fn a_long_second_stage_goes_back_to_the_candidate_the_whole_reserve_would_declin
 fn the_writeout_reserve_grows_with_the_residual() {
     let small = grid(20);
     assert_eq!(
-        super::writeout_reserve(&small, small.num_vertices() as usize),
-        super::MIN_WRITEOUT_RESERVE,
+        super::schedule::writeout_reserve(&small, small.num_vertices() as usize),
+        super::schedule::MIN_WRITEOUT_RESERVE,
         "a small graph is bagged and written out inside the floor",
     );
 
@@ -1694,10 +1719,10 @@ fn the_writeout_reserve_grows_with_the_residual() {
     // preprocessing leaves little behind keeps a smaller reserve than the same
     // graph with all of it left.
     let medium = ring_with_chords(150_000);
-    let whole = super::writeout_reserve(&medium, medium.num_vertices() as usize);
-    let reduced = super::writeout_reserve(&medium, 40_000);
+    let whole = super::schedule::writeout_reserve(&medium, medium.num_vertices() as usize);
+    let reduced = super::schedule::writeout_reserve(&medium, 40_000);
     assert!(
-        whole > reduced && reduced > super::MIN_WRITEOUT_RESERVE,
+        whole > reduced && reduced > super::schedule::MIN_WRITEOUT_RESERVE,
         "150,000 vertices need more than 40,000 of them do, and both more \
          than the floor: {whole:?} against {reduced:?}",
     );
@@ -1706,10 +1731,10 @@ fn the_writeout_reserve_grows_with_the_residual() {
     // the elimination keeps a share of the second stage however large the
     // residual is.
     let large = ring_with_chords(500_000);
-    let capped = super::writeout_reserve(&large, large.num_vertices() as usize);
+    let capped = super::schedule::writeout_reserve(&large, large.num_vertices() as usize);
     assert_eq!(
         capped,
-        super::MAX_WRITEOUT_RESERVE,
+        super::schedule::MAX_WRITEOUT_RESERVE,
         "half a million vertices reserve the ceiling, not more",
     );
     assert!(
@@ -1721,7 +1746,7 @@ fn the_writeout_reserve_grows_with_the_residual() {
 #[test]
 fn an_admitted_residual_runs_its_candidates_and_restarts_to_the_hard_window() {
     let start = crate::meter::now();
-    let base = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let base = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
     let soft = start + base;
     let hard = soft + base;
 
@@ -1734,25 +1759,25 @@ fn an_admitted_residual_runs_its_candidates_and_restarts_to_the_hard_window() {
     // deadline has time left, so a first candidate that spends the whole soft
     // budget does not end the schedule.
     assert_eq!(
-        super::initial_candidate_deadline(Residual::Admitted, Some(soft), restart),
+        super::schedule::initial_candidate_deadline(Residual::Admitted, Some(soft), restart),
         restart,
     );
 
     // What leaves room for that second candidate: the first one's own search
     // still ends at the soft deadline.
     assert_eq!(
-        super::initial_search_cutoff(Residual::Admitted, Some(soft), restart),
+        super::schedule::initial_search_cutoff(Residual::Admitted, Some(soft), restart),
         Some(soft),
     );
 
     // Below the band both are the soft deadline: the schedule of cheap
     // candidates finishes inside it and the rest of the window is the restarts'.
     assert_eq!(
-        super::initial_candidate_deadline(Residual::Ordinary, Some(soft), restart),
+        super::schedule::initial_candidate_deadline(Residual::Ordinary, Some(soft), restart),
         Some(soft),
     );
     assert_eq!(
-        super::initial_search_cutoff(Residual::Ordinary, Some(soft), restart),
+        super::schedule::initial_search_cutoff(Residual::Ordinary, Some(soft), restart),
         Some(soft),
     );
 }
@@ -1760,7 +1785,7 @@ fn an_admitted_residual_runs_its_candidates_and_restarts_to_the_hard_window() {
 #[test]
 fn an_admitted_residual_leaves_a_long_tail_the_whole_second_stage() {
     let start = crate::meter::now();
-    let base = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let base = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
 
     // A budget the trailing candidate would run to the end of: the restarts and
     // the initial loop both stop at the soft deadline and the second stage is
@@ -1776,7 +1801,7 @@ fn an_admitted_residual_leaves_a_long_tail_the_whole_second_stage() {
     );
     assert_eq!(restart, Some(soft));
     assert_eq!(
-        super::initial_candidate_deadline(Residual::Admitted, Some(soft), restart),
+        super::schedule::initial_candidate_deadline(Residual::Admitted, Some(soft), restart),
         Some(soft),
     );
 
@@ -1790,7 +1815,7 @@ fn an_admitted_residual_leaves_a_long_tail_the_whole_second_stage() {
         (Some(base + Duration::from_millis(1)), base),
     ] {
         assert_eq!(
-            super::admitted_flowcutter_reserve(base, budget),
+            super::flowcutter_tail::admitted_flowcutter_reserve(base, budget),
             reserve,
             "a tail budget of {budget:?}",
         );
@@ -1825,11 +1850,11 @@ fn a_large_residual_reads_the_restart_deadline_for_both() {
     let held = restart_deadline(Residual::Large, Some(soft), Some(hard), None, Some(secs(5)));
     assert_eq!(held, Some(soft));
     assert_eq!(
-        super::initial_candidate_deadline(Residual::Large, Some(soft), held),
+        super::schedule::initial_candidate_deadline(Residual::Large, Some(soft), held),
         Some(soft),
     );
     assert_eq!(
-        super::initial_search_cutoff(Residual::Large, Some(soft), held),
+        super::schedule::initial_search_cutoff(Residual::Large, Some(soft), held),
         Some(soft),
     );
 
@@ -1844,11 +1869,11 @@ fn a_large_residual_reads_the_restart_deadline_for_both() {
     );
     assert_eq!(declined, Some(hard - writeout));
     assert_eq!(
-        super::initial_candidate_deadline(Residual::Large, Some(soft), declined),
+        super::schedule::initial_candidate_deadline(Residual::Large, Some(soft), declined),
         declined,
     );
     assert_eq!(
-        super::initial_search_cutoff(Residual::Large, Some(soft), declined),
+        super::schedule::initial_search_cutoff(Residual::Large, Some(soft), declined),
         declined,
     );
 }
@@ -1883,22 +1908,30 @@ fn the_flowcutter_window_stops_the_reserve_short_of_the_hard_deadline() {
     let reserve = Duration::from_millis(340);
 
     assert_eq!(
-        super::flowcutter_window(configured, Some(Duration::from_millis(1_500)), reserve),
+        super::flowcutter_tail::flowcutter_window(
+            configured,
+            Some(Duration::from_millis(1_500)),
+            reserve
+        ),
         Duration::from_millis(1_160),
         "the backend is stopped the reserve before the hard deadline",
     );
     assert_eq!(
-        super::flowcutter_window(configured, Some(secs(9)), reserve),
+        super::flowcutter_tail::flowcutter_window(configured, Some(secs(9)), reserve),
         configured - reserve,
         "a window wider than the configured budget is capped by it",
     );
     assert_eq!(
-        super::flowcutter_window(configured, Some(Duration::from_millis(100)), reserve),
+        super::flowcutter_tail::flowcutter_window(
+            configured,
+            Some(Duration::from_millis(100)),
+            reserve
+        ),
         Duration::ZERO,
         "a window shorter than the reserve leaves nothing",
     );
     assert_eq!(
-        super::flowcutter_window(configured, None, reserve),
+        super::flowcutter_tail::flowcutter_window(configured, None, reserve),
         configured,
         "with no hard deadline the configured budget stands",
     );
@@ -1907,25 +1940,29 @@ fn the_flowcutter_window_stops_the_reserve_short_of_the_hard_deadline() {
 #[test]
 fn a_long_flowcutter_window_keeps_at_least_half_of_what_is_left() {
     let configured = secs(30);
-    let base = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let base = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
 
     assert_eq!(
-        super::flowcutter_window(configured, Some(secs(29)), secs(28)),
+        super::flowcutter_tail::flowcutter_window(configured, Some(secs(29)), secs(28)),
         Duration::from_millis(14_500),
         "an estimate that would take the whole window is capped at half of it",
     );
     assert_eq!(
-        super::flowcutter_window(configured, Some(secs(29)), secs(4)),
+        super::flowcutter_tail::flowcutter_window(configured, Some(secs(29)), secs(4)),
         secs(25),
         "an estimate below half the window is what it was",
     );
     assert_eq!(
-        super::flowcutter_window(base, Some(base), base),
+        super::flowcutter_tail::flowcutter_window(base, Some(base), base),
         Duration::ZERO,
         "at the base window the estimate still stands, whatever it leaves",
     );
     assert_eq!(
-        super::flowcutter_window(secs(1), Some(secs(1)), Duration::from_millis(900)),
+        super::flowcutter_tail::flowcutter_window(
+            secs(1),
+            Some(secs(1)),
+            Duration::from_millis(900)
+        ),
         Duration::from_millis(100),
         "a budget below the base window keeps the whole estimate too",
     );
@@ -1933,7 +1970,7 @@ fn a_long_flowcutter_window_keeps_at_least_half_of_what_is_left() {
 
 #[test]
 fn the_flowcutter_candidate_limits_hold_only_up_to_the_base_window() {
-    let base = super::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
+    let base = super::config::FLOWCUTTER_CANDIDATE_BASE_WINDOW;
     let short = [
         Duration::from_millis(50),
         Duration::from_millis(1_160),
@@ -1942,10 +1979,14 @@ fn the_flowcutter_candidate_limits_hold_only_up_to_the_base_window() {
     ];
     for window in short {
         assert_eq!(
-            super::flowcutter_candidate_limits(window, SamplingPatience::Off, window),
+            super::flowcutter_tail::flowcutter_candidate_limits(
+                window,
+                SamplingPatience::Off,
+                window
+            ),
             (
-                Some(super::FLOWCUTTER_CANDIDATE_PATIENCE),
-                super::FLOWCUTTER_CANDIDATE_ITERATIONS
+                Some(super::config::FLOWCUTTER_CANDIDATE_PATIENCE),
+                super::config::FLOWCUTTER_CANDIDATE_ITERATIONS
             ),
             "a window of {window:?} is at or below the base window, so nothing moves",
         );
@@ -1959,7 +2000,11 @@ fn the_flowcutter_candidate_limits_hold_only_up_to_the_base_window() {
     ];
     for window in long {
         assert_eq!(
-            super::flowcutter_candidate_limits(window, SamplingPatience::Off, window),
+            super::flowcutter_tail::flowcutter_candidate_limits(
+                window,
+                SamplingPatience::Off,
+                window
+            ),
             (None, crate::flowcutter::TIMED_ITERATIONS),
             "over the base window a window of {window:?} is what ends the run",
         );
@@ -1975,17 +2020,17 @@ fn an_estimate_grows_with_the_rate_the_run_is_actually_going_at() {
     };
 
     assert_eq!(
-        super::at_observed_rate(estimate, spent(8_000, 2_000)),
+        super::flowcutter_tail::at_observed_rate(estimate, spent(8_000, 2_000)),
         Duration::from_millis(1_360),
         "a run taking four times the modelled work reserves four times as much",
     );
     assert_eq!(
-        super::at_observed_rate(estimate, spent(6_000, 8_000)),
+        super::flowcutter_tail::at_observed_rate(estimate, spent(6_000, 8_000)),
         estimate,
         "a run beating the model keeps the estimate; it is never scaled down",
     );
     assert_eq!(
-        super::at_observed_rate(estimate, spent(6_000, 0)),
+        super::flowcutter_tail::at_observed_rate(estimate, spent(6_000, 0)),
         estimate,
         "with nothing charged there is no rate to read",
     );
@@ -1995,16 +2040,16 @@ fn an_estimate_grows_with_the_rate_the_run_is_actually_going_at() {
 fn relative_fill_admission_uses_the_remaining_budget() {
     let now = crate::meter::now();
     let cost = Duration::from_secs(4);
-    assert!(!super::relative_fill_fits(
+    assert!(!super::closing::relative_fill_fits(
         cost,
         Some(now + Duration::from_secs(30))
     ));
-    assert!(super::relative_fill_fits(
+    assert!(super::closing::relative_fill_fits(
         cost,
         Some(now + Duration::from_secs(300))
     ));
-    assert!(!super::relative_fill_fits(cost, Some(now)));
-    assert!(!super::relative_fill_fits(cost, None));
+    assert!(!super::closing::relative_fill_fits(cost, Some(now)));
+    assert!(!super::closing::relative_fill_fits(cost, None));
 }
 
 #[test]
@@ -2016,7 +2061,7 @@ fn final_reinsertion_skips_unbounded_and_expired_runs() {
     for deadline in [None, Some(epoch)] {
         let mut candidates = CandidateSet::best_only().with_deadline(deadline);
         candidates.push(tree.clone(), ORIGIN);
-        super::reinsert_at_end(
+        super::closing::reinsert_at_end(
             &graph,
             None,
             0,
@@ -2043,7 +2088,7 @@ fn final_reinsertion_narrows_a_minimal_triangulation_and_reports_the_winner() {
         .with_deadline(Some(epoch + Duration::from_secs(1)));
     candidates.push(tree, ORIGIN);
     let mut trace = Vec::new();
-    super::reinsert_at_end(
+    super::closing::reinsert_at_end(
         &graph,
         None,
         0,
@@ -2081,7 +2126,7 @@ fn final_reinsertion_reports_an_unchanged_tree_without_claiming_a_deadline() {
             .with_deadline(Some(epoch + Duration::from_secs(1)));
         candidates.push(tree.clone(), ORIGIN);
         let mut trace = Vec::new();
-        super::reinsert_at_end(
+        super::closing::reinsert_at_end(
             &graph,
             None,
             0,
@@ -2127,14 +2172,14 @@ fn a_refused_reserve_does_not_arm_its_stage() {
     // A second of window past the soft deadline: half of it comes out.
     let half = Duration::from_millis(500);
     assert_eq!(
-        super::less_reserve(Some(hard), Some(half), Some(soft)),
+        super::closing::less_reserve(Some(hard), Some(half), Some(soft)),
         (Some(hard - half), true)
     );
 
     // Two seconds would put the end before the soft deadline, so nothing is
     // taken and nothing is armed.
     assert_eq!(
-        super::less_reserve(Some(hard), Some(secs(2)), Some(soft)),
+        super::closing::less_reserve(Some(hard), Some(secs(2)), Some(soft)),
         (Some(hard), false)
     );
 
@@ -2142,11 +2187,11 @@ fn a_refused_reserve_does_not_arm_its_stage() {
     // deadline reaches the second of these, and its stages are refused a
     // reserve before this, so both said false before as well.
     assert_eq!(
-        super::less_reserve(Some(hard), None, Some(soft)),
+        super::closing::less_reserve(Some(hard), None, Some(soft)),
         (Some(hard), false)
     );
     assert_eq!(
-        super::less_reserve(None, Some(secs(1)), Some(soft)),
+        super::closing::less_reserve(None, Some(secs(1)), Some(soft)),
         (None, false)
     );
 }
@@ -2337,7 +2382,7 @@ fn variety_draws_honors_wall_guard() {
     let window_end = crate::meter::now() + secs(10);
     let before = crate::meter::units_spent();
 
-    super::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
+    super::closing::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
 
     assert!(
         set.bag_pool().expect("pool present").is_empty(),
@@ -2376,7 +2421,7 @@ fn variety_draws_reuses_prebuilt_and_populates_pool() {
             .collecting_bags(crate::decomposition::BagPoolLimits::standard());
         let window_end = crate::meter::now() + secs(10);
         let start = crate::meter::units_spent();
-        super::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
+        super::closing::variety_draws(&mut prebuilt, &weights, 0, &mut set, Some(window_end));
         (
             crate::meter::units_spent() - start,
             set.bag_pool().expect("pool present").len(),
@@ -2724,7 +2769,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
             sink: &mut |_| {},
         };
         assert_eq!(
-            super::run_bipartite_lift(
+            super::bipartite_lift::run(
                 &incidence,
                 &weights,
                 17,
@@ -2738,7 +2783,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
             "bipartite lift reports bipartite graphs"
         );
         assert_eq!(
-            super::run_bipartite_lift(
+            super::bipartite_lift::run(
                 &tri,
                 &tri_w,
                 17,
@@ -2752,7 +2797,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
             "bipartite lift reports non-bipartite graphs"
         );
         assert_eq!(
-            super::run_bipartite_lift(
+            super::bipartite_lift::run(
                 &tri,
                 &tri_w,
                 17,
@@ -2766,7 +2811,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
             "disabled lift returns None so run_portfolio falls back to is_bipartite"
         );
         assert_eq!(
-            super::run_bipartite_lift(
+            super::bipartite_lift::run(
                 &tri,
                 &tri_w,
                 17,
@@ -2811,21 +2856,13 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
     );
 
     // Build a non-bipartite primal projection from the bipartite incidence graph.
-    let adj = super::bipartite_lift::adjacency(&incidence);
-    let [first, second] = super::bipartite_lift::sides(&adj).expect("incidence is bipartite");
-    let (keep, drop) = if first.len() <= second.len() {
-        (&first, &second)
-    } else {
-        (&second, &first)
-    };
-    let priced = super::bipartite_lift::price(&adj, drop, u32::MAX, usize::MAX).expect("priced");
-    let projection = super::bipartite_lift::project(&incidence, &adj, keep, drop, priced)
-        .expect("clause-side projection has fewer edges than the incidence graph");
+    let (projected_graph, sub_weights) =
+        super::bipartite_lift::project_smaller_side_for_test(&incidence, &weights)
+            .expect("clause-side projection has fewer edges than the incidence graph");
     assert!(
-        !super::bipartite_lift::is_bipartite(&projection.graph),
+        !super::bipartite_lift::is_bipartite(&projected_graph),
         "primal projection of 3-clauses must be non-bipartite"
     );
-    let sub_weights = projection.weights(&weights);
 
     // A top-level portfolio call on that non-bipartite graph — both with
     // `bipartite_lift` enabled and with `.without_bipartite_lift()` — keeps
@@ -2843,11 +2880,11 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
 
         let _meter = crate::meter::arm(epoch);
         let mut top_stages = Vec::new();
-        let top_td = super::decompose_traced(&projection.graph, &sub_weights, 17, top, &mut |e| {
+        let top_td = super::decompose_traced(&projected_graph, &sub_weights, 17, top, &mut |e| {
             top_stages.push(e.stage)
         })
         .unwrap();
-        top_td.validate(&projection.graph).unwrap();
+        top_td.validate(&projected_graph).unwrap();
         let top_recombined = top_stages
             .iter()
             .position(|&s| s == Stage::Recombined)
@@ -2862,7 +2899,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
         );
     }
 
-    // Inside `run_bipartite_lift`'s internal projected sub-portfolio, sampled
+    // Inside `bipartite_lift::run`'s internal projected sub-portfolio, sampled
     // relative-fill is disabled even though the projection is non-bipartite.
     let mut sub = PortfolioConfig::standard_with_budget(Duration::from_secs(3))
         .with_hard_budget(Duration::from_secs(6))
@@ -2874,8 +2911,8 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
 
     let _meter = crate::meter::arm(epoch);
     let mut sub_stages = Vec::new();
-    let sub_td = super::run_bipartite_lift_subrun(
-        &projection.graph,
+    let sub_td = super::bipartite_lift::run_subrun_for_test(
+        &projected_graph,
         &sub_weights,
         17,
         super::standard_orders,
@@ -2884,7 +2921,7 @@ fn bipartite_graphs_and_bipartite_lift_subruns_skip_sampled_relative_fill() {
     )
     .unwrap()
     .expect("projected sub-portfolio produced a decomposition");
-    sub_td.validate(&projection.graph).unwrap();
+    sub_td.validate(&projected_graph).unwrap();
     let sub_recombined = sub_stages
         .iter()
         .position(|&s| s == Stage::Recombined)

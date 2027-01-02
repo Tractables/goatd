@@ -12,38 +12,41 @@
 //! max(width of the projection, largest degree over D)
 //! ```
 //!
-//! Eliminating the whole side is the cheapest projection to search and the
-//! weakest bound: a single vertex of degree d makes the projection hold a
-//! clique of size d, so on an incidence graph the projection is the primal
-//! graph and the result can never be narrower than the primal width, however
-//! much narrower the incidence graph is. Keeping the vertices of degree above
-//! a cutoff, so that only the short ones are eliminated, gives a larger graph
-//! to search and a bound between the two. So the stage does not choose one
-//! cutoff: it walks the quantiles of the side's own degrees from the largest
-//! down, spending on each what its share of the work is worth, and keeps the
-//! narrowest lift any of them produced. The first rung is the whole side.
-//!
-//! Every rung is measured before anything is built: eliminating vertices of
-//! degrees d costs the sum of d(d-1)/2, which bounds the projection's clique
-//! edges and is the work of building them, plus the edges of the vertices the
-//! cutoff keeps. Only the cheaper side is built, and the other only if that
-//! one turns out to hold more edges than the input. A side whose projection
-//! would keep too large a share of the vertices is not measured at all:
-//! decomposing nearly the same graph again is what the stage is spending its
-//! share of the window on.
-//!
-//! Putting a vertex back needs a bag holding all of its neighbours, and one
-//! exists because those neighbours are a clique of the projection. The bag is
-//! found through the rooted bag tree: of the neighbours, take the one whose
-//! shallowest bag is deepest, and that bag holds the rest of them too. This
-//! module checks that rather than trusting it, so a defect here surfaces as an
-//! error instead of an invalid decomposition.
+//! Hides 2-colouring, side pricing, projection construction, and bag lifting
+//! behind [`is_bipartite`] and [`run`].
 
+use std::time::Duration;
+
+use crate::deadline::expired;
 use crate::{Error, Graph, TreeDecomposition};
+
+use super::candidates::CandidateSet;
+use super::config::{MIN_FLOWCUTTER_CANDIDATE_MS, PortfolioConfig};
+use super::residual::rooted_bag_depths;
+use super::trace::{CandidateOrigin, CandidateOutcome, CandidateTrace, Pass, Stage};
+use super::{Collection, InitialOrderBuilder, TraceSink, run_portfolio};
+
+/// The share of the portfolio's whole window the bipartite lift may spend,
+/// split between the sides it tries.
+///
+/// A quarter rather than half: the projection is the smaller graph of the two,
+/// so it reaches its width in less time than the input does, and what the lift
+/// spends is time the orders on the input do not get. The orders have to keep
+/// most of the window, because on a graph where the projection is no better
+/// than the input they are what produces the answer.
+const BIPARTITE_LIFT_SHARE: f64 = 0.25;
+
+/// The quantiles of a side's degrees the cutoffs are taken from, after the
+/// whole side.
+///
+/// They stop at the top tenth. A cutoff further down keeps most of the side,
+/// which is the input graph again, and the rest of the schedule already
+/// searches that with the whole window instead of a rung's slice of a share.
+const CUTOFF_QUANTILES: [f64; 2] = [0.99, 0.90];
 
 /// The input's adjacency lists, which both the colouring and the projection
 /// read several times.
-pub(super) fn adjacency(graph: &Graph) -> Vec<Vec<u32>> {
+fn adjacency(graph: &Graph) -> Vec<Vec<u32>> {
     crate::meter::charge(graph.edges().len() as u64);
     crate::adjacency::lists(graph)
 }
@@ -51,7 +54,7 @@ pub(super) fn adjacency(graph: &Graph) -> Vec<Vec<u32>> {
 /// The two sides of a 2-colouring, or `None` when the graph has an odd cycle.
 /// Each component is coloured on its own, which is all the lift needs: either
 /// side is an independent set whatever the components did.
-pub(super) fn sides(adjacency: &[Vec<u32>]) -> Option<[Vec<u32>; 2]> {
+fn sides(adjacency: &[Vec<u32>]) -> Option<[Vec<u32>; 2]> {
     crate::meter::charge(adjacency.len() as u64);
     let mut colour = vec![u8::MAX; adjacency.len()];
     let mut queue = Vec::new();
@@ -116,57 +119,46 @@ pub(super) fn is_bipartite(graph: &Graph) -> bool {
 
 /// The graph left when part of one side is eliminated, and what it takes to
 /// put those vertices back.
-pub(super) struct Projection {
+struct Projection {
     /// Projection vertex `i` is input vertex `vertices[i]`.
     vertices: Vec<u32>,
     /// The projection itself: everything that was not eliminated, with each
     /// eliminated vertex's neighbourhood a clique.
-    pub(super) graph: Graph,
+    graph: Graph,
     /// One entry per eliminated vertex: its input id and its neighbourhood in
     /// projection ids.
     eliminated: Vec<(u32, Vec<u32>)>,
     /// The largest neighbourhood over the eliminated side, which is the width
     /// those vertices contribute.
-    pub(super) eliminated_width: u32,
+    eliminated_width: u32,
 }
 
 /// What one rung of the ladder costs: eliminating the vertices of a side whose
 /// degree is at most `cutoff`, and keeping the rest.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Price {
+struct Price {
     /// Vertices of the side with a degree above this are kept rather than
     /// eliminated. [`u32::MAX`] eliminates the whole side.
-    pub(super) cutoff: u32,
+    cutoff: u32,
     /// The clique edges the eliminations add, counted with their repeats.
-    pub(super) pairs: usize,
+    pairs: usize,
     /// The input edges the kept vertices of the side bring with them.
-    pub(super) kept_edges: usize,
+    kept_edges: usize,
     /// How many vertices of the side the cutoff keeps.
-    pub(super) kept: usize,
+    kept: usize,
 }
 
 impl Price {
     /// Edges of work: what building this projection costs, and what stands for
     /// the size of the search over it.
-    pub(super) fn work(self) -> usize {
+    fn work(self) -> usize {
         self.pairs.saturating_add(self.kept_edges)
     }
 }
 
 /// What eliminating the short vertices of `side` would cost, or `None` when
 /// the clique edges are over `limit`.
-///
-/// The clique of an eliminated vertex of degree d holds d(d-1)/2 edges, and
-/// they are counted with their repeats: a pair two eliminations both cover is
-/// one edge of the projection, but it costs the work of two here. So `pairs`
-/// is an upper bound on the clique edges of the projection and the exact cost
-/// of building them, and it is what decides which side to build.
-pub(super) fn price(
-    adjacency: &[Vec<u32>],
-    side: &[u32],
-    cutoff: u32,
-    limit: usize,
-) -> Option<Price> {
+fn price(adjacency: &[Vec<u32>], side: &[u32], cutoff: u32, limit: usize) -> Option<Price> {
     let mut priced = Price {
         cutoff,
         pairs: 0,
@@ -190,23 +182,8 @@ pub(super) fn price(
     Some(priced)
 }
 
-/// The quantiles of a side's degrees the cutoffs are taken from, after the
-/// whole side.
-///
-/// They stop at the top tenth. A cutoff further down keeps most of the side,
-/// which is the input graph again, and the rest of the schedule already
-/// searches that with the whole window instead of a rung's slice of a share.
-const CUTOFF_QUANTILES: [f64; 2] = [0.99, 0.90];
-
 /// The cutoffs to walk on `side`, largest first.
-///
-/// The rungs are quantiles of the side's own degrees, so a side whose degrees
-/// are all the same has one rung and the stage does exactly what eliminating
-/// the whole side does. The first rung is always the whole side, which is the
-/// smallest projection to search and the weakest bound; each further rung
-/// keeps the vertices above its cutoff, which is a larger graph to search and
-/// a bound no higher.
-pub(super) fn cutoffs(adjacency: &[Vec<u32>], side: &[u32]) -> Vec<u32> {
+fn cutoffs(adjacency: &[Vec<u32>], side: &[u32]) -> Vec<u32> {
     crate::meter::charge(side.len() as u64);
     let mut degrees: Vec<u32> = side
         .iter()
@@ -235,21 +212,7 @@ pub(super) fn cutoffs(adjacency: &[Vec<u32>], side: &[u32]) -> Vec<u32> {
 
 /// Project `graph`, keeping `keep` and the vertices of `drop` that `priced`
 /// keeps, or `None` when the projection holds more edges than the input.
-///
-/// `keep` and `drop` are the two sides of a 2-colouring, so every edge of the
-/// input runs between them: the projection's edges are the cliques the
-/// eliminations leave behind, plus the input's own edges at the vertices of
-/// `drop` the cutoff kept. `priced` is what [`price`] returned for this side
-/// and cutoff.
-///
-/// A projection is worth decomposing only if it is smaller than the input:
-/// fewer vertices, which eliminating something always gives, and no more
-/// edges, which it often does not. On the incidence graph of a formula the
-/// whole clause side projects onto the primal graph, which is smaller on both
-/// counts; on a grid the same construction turns every degree-4 vertex into
-/// six edges and leaves more edges than it started with, and there the lift is
-/// work for nothing.
-pub(super) fn project(
+fn project(
     graph: &Graph,
     adjacency: &[Vec<u32>],
     keep: &[u32],
@@ -311,7 +274,7 @@ pub(super) fn project(
 
 impl Projection {
     /// Weights for the projection's vertices, taken from the input's.
-    pub(super) fn weights(&self, weights: &[u32]) -> Vec<u32> {
+    fn weights(&self, weights: &[u32]) -> Vec<u32> {
         self.vertices
             .iter()
             .map(|&vertex| weights[vertex as usize])
@@ -319,7 +282,7 @@ impl Projection {
     }
 
     /// The width the lift of `projection` would have, without building it.
-    pub(super) fn lifted_width(&self, projection: &TreeDecomposition) -> u32 {
+    fn lifted_width(&self, projection: &TreeDecomposition) -> u32 {
         projection.treewidth().max(self.eliminated_width)
     }
 
@@ -329,7 +292,7 @@ impl Projection {
     ///
     /// Returns an error when no bag holds an eliminated vertex's neighbourhood,
     /// which cannot happen for a valid decomposition of this projection.
-    pub(super) fn lift(
+    fn lift(
         &self,
         graph: &Graph,
         projection: &TreeDecomposition,
@@ -347,7 +310,8 @@ impl Projection {
             .collect();
         let mut edges: Vec<(usize, usize)> = projection.tree_edges().collect();
 
-        let (depth, shallowest) = self.rooted_depths(projection);
+        let (depth, shallowest) =
+            rooted_bag_depths(projection, self.vertices.len(), 0, |v| v as usize);
         // One stamp per projection vertex, so the containment check below
         // costs the size of the neighbourhood rather than the size of the bag.
         let mut stamp = vec![u32::MAX; self.vertices.len()];
@@ -388,37 +352,293 @@ impl Projection {
         }
         TreeDecomposition::new_trusted(graph, bags, edges)
     }
+}
 
-    /// Depth of every bag from the root of its component, and for every
-    /// projection vertex the shallowest bag holding it.
-    fn rooted_depths(&self, projection: &TreeDecomposition) -> (Vec<u32>, Vec<usize>) {
-        let num_bags = projection.bags().len();
-        let mut depth = vec![u32::MAX; num_bags];
-        let mut shallowest = vec![usize::MAX; self.vertices.len()];
-        let mut queue = std::collections::VecDeque::new();
-        for start in 0..num_bags {
-            if depth[start] != u32::MAX {
-                continue;
+struct LiftContext<'a> {
+    graph: &'a Graph,
+    weights: &'a [u32],
+    seed: u64,
+    initial_orders: InitialOrderBuilder,
+    config: PortfolioConfig,
+    share: Duration,
+    affordable: f64,
+    limit: usize,
+    origin: CandidateOrigin,
+}
+
+impl LiftContext<'_> {
+    fn build_ladder(&self, adjacency: &[Vec<u32>], drop: &[u32], whole: Price) -> Vec<Price> {
+        let mut ladder = Vec::new();
+        let mut work = self.graph.edges().len();
+        for cutoff in cutoffs(adjacency, drop) {
+            let priced = if cutoff == u32::MAX {
+                whole
+            } else {
+                let Some(priced) = price(adjacency, drop, cutoff, self.limit) else {
+                    continue;
+                };
+                priced
+            };
+            let next = work.saturating_add(priced.work());
+            if !ladder.is_empty() && next as f64 > self.affordable {
+                break;
             }
-            depth[start] = 0;
-            queue.push_back(start);
-            while let Some(bag) = queue.pop_front() {
-                for &vertex in projection.bags()[bag].vertices() {
-                    if shallowest[vertex as usize] == usize::MAX {
-                        shallowest[vertex as usize] = bag;
-                    }
-                }
-                for &neighbour in &projection.adjacency()[bag] {
-                    if depth[neighbour] == u32::MAX {
-                        depth[neighbour] = depth[bag] + 1;
-                        queue.push_back(neighbour);
-                    }
+            work = next;
+            ladder.push(priced);
+        }
+        ladder
+    }
+
+    fn subrun_config(&self, slice: Duration) -> PortfolioConfig {
+        let mut sub = self.config;
+        sub.bipartite_lift = None;
+        sub.soft_budget = Some(slice / 2);
+        sub.hard_budget = Some(slice);
+        // A slice too short for the trailing candidate drops it rather than
+        // refusing the configuration: the sub-run is a search of the
+        // projection, not a place to spend a FlowCutter window that small.
+        sub.flowcutter_budget = self
+            .config
+            .flowcutter_budget
+            .map(|_| slice / 2)
+            .filter(|budget| *budget >= Duration::from_millis(MIN_FLOWCUTTER_CANDIDATE_MS));
+        sub
+    }
+
+    /// Run one side's degree-quantile ladder, returning `Some(outcome)` if at
+    /// least one rung built a projection, or `None` if every rung exceeded the
+    /// input edge count.
+    fn run_side(
+        &self,
+        adjacency: &[Vec<u32>],
+        keep: &[u32],
+        drop: &[u32],
+        whole: Price,
+        candidates: &mut CandidateSet,
+    ) -> Result<Option<CandidateOutcome>, Error> {
+        let mut ladder = self.build_ladder(adjacency, drop, whole);
+        let mut slice = self.share / ladder.len().max(1) as u32;
+        if slice < Duration::from_millis(2 * MIN_FLOWCUTTER_CANDIDATE_MS) {
+            ladder.truncate(1);
+            slice = self.share;
+        }
+        let hard_deadline = candidates.deadline();
+        let mut produced_any = false;
+        let mut reported = None;
+        for priced in ladder {
+            // Each rung is a whole sub-run, so a caller who asked to stop, or
+            // a window the rungs before this one overran, waits out one more
+            // elimination and its writeout unless it is read here.
+            if expired(hard_deadline) {
+                break;
+            }
+            let Some(projection) = project(self.graph, adjacency, keep, drop, priced) else {
+                continue;
+            };
+            produced_any = true;
+            let sub = self.subrun_config(slice);
+            let sub_weights = projection.weights(self.weights);
+            let found = run_subrun(
+                &projection.graph,
+                &sub_weights,
+                self.seed,
+                self.initial_orders,
+                sub,
+                &mut |_| {},
+            )?;
+            // What the lift would be worth is known from the projection's
+            // width and the degrees of the vertices that were eliminated, so a
+            // lift that cannot beat what is already there is not built.
+            if let Some(found) = found
+                && candidates
+                    .best_width()
+                    .is_none_or(|best| projection.lifted_width(&found) <= best)
+            {
+                let outcome = candidates.push(projection.lift(self.graph, &found)?, self.origin);
+                if prefer_outcome(reported, outcome) {
+                    reported = Some(outcome);
                 }
             }
         }
-        (depth, shallowest)
+        Ok(produced_any.then(|| reported.unwrap_or(CandidateOutcome::WidthAborted)))
     }
 }
 
+fn prefer_outcome(reported: Option<CandidateOutcome>, outcome: CandidateOutcome) -> bool {
+    match (reported, outcome) {
+        (None, _) => true,
+        (
+            Some(CandidateOutcome::Produced {
+                width: prev_width,
+                total_bag_size: prev_bags,
+                best: prev_best,
+                ..
+            }),
+            CandidateOutcome::Produced {
+                width,
+                total_bag_size,
+                best,
+                ..
+            },
+        ) => best || (!prev_best && (width, total_bag_size) < (prev_width, prev_bags)),
+        _ => false,
+    }
+}
+
+/// Decompose the projection onto one side of a bipartite graph and put the
+/// eliminated vertices back, as one more candidate.
+///
+/// Runs before the elimination orders, so the width it finds bounds them.
+/// Returns `Ok(Some(true))` when the input was found to be bipartite,
+/// `Ok(Some(false))` when 2-colouring found an odd cycle, and `Ok(None)` when
+/// the stage returned early without colouring the graph (because the lift or
+/// soft budget is unset).
+///
+/// # Errors
+///
+/// Returns an error when the sub-run does, and when a lift finds no bag to put
+/// an eliminated vertex in, which is a defect rather than a property of the
+/// graph.
+pub(super) fn run(
+    graph: &Graph,
+    weights: &[u32],
+    seed: u64,
+    initial_orders: InitialOrderBuilder,
+    config: PortfolioConfig,
+    candidates: &mut CandidateSet,
+    trace: &mut TraceSink<'_>,
+) -> Result<Option<bool>, Error> {
+    let origin = CandidateOrigin {
+        stage: Stage::BipartiteLift,
+        seed,
+        pass: Pass::Only,
+    };
+    let give_up = |trace: &mut TraceSink<'_>| {
+        trace.report(origin, CandidateOutcome::NotStarted);
+    };
+
+    // The stage needs a budget to take a share of, and a graph to colour.
+    let (Some(edge_factor), Some(soft_budget)) =
+        (config.bipartite_lift.map(|f| f.0), config.soft_budget)
+    else {
+        return Ok(None);
+    };
+    if graph.num_vertices() == 0 {
+        return Ok(Some(true));
+    }
+    let adj = adjacency(graph);
+    // A graph with an odd cycle has no side to eliminate, and the stage
+    // reports nothing: there was no candidate to give up on.
+    let Some([first, second]) = sides(&adj) else {
+        return Ok(Some(false));
+    };
+    // A side to keep and a side to eliminate, whichever way round they are
+    // taken: an empty one leaves nothing to project either way.
+    if first.is_empty() || second.is_empty() {
+        give_up(trace);
+        return Ok(Some(true));
+    }
+
+    let limit = (edge_factor * graph.edges().len() as f64) as usize;
+    let mut priced_sides: Vec<(&Vec<u32>, &Vec<u32>, Price)> =
+        [(&first, &second), (&second, &first)]
+            .into_iter()
+            .filter_map(|(keep, drop)| {
+                price(&adj, drop, u32::MAX, limit).map(|priced| (keep, drop, priced))
+            })
+            .collect();
+    if priced_sides.is_empty() {
+        give_up(trace);
+        return Ok(Some(true));
+    }
+    priced_sides.sort_by_key(|&(_, _, priced)| priced.work());
+
+    let window = config
+        .hard_budget
+        .unwrap_or_else(|| soft_budget.saturating_mul(2));
+    let share = window.mul_f64(BIPARTITE_LIFT_SHARE);
+    let affordable = config.bipartite_lift_rate.0 * share.as_millis() as f64;
+    let cheapest = (graph.edges().len() + priced_sides[0].2.work()) as f64;
+    if cheapest > affordable {
+        give_up(trace);
+        return Ok(Some(true));
+    }
+
+    let ctx = LiftContext {
+        graph,
+        weights,
+        seed,
+        initial_orders,
+        config,
+        share,
+        affordable,
+        limit,
+        origin,
+    };
+    for (keep, drop, whole) in priced_sides {
+        if let Some(outcome) = ctx.run_side(&adj, keep, drop, whole, candidates)? {
+            trace.report(origin, outcome);
+            return Ok(Some(true));
+        }
+    }
+    give_up(trace);
+    Ok(Some(true))
+}
+
+/// Run the projected sub-portfolio for one [`run`] rung, keeping sampled
+/// relative-fill disabled inside the recursive call.
+fn run_subrun(
+    graph: &Graph,
+    weights: &[u32],
+    seed: u64,
+    initial_orders: InitialOrderBuilder,
+    config: PortfolioConfig,
+    trace: &mut dyn FnMut(CandidateTrace),
+) -> Result<Option<TreeDecomposition>, Error> {
+    Ok(run_portfolio(
+        graph,
+        weights,
+        seed,
+        initial_orders,
+        config,
+        Collection::best_only(false).without_relative_fill_sampling(),
+        trace,
+    )?
+    .into_decompositions()
+    .into_iter()
+    .next())
+}
+
 #[cfg(test)]
+pub(super) fn run_subrun_for_test(
+    graph: &Graph,
+    weights: &[u32],
+    seed: u64,
+    initial_orders: InitialOrderBuilder,
+    config: PortfolioConfig,
+    trace: &mut dyn FnMut(CandidateTrace),
+) -> Result<Option<TreeDecomposition>, Error> {
+    run_subrun(graph, weights, seed, initial_orders, config, trace)
+}
+
+#[cfg(test)]
+pub(super) fn project_smaller_side_for_test(
+    graph: &Graph,
+    weights: &[u32],
+) -> Option<(Graph, Vec<u32>)> {
+    let adj = adjacency(graph);
+    let [first, second] = sides(&adj)?;
+    let (keep, drop) = if first.len() <= second.len() {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let priced = price(&adj, drop, u32::MAX, usize::MAX)?;
+    let projection = project(graph, &adj, keep, drop, priced)?;
+    let sub_weights = projection.weights(weights);
+    Some((projection.graph, sub_weights))
+}
+
+#[cfg(test)]
+#[path = "tests/bipartite_lift.rs"]
 mod tests;
