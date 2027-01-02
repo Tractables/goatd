@@ -376,9 +376,7 @@ function scoreCell(label, primary, secondary, quality) {
   return cell;
 }
 
-function renderAggregateSummary(instances) {
-  const list = document.querySelector("#aggregate-list");
-  const ids = solverIds();
+function renderSolverTable(list, solvers, referenceIds, instances, sortBy) {
   list.replaceChildren();
   const header = element("div", "aggregate-header");
   append(header, element("span", "aggregate-header-solver", "Solver"));
@@ -387,18 +385,24 @@ function renderAggregateSummary(instances) {
   });
   append(list, header);
 
-  const rows = comparisonSolvers().map((solver, index) => ({
+  const rows = solvers.map((solver, index) => ({
     solver,
     index,
-    aggregate: BenchmarkStatistics.aggregateSolver(instances, ids, solver.id),
-    withinFour: BenchmarkStatistics.widthProfileCount(instances, ids, solver.id, 4),
+    aggregate: BenchmarkStatistics.aggregateSolver(instances, referenceIds, solver.id),
+    withinFour: BenchmarkStatistics.widthProfileCount(instances, referenceIds, solver.id, 4),
   }));
-  rows.sort((a, b) => (
-    b.aggregate.bestWidths - a.aggregate.bestWidths
-    || b.aggregate.valid.length - a.aggregate.valid.length
-    || (a.aggregate.medianWidthDelta ?? Infinity) - (b.aggregate.medianWidthDelta ?? Infinity)
-    || a.solver.name.localeCompare(b.solver.name)
-  ));
+  rows.sort(sortBy === "coverage"
+    ? (a, b) => (
+      b.aggregate.valid.length - a.aggregate.valid.length
+      || b.aggregate.bestWidths - a.aggregate.bestWidths
+      || a.solver.name.localeCompare(b.solver.name)
+    )
+    : (a, b) => (
+      b.aggregate.bestWidths - a.aggregate.bestWidths
+      || b.aggregate.valid.length - a.aggregate.valid.length
+      || (a.aggregate.medianWidthDelta ?? Infinity) - (b.aggregate.medianWidthDelta ?? Infinity)
+      || a.solver.name.localeCompare(b.solver.name)
+    ));
   const metricValues = {
     valid: rows.map((row) => row.aggregate.valid.length),
     best: rows.map((row) => row.aggregate.bestWidths),
@@ -443,6 +447,32 @@ function renderAggregateSummary(instances) {
     );
     append(list, row);
   });
+}
+
+function renderAggregateSummary(instances) {
+  renderSolverTable(
+    document.querySelector("#aggregate-list"),
+    comparisonSolvers(),
+    solverIds(),
+    instances,
+  );
+}
+
+function renderLibrarySummary(instances) {
+  // Scored against the published field's best observed width, never joining
+  // it: solverIds() stays the reference so the table above cannot move.
+  const solvers = BenchmarkPresentation.librarySolvers(state.data);
+  const block = document.querySelector("#library-block");
+  if (!block) return;
+  block.hidden = solvers.length === 0;
+  if (solvers.length === 0) return;
+  renderSolverTable(
+    document.querySelector("#library-list"),
+    solvers,
+    solverIds(),
+    instances,
+    "coverage",
+  );
 }
 
 function renderWidthProfile(instances) {
@@ -666,6 +696,7 @@ function renderAggregate(instances) {
     ? "No component graphs match the current filters."
     : `${formatInteger(instances.length)} selected component graphs. Higher counts are better.`;
   renderAggregateSummary(instances);
+  renderLibrarySummary(instances);
   renderWidthProfile(instances);
 }
 

@@ -53,8 +53,9 @@ The summary reports, for every displayed solver:
 - exact ties with the best width observed for each graph; and
 - counted widths within one and four of the best observed width.
 
-The canonical result set contains one goatd row: the portfolio from current
-upstream main. Historical portfolio checkpoints stay in experiment records and
+The canonical result set contains one goatd row: the portfolio at `c841df2`
+(whose outputs are unchanged at `efa8e2c`), from the full-corpus lane of
+2027-01-01. Historical portfolio checkpoints stay in experiment records and
 git history; they are not part of the displayed field or its observed minima.
 
 Tied minima count as best for every tied solver. The quality--coverage curve
@@ -81,6 +82,49 @@ node export_markdown.js results.json README-table.md
 min-degree filter and metric definitions. `README-table.md` is generated; do
 not edit its numbers by hand.
 
+## How the field is run
+
+Every solver gets the same ten-second wall on one pinned CPU with an 8,192 MiB
+address-space limit. The harness sends SIGTERM to the process group at 10.0 s
+and SIGKILL one second later, so a solver that writes its incumbent
+decomposition on SIGTERM gets the full ten seconds of search plus up to a
+second to write. Solver output goes to a file rather than a pipe, so what was
+written before the kill is validated as it stands: a valid decomposition counts
+as a normal result even when the process was killed, and a record is a timeout
+only when the budget was reached with no valid decomposition there.
+
+FlowCutter, htd, Tamaki and Jdrasil use that second. Each is still running when
+the signal arrives on nearly every graph and delivers a valid decomposition
+anyway, FlowCutter on 16,965 of its 17,044 runs. Arboretum tries and often does
+not make it, losing 3,835 records to the kill. goatd is asked for a 4,750 ms
+soft budget and stops itself at its hard cutoff of 9,500 ms, twice the soft
+budget, so it writes before the signal arrives and does not use the grace.
+
+A solver that can improve a decomposition keeps improving for the whole wall.
+htd is run as `htd_main --seed S --input gr --opt width --iterations 0
+--strategy challenge`: `--opt width` turns on the iterative improvement loop and
+`--iterations 0` leaves it no iteration limit, so it runs until the wall, and
+`--strategy challenge` banks a one-bag decomposition, races min-degree, min-fill
+and maximum cardinality search for five rounds, drops any family whose best
+width is more than 1.5 times the leader's, and gives the rest of the wall to the
+survivor with the smallest mean width. On the selected graphs that strategy is
+narrower than htd's default strategy on 2,131 and wider on 1,285; it answers 63
+graphs the default strategy leaves as timeouts and loses 4 the other way.
+Earlier versions of this table ran htd with no `--opt` at all: one min-fill
+decomposition, a median of 114 ms out of the ten seconds.
+
+The second table holds decomposition code that ships inside general-purpose
+libraries. Those lanes run on the same graphs under the same wall and are
+scored against the best width observed among the published solvers, but they
+are not part of that field. None of them is anytime: a lane signalled at the
+wall records a timeout rather than a decomposition, so putting them in the
+reference field would let a library that answers only the small graphs set the
+best observed width everywhere it does answer. It would also move published
+rows: with the four in the field goatd's exact-best count on the selected
+graphs falls from 9,267 to 9,263, and htd and Jdrasil each lose a
+within-four count. They sit beside the published table so a reader can see what
+a library call gives without that call rewriting the comparison.
+
 ## Result format
 
 Schema version 2 is independent of a particular graph corpus, solver or
@@ -105,6 +149,11 @@ runner. Files use this top-level shape:
   "instances": []
 }
 ```
+
+An optional top-level `library_solvers` list has the same shape as `solvers`
+and names lanes that are shown in their own table and scored against the
+published field without joining it, so nothing in `solvers` moves when they
+are present.
 
 `source_instances` is optional. It has the same result-map shape as
 `instances`, plus component counts, and supplies the source-level aggregate
@@ -137,6 +186,10 @@ Each instance supplies one graph and one result map:
   }
 }
 ```
+
+A result may also carry `log2_bag_mass` and `bags_at_width` (see
+`runner/README.md`). The page ignores both; they are there for internal lane
+comparisons.
 
 Only `id`, `vertices`, `edges` and `results` are required. `label` is the
 human-readable graph name. `source`, `kind` and `group` are optional provenance

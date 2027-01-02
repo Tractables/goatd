@@ -120,6 +120,19 @@
 
         <div id="aggregate-list" class="aggregate-list" aria-label="Aggregate solver statistics"></div>
 
+        <div id="library-block" class="profile-block" hidden>
+          <h3 class="library-heading">Decomposition code shipped inside libraries</h3>
+          <p class="methodology-note">
+            Not competition entries: what a user of each library gets by asking
+            it to triangulate a graph. Scored against the same best observed
+            width as the table above, which is taken over that table's solvers
+            only. Sorted by coverage, which is where these differ most.
+            NetworkX appears in both tables: its two elimination
+            orderings above, its junction tree here.
+          </p>
+          <div id="library-list" class="aggregate-list" aria-label="Library baseline statistics"></div>
+        </div>
+
         <div class="profile-block">
           <div class="subsection-heading">
             <h3>Quality–coverage curve</h3>

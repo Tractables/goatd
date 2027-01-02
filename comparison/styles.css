@@ -494,6 +494,11 @@ main > .scope {
   margin-top: 2.2rem;
 }
 
+.library-heading {
+  font-size: 1.05rem;
+  margin-bottom: 0.35rem;
+}
+
 .subsection-heading {
   display: flex;
   align-items: end;

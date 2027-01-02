@@ -10,34 +10,77 @@
     {
       "instances": 5000,
       "path": "results.part-000.json",
-      "sha256": "0e5da8991f1c6bb84285ca6ba5c9c7e496cf314ad050dd6c1b2d5823df6af1d4"
+      "sha256": "e5704668d1d800ebd925770760bc7782fa70e70aa8c150a159dd4615098e2058"
     },
     {
       "instances": 5000,
       "path": "results.part-001.json",
-      "sha256": "58c6c762264649c1fc8cdd92261ce09d4aa414673d6c014fee0823919650658e"
+      "sha256": "c22692a51a63943d906e8adba748281c1507f40035c693eb76b4c85ad479ed4b"
     },
     {
       "instances": 5000,
       "path": "results.part-002.json",
-      "sha256": "ed944b43924a203dc02ddcc2676842b46e12fac06184e1a63a6caa343f0985ef"
+      "sha256": "0876e20236dab6463b016e9d7d1c272bc7e0129c52139e22d0a11a3819d437b6"
     },
     {
       "instances": 2044,
       "path": "results.part-003.json",
-      "sha256": "03db04f7e38a8a538bb5cd3bd31339f84597544cea764493ab07694f0fdc3fea"
+      "sha256": "0997ef0865174ba2012d14292792e057b53023797d3fdc1c17eb66e98e34d485"
+    }
+  ],
+  "library_solvers": [
+    {
+      "id": "igraph-mcs",
+      "name": "igraph maximum cardinality search",
+      "provenance": {
+        "kind": "stock-upstream",
+        "revision": "0.11.8",
+        "source": "https://github.com/igraph/igraph"
+      },
+      "version": "0.11.8"
+    },
+    {
+      "id": "networkx-junction-tree",
+      "name": "NetworkX junction tree",
+      "provenance": {
+        "kind": "stock-upstream",
+        "revision": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+        "source": "https://github.com/networkx/networkx"
+      },
+      "version": "3.4.2-2acf1590f82757c01a57b81b8c5dfb79e60aa416"
+    },
+    {
+      "id": "pgmpy-h6",
+      "name": "pgmpy triangulation (H6)",
+      "provenance": {
+        "kind": "stock-upstream",
+        "revision": "1.1.2",
+        "source": "https://github.com/pgmpy/pgmpy"
+      },
+      "version": "1.1.2"
+    },
+    {
+      "id": "pyagrum-default",
+      "name": "pyAgrum default triangulation",
+      "provenance": {
+        "kind": "stock-upstream",
+        "revision": "3.1.1",
+        "source": "https://gitlab.com/agrumery/aGrUM"
+      },
+      "version": "3.1.1"
     }
   ],
   "run": {
     "flush_grace_seconds": 1,
-    "generated_at": "2026-09-01T04:45:00Z",
+    "generated_at": "2027-01-02T16:22:33Z",
     "memory_mib": 8192,
     "seed": 0,
     "timeout_seconds": 10,
     "validation_timeout_seconds": 300,
     "validator_builds": [
       "goatd-eval-validator-1",
-      "goatd-cfcddca-eval-validator-1"
+      "goatd-cfcddca-eval-validator-1",
+      "goatd-afd8d52c79965cba1f12cee69059fadf95673555-validator-1"
     ],
     "validator_version": "goatd-eval-validator-1"
   },
@@ -68,12 +111,25 @@
       "name": "goatd portfolio",
       "provenance": {
         "kind": "stock-upstream",
-        "revision": "9d9bf84e03161893492bdd0c17f2d41158f13c8b",
+        "revision": "c841df23b357813a6e37cf2ada3d513096775472",
         "source": "https://github.com/Tractables/goatd"
       },
-      "version": "9d9bf84e03161893492bdd0c17f2d41158f13c8b"
+      "version": "c841df23b357813a6e37cf2ada3d513096775472"
     },
     {
+      "argv": [
+        "htd_main",
+        "--seed",
+        "{seed}",
+        "--input",
+        "gr",
+        "--opt",
+        "width",
+        "--iterations",
+        "0",
+        "--strategy",
+        "challenge"
+      ],
       "id": "htd-default",
       "name": "HTD",
       "provenance": {
@@ -81,7 +137,8 @@
         "revision": "ee520543ca07df16ddd96432fa9ee3cad4c3336b",
         "source": "https://github.com/mabseher/htd"
       },
-      "version": "ee520543ca07df16ddd96432fa9ee3cad4c3336b"
+      "settings": "--opt width --iterations 0 --strategy challenge",
+      "version": "ee520543ca07df16ddd96432fa9ee3cad4c3336b+opt-width-iterations-0-strategy-challenge"
     },
     {
       "id": "jdrasil-heuristic",

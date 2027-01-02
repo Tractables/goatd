@@ -25,6 +25,15 @@ const BenchmarkPresentation = (() => {
     ]),
   ]);
 
+  function librarySolvers(data) {
+    // Kept out of `solvers` on purpose: the aggregate table's best observed
+    // width is the minimum over the solvers it displays, so a library lane in
+    // that list would change the published rows. Against the c841df2 goatd row
+    // a library lane is strictly narrower than the whole published field on 4
+    // of the selected graphs, all four NetworkX junction tree.
+    return Array.isArray(data?.library_solvers) ? data.library_solvers : [];
+  }
+
   function displayedSolvers(solvers) {
     const omitted = new Set(omittedSolverIds);
     return solvers.filter((solver) => {
@@ -59,6 +68,7 @@ const BenchmarkPresentation = (() => {
     defaultInstances,
     defaultMinimumMinDegreeWidth,
     displayedSolvers,
+    librarySolvers,
     meetsMinimumMinDegreeWidth,
     minDegreeWidth,
     omittedSolverIds,
